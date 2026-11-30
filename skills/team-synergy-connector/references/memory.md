@@ -6,10 +6,10 @@
 
 ## `search_memory`
 
-适合查明确主题、关键字或事由。`query` 必填，去除首尾空白后为 1 至 256 字符。`scope` 默认 `project`，可选 `personal`。返回 `data` 数组，每条含 `source`、`scope`、`state` 和 `text`，最多 30 条。项目结果可能带关联议题、需求和修订，也可能是资料索引卡。按 `source` 继续核对上下文，或按下述来源类型读取正文。
+适合查明确主题、关键字或事由。`query` 必填，去除首尾空白后为 1 至 256 字符。可选传 `alternates`（最多 4 个同义词或中英文改写词）参与双语与代码标识符多路 RRF 融合，以及可选 `dateFrom`/`dateTo` 时间窗口和 `budgetChars`（800 至 24000 字符预算）。`scope` 默认 `project`，可选 `personal`。返回 `data` 数组，每条含 `source`、`scope`、`state` 和 `text`，最多 30 条。项目结果可能带关联议题、需求和修订，也可能是资料索引卡或只读项目演进摘要。按 `source` 继续核对上下文，或按下述来源类型读取正文。
 
 ```json
-{"projectCode":"00000000000000000001","query":"备份验收","scope":"project"}
+{"projectCode":"00000000000000000001","query":"备份验收","alternates":["backup verification","恢复演练"],"scope":"project"}
 ```
 
 ## `read_memory_brief`

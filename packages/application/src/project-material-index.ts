@@ -2,6 +2,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { schema } from '@team-synergy/persistence';
 import type { AccessDb } from './project-access.js';
 import { listCurrentProjectMaterialCandidates } from './project-material-catalog.js';
+import { weightedSearchTsvectorSql } from './memory-tokenizer.js';
 
 const versions = schema.projectMaterialIndexVersions;
 
@@ -29,6 +30,11 @@ export async function reconcileProjectMaterialIndexes(tx: AccessDb, projectId: b
       object_code: candidate.objectCode, revision: candidate.revision, revision_code: candidate.revisionCode,
       metadata_hash: candidate.metadataHash, source_citation: candidate.sourceCitation, path: candidate.path,
       title: candidate.title, summary: candidate.summary, summary_origin: candidate.summaryOrigin, text_searchable: candidate.textSearchable,
+      search_tsv: weightedSearchTsvectorSql({
+        a: `${candidate.path} ${candidate.title} ${candidate.objectCode} ${candidate.sourceCitation}`,
+        b: candidate.summary,
+        c: candidate.sourceKind,
+      }),
     }).returning({ id: versions.id });
     if (!row) throw Error('material_index_insert_failed');
     await tx.insert(schema.memoryProjectionJobs).values({ material_index_id: row.id, engine: 'tencent' }); queued++;

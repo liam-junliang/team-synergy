@@ -1,5 +1,5 @@
 import { DomainError } from '@team-synergy/domain';
-import { PersonalMemoryEditInput, PersonalMemoryListQuery, PersonalMemoryWithdrawInput, PublicCodeSchema,
+import { PersonalMemoryEditInput, PersonalMemoryListQuery, PersonalMemoryRenewInput, PersonalMemoryWithdrawInput, PublicCodeSchema,
   type PersonalMemoryListView, type PersonalMemoryView } from '@team-synergy/contracts';
 import { valueOf, type personalMemoryContext } from './memory.js';
 
@@ -50,4 +50,10 @@ export async function withdrawPersonalMemory(context: Context, source: string, i
   const parsed = PersonalMemoryWithdrawInput.safeParse(input);
   if (!parsed.success) throw invalidInput();
   return view(valueOf(await context.client.request<PersonalMemoryView>('POST', sourcePath(context, source) + '/withdraw', parsed.data)), source);
+}
+
+export async function renewPersonalMemory(context: Context, source: string, input: unknown) {
+  const parsed = PersonalMemoryRenewInput.safeParse(input);
+  if (!parsed.success) throw invalidInput();
+  return view(valueOf(await context.client.request<PersonalMemoryView>('POST', sourcePath(context, source) + '/renew', parsed.data)), source);
 }

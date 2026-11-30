@@ -224,8 +224,9 @@ for (const kind of ['edit','withdraw']) {
 
 test('English personal memory renders translated chrome and preserves user-provided text', () => {
   i18n.setLocale('en-US', false);
-  const html = renderWorkbench('ALICE', memory());
+  const html = renderWorkbench('ALICE', memory({ reviewNeeded: true }));
   assert.match(html, /My memory|Only visible to me|This project only/);
+  assert.match(html, /Needs review|Confirm still valid/);
   assert.match(html, /我偏好先说明原因/);
-  assert.doesNotMatch(html, /记忆详情|修订历史|仅本人可见/);
+  assert.doesNotMatch(html, /记忆详情|修订历史|仅本人可见|待复审|确认仍有效/);
 });

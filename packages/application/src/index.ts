@@ -58,6 +58,22 @@ export { createHostedCodeAnalysisUseCases, type HostedCodeAnalysisExecution } fr
 export { createMemorySliceUseCases } from './memory-slice-use-cases.js';
 export { createPersonalMemoryUseCases } from './personal-memory-use-cases.js';
 export { createMemoryCenterUseCases } from './memory-center-use-cases.js';
+export { createProjectMemoryDigestUseCases, verifyProjectDigestText, buildDeterministicProjectDigest, type DigestCandidateItem } from './project-memory-digest.js';
+export {
+  MEMORY_REVIEW_WINDOW_MS,
+  isMemoryReviewNeeded,
+  lexicalVariantScore,
+  memoryRevocationHash,
+  normalizeMemoryFingerprintText,
+  quotedInSource,
+  rankMemoryCandidates,
+  toOrTsQuery,
+  toTsVectorText,
+  tokenizeBilingualSearch,
+  uniqueQueryTokens,
+  weightedSearchTsvectorSql,
+  writtenLikeSource,
+} from './memory-tokenizer.js';
 export { reconcileProjectMaterialIndexes } from './project-material-index.js';
 export { createProjectMaterialQueryUseCases } from './project-material-query.js';
 export { loadProjectMaterialCatalog, listCurrentProjectMaterialCandidates, type ProjectMaterialCandidate, type ProjectMaterialBodyLocator } from './project-material-catalog.js';

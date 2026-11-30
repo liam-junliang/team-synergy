@@ -2,6 +2,7 @@ import {
   bigint,
   boolean,
   check,
+  customType,
   index,
   foreignKey,
   integer,
@@ -15,6 +16,12 @@ import {
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { isoTimestamp } from './iso-timestamp.js';
+
+const tsvector = customType<{ data: string }>({
+  dataType() {
+    return 'tsvector';
+  },
+});
 
 /**
  * Project Core 存储 Schema。
@@ -1707,10 +1714,13 @@ export const memoryFragments = pgTable('memory_fragments', {
   withdrawn_at: timestamp('withdrawn_at', { withTimezone: true }),
   withdrawn_by: bigint('withdrawn_by', { mode: 'bigint' }).references(() => users.id),
   change_reason: text('change_reason'),
+  search_tsv: tsvector('search_tsv'),
+  last_verified_at: timestamp('last_verified_at', { withTimezone: true }).notNull().defaultNow(),
   created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [
   ...codeConstraints('memory_fragments', t),
   index('idx_memory_fragments_receipt').on(t.receipt_id),
+  index('idx_memory_fragments_search_tsv').using('gin', t.search_tsv),
   uniqueIndex('uq_memory_fragments_entry').on(t.entry_id),
   foreignKey({ columns: [t.adopted_from_id], foreignColumns: [t.id] }),
   foreignKey({ columns: [t.root_id], foreignColumns: [t.id] }),
@@ -1739,12 +1749,14 @@ export const projectMaterialIndexVersions = pgTable('project_material_index_vers
   path: text('path').notNull(), title: text('title').notNull(), summary: text('summary').notNull(),
   summary_origin: text('summary_origin', { enum: ['authored', 'excerpt', 'title'] }).notNull(),
   text_searchable: boolean('text_searchable').notNull(),
+  search_tsv: tsvector('search_tsv'),
   active: boolean('active').notNull().default(true),
   created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   retired_at: timestamp('retired_at', { withTimezone: true }),
 }, t => [
   ...codeConstraints('project_material_index_versions', t),
   index('idx_project_material_index_versions_project').on(t.project_id, t.active),
+  index('idx_project_material_index_search_tsv').using('gin', t.search_tsv).where(sql`${t.active}`),
   uniqueIndex('uq_project_material_index_versions_current').on(t.project_id, t.source_kind, t.object_code).where(sql`${t.active}`),
   check('ck_project_material_index_versions_kind', sql`${t.source_kind} IN ('project','requirement','architecture','testing')`),
   check('ck_project_material_index_versions_revision', sql`${t.revision} > 0`),
@@ -1811,4 +1823,41 @@ export const projectMemoryBindings = pgTable('project_memory_bindings', {
   check('ck_project_memory_bindings_ready', sql`${t.state} <> 'ready' OR (${t.wiki_id} IS NOT NULL AND ${t.engine_team_id} IS NOT NULL AND ${t.engine_user_id} IS NOT NULL)`),
   check('ck_project_memory_bindings_lease', sql`(${t.state} = 'provisioning' AND ${t.enabled}) OR ${t.provision_lease_until} IS NULL`),
   check('ck_project_memory_bindings_actor', sql`(${t.updated_source} = 'system' AND ${t.updated_by} IS NULL) OR (${t.updated_source} = 'member' AND ${t.updated_by} IS NOT NULL)`),
+]);
+
+/** Normalized hashes of withdrawn items so automatic capture never resurrects them. */
+export const memoryRevocations = pgTable('memory_revocations', {
+  id: identityId(),
+  project_id: bigint('project_id', { mode: 'bigint' }).notNull().references(() => projects.id),
+  principal_id: bigint('principal_id', { mode: 'bigint' }).notNull().references(() => users.id),
+  scope: text('scope', { enum: ['project', 'personal'] }).notNull(),
+  applicability: text('applicability', { enum: ['account', 'project'] }).notNull().default('project'),
+  normalized_hash: varchar('normalized_hash', { length: 64 }).notNull(),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  uniqueIndex('uq_memory_revocations_project').on(t.project_id, t.principal_id, t.scope, t.normalized_hash).where(sql`${t.applicability} = 'project'`),
+  uniqueIndex('uq_memory_revocations_account').on(t.principal_id, t.scope, t.normalized_hash).where(sql`${t.applicability} = 'account'`),
+  check('ck_memory_revocations_scope', sql`${t.scope} IN ('project','personal')`),
+  check('ck_memory_revocations_applicability', sql`${t.applicability} IN ('account','project') AND (${t.applicability} = 'project' OR ${t.scope} = 'personal')`),
+  check('ck_memory_revocations_hash', sql`${t.normalized_hash} ~ '^[0-9a-f]{64}$'`),
+]);
+
+/** Read-only citation-conserved evolution digest; never mutates authoritative documents or decisions. */
+export const projectMemoryDigests = pgTable('project_memory_digests', {
+  id: identityId(),
+  code: publicCode(),
+  project_id: bigint('project_id', { mode: 'bigint' }).notNull().references(() => projects.id),
+  period_start: timestamp('period_start', { withTimezone: true }).notNull(),
+  period_end: timestamp('period_end', { withTimezone: true }).notNull(),
+  summary_text: text('summary_text').notNull(),
+  cited_sources: text('cited_sources').notNull(),
+  search_tsv: tsvector('search_tsv').notNull(),
+  active: boolean('active').notNull().default(true),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  ...codeConstraints('project_memory_digests', t),
+  index('idx_project_memory_digests_active').on(t.project_id, t.id).where(sql`${t.active}`),
+  index('idx_project_memory_digests_search_tsv').using('gin', t.search_tsv).where(sql`${t.active}`),
+  check('ck_project_memory_digests_period', sql`${t.period_end} >= ${t.period_start}`),
+  check('ck_project_memory_digests_bounds', sql`char_length(${t.summary_text}) <= 4000`),
 ]);

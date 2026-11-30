@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createPersonalMemoryUseCases } from '@team-synergy/application';
-import { PersonalMemoryEditInput, PersonalMemoryListQuery, PersonalMemoryWithdrawInput, PublicCodeSchema } from '@team-synergy/contracts';
+import { PersonalMemoryEditInput, PersonalMemoryListQuery, PersonalMemoryRenewInput, PersonalMemoryWithdrawInput, PublicCodeSchema } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import type { Db } from '@team-synergy/persistence';
 import { hasAuthenticatedSession, unauthorized } from '../auth.js';
@@ -41,5 +41,10 @@ export function registerPersonalMemoryRoutes(app: FastifyInstance, db: Db) {
     const input = PersonalMemoryWithdrawInput.safeParse(request.body);
     if (!input.success) throw new DomainError('memory_invalid', '请提供当前记忆版本。');
     return personal.withdraw({ principalCode, source: source(request), ...input.data });
+  }));
+  app.post(base + '/:source/renew', { bodyLimit: 1024 }, (request: Request, reply) => handle(request, reply, async principalCode => {
+    const input = PersonalMemoryRenewInput.safeParse(request.body);
+    if (!input.success) throw new DomainError('memory_invalid', '请提供当前记忆版本。');
+    return personal.renew({ principalCode, source: source(request), ...input.data });
   }));
 }

@@ -15,6 +15,7 @@ const captureLabels = { pending: '等待整理', processing: '正在整理', com
   needs_clarification: '需要澄清', failed: '处理失败' } as const;
 const safeErrorMessages: Record<string, string> = {
   memory_model_unavailable: '模型整理服务暂不可用，可稍后重试。', memory_no_material: '此事件仅用于当次工作。',
+  memory_revoked_previously: '此内容此前已被撤回，不会重复自动记录。',
   memory_needs_clarification: '需要分别说明个人偏好和项目讨论。', memory_source_changed: '来源版本已变化，需要重新核对。',
 };
 const date = (value?: string) => value ? formatDateTime(value) : t('暂无记录');

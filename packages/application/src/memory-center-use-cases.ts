@@ -12,7 +12,7 @@ const { memoryCaptureJobs: captures, memoryCaptureReceipts: receipts, memoryFrag
   projectMaterialIndexVersions: indexes, memoryProjectionJobs: projections, projects, users } = schema;
 const count = sql<number>`count(*)::int`;
 const safeErrors = new Set(['memory_needs_clarification', 'memory_ambiguous', 'memory_source_changed', 'memory_model_unavailable',
-  'memory_no_material', 'memory_capture_failed', 'memory_revision_conflict', 'memory_head_conflict', 'memory_scope_mismatch',
+  'memory_no_material', 'memory_revoked_previously', 'memory_capture_failed', 'memory_revision_conflict', 'memory_head_conflict', 'memory_scope_mismatch',
   'memory_proposal_changed', 'memory_forbidden', 'project_forbidden']);
 
 /** Account identity is supplied by authentication, never by a query owner field.

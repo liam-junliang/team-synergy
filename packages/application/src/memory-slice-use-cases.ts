@@ -3,13 +3,21 @@ import { and, asc, desc, eq, exists, gt, inArray, isNull, ne, or, sql, type SQL 
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
+import { documentMemoryEvidence, readDocumentMemoryPage } from './memory-document-sources.js';
+import {
+  memoryRevocationHash,
+  rankMemoryCandidates,
+  toOrTsQuery,
+  weightedSearchTsvectorSql,
+  type RankableMemoryCandidate,
+} from './memory-tokenizer.js';
 import { assertProjectAccess } from './project-access.js';
+import { projectDigestMemoryEvidence } from './project-memory-digest.js';
+import { projectMaterialMemoryEvidence } from './project-material-memory.js';
 import { codeCondition, createPublicCode } from './public-code.js';
 import { createRequirementCollaborationUseCases } from './requirement-collaboration-use-cases.js';
 import { createRequirementUseCases, parseAcceptanceCriteria } from './requirement-use-cases.js';
 import type { TaskResult } from './task-service.js';
-import { documentMemoryEvidence, readDocumentMemoryPage } from './memory-document-sources.js';
-import { projectMaterialMemoryEvidence } from './project-material-memory.js';
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type Actor = { principalCode: string; projectCode: string };
@@ -21,7 +29,12 @@ type Event = Actor & Partial<Pick<Binding, 'topicCode' | 'requirementCode'>> & {
 type Part = { kind: 'discussion' | 'preference' | 'adopt'; text: string; applicability?: 'account' | 'project' };
 type Receipt = typeof schema.memoryCaptureReceipts.$inferSelect;
 type Fragment = typeof schema.memoryFragments.$inferSelect;
-const { memoryCaptureReceipts: receipts, memoryFragments: fragments, requirementTopicEntries: entries } = schema;
+const {
+  memoryCaptureReceipts: receipts,
+  memoryFragments: fragments,
+  memoryRevocations: revocations,
+  requirementTopicEntries: entries,
+} = schema;
 
 function reject(code: string, message: string): never {
   throw new DomainError(code, message);
@@ -198,6 +211,38 @@ async function proposedCriterion(tx: Tx, binding: Awaited<ReturnType<typeof reso
   return proposal.fragment;
 }
 
+async function filterRevokedParts(
+  tx: Tx,
+  actor: { projectId: bigint; principalId: bigint },
+  parts: readonly Part[],
+): Promise<Part[]> {
+  const hashes = parts
+    .filter(part => part.kind !== 'adopt')
+    .map(part => memoryRevocationHash(part.text))
+    .filter(Boolean);
+  if (!hashes.length) return [...parts];
+  const blocked = await tx.select({
+    scope: revocations.scope,
+    applicability: revocations.applicability,
+    projectId: revocations.project_id,
+    hash: revocations.normalized_hash,
+  }).from(revocations).where(and(
+    eq(revocations.principal_id, actor.principalId),
+    inArray(revocations.normalized_hash, [...new Set(hashes)]),
+    or(
+      and(eq(revocations.scope, 'personal'), or(eq(revocations.applicability, 'account'), eq(revocations.project_id, actor.projectId))),
+      and(eq(revocations.scope, 'project'), eq(revocations.project_id, actor.projectId)),
+    ),
+  ));
+  if (!blocked.length) return [...parts];
+  return parts.filter(part => {
+    if (part.kind === 'adopt') return true;
+    const hash = memoryRevocationHash(part.text);
+    const targetScope = part.kind === 'preference' ? 'personal' : 'project';
+    return !blocked.some(row => row.scope === targetScope && row.hash === hash);
+  });
+}
+
 export function createMemorySliceUseCases(db: Db) {
   async function canCapture(cmd: Actor) {
     return db.transaction(async tx => {
@@ -234,17 +279,21 @@ export function createMemorySliceUseCases(db: Db) {
     });
   }
 
-  async function capture(cmd: Event & { parts: readonly Part[] }) {
+  async function capture(cmd: Event & { parts: readonly Part[]; skipRevoked?: boolean }) {
     validateEvent(cmd);
     return db.transaction(async tx => {
       const actor = await authorize(tx, cmd, 'write');
       const replayed = await prior(tx, actor, cmd);
       if (replayed) return replayed;
-      if (cmd.topicCode === undefined && cmd.parts.some(part => part.kind === 'adopt')) {
+      validateParts(cmd.parts, cmd.sourceText);
+      const effectiveParts = cmd.skipRevoked ? await filterRevokedParts(tx, actor, cmd.parts) : [...cmd.parts];
+      if (!effectiveParts.length) {
+        reject('memory_revoked_previously', '该内容此前已被本人撤回，不再重复自动收录');
+      }
+      if (cmd.topicCode === undefined && effectiveParts.some(part => part.kind === 'adopt')) {
         reject('memory_ambiguous', '请先明确要采纳方案关联的议题与需求');
       }
-      if (cmd.parts.some(p => p.kind === 'adopt')) await assertProjectAccess(tx, actor.projectId, actor.principalId, 'manage');
-      validateParts(cmd.parts, cmd.sourceText);
+      if (effectiveParts.some(p => p.kind === 'adopt')) await assertProjectAccess(tx, actor.projectId, actor.principalId, 'manage');
       const binding = cmd.topicCode === undefined ? null : await resolveBinding(tx, actor.projectId, cmd as Event & Binding, true);
       const topic = binding?.topic, requirement = binding?.requirement;
       let expectedHead = binding?.head?.code ?? null;
@@ -258,11 +307,13 @@ export function createMemorySliceUseCases(db: Db) {
       if (!receipt) throw new Error('Memory receipt insert failed');
       // These application entry points use the Drizzle query API and nested transactions (savepoints).
       const unit = tx as unknown as Db;
-      for (const part of cmd.parts) {
+      const nowTime = new Date();
+      for (const part of effectiveParts) {
         const adopted = part.kind === 'adopt' && binding ? await proposedCriterion(tx, binding) : null;
         if (adopted) assertAdoptionReference(part, adopted.text, cmd.referenceText);
         const value = adopted ? acceptanceText(adopted.text) : part.text;
         let entryId: bigint | null = null;
+        let entryCode: string | null = null;
         if (part.kind !== 'preference' && topic && requirement) {
           const added = unwrap(await createRequirementCollaborationUseCases(unit).addTopicEntry({
             topicCode: topic.code, principalCode: actor.principalCode, entryType: adopted ? 'decision' : 'alternative',
@@ -274,6 +325,7 @@ export function createMemorySliceUseCases(db: Db) {
           const [entry] = await tx.select({ id: entries.id, code: entries.code }).from(entries).where(eq(entries.code, added.entry_code));
           if (!entry) throw new Error('Missing topic entry');
           entryId = entry.id;
+          entryCode = entry.code;
           expectedHead = entry.code;
         }
         if (adopted && requirement && expectedRevision !== null) {
@@ -287,8 +339,18 @@ export function createMemorySliceUseCases(db: Db) {
           expectedRevision = updated.current_revision;
         }
         const state = part.kind === 'preference' ? 'preference' : adopted ? 'confirmed' : 'discussed';
-        const [fragment] = await tx.insert(fragments).values({ code: createPublicCode(), receipt_id: receipt.id, state,
-          applicability: preferenceApplicability(part, cmd.sourceText), text: value, entry_id: entryId, adopted_from_id: adopted?.id ?? null }).returning({ id: fragments.id });
+        const fragmentCode = createPublicCode();
+        const [fragment] = await tx.insert(fragments).values({
+          code: fragmentCode,
+          receipt_id: receipt.id,
+          state,
+          applicability: preferenceApplicability(part, cmd.sourceText),
+          text: value,
+          entry_id: entryId,
+          adopted_from_id: adopted?.id ?? null,
+          search_tsv: weightedSearchTsvectorSql({ a: `${fragmentCode} ${entryCode ?? ''}`, b: value, c: state }),
+          last_verified_at: nowTime,
+        }).returning({ id: fragments.id });
         if (!fragment) throw new Error('Memory fragment insert failed');
         await tx.insert(schema.memoryProjectionJobs).values({ fragment_id: fragment.id, engine: state === 'preference' ? 'openviking' : 'tencent' });
       }
@@ -298,60 +360,180 @@ export function createMemorySliceUseCases(db: Db) {
   }
 
   async function visibleRows(tx: Tx, actor: Awaited<ReturnType<typeof authorize>>, scope?: 'project' | 'personal', filter?: SQL,
-      literal = sql<boolean>`false`, rankedRefs: readonly string[] = [], limit = 30) {
-      const relevance = rankedRefs.length ? [
-        desc(literal), sql`array_position(ARRAY[${sql.join(rankedRefs.map(ref => sql`${ref}`), sql`, `)}]::text[], ${schema.memoryProjectionJobs.external_ref}) asc nulls last`,
-      ] : [];
-      const rows = await tx.select({
-        fragment: fragments, entryCode: entries.code, originProject: receipts.project_id, literal,
-        rootText: sql<string>`(select original.text from memory_fragments original where original.id = coalesce(${fragments.root_id}, ${fragments.id}))`,
-        externalRef: schema.memoryProjectionJobs.external_ref,
-        topicCode: schema.requirementTopics.code, topicStatus: schema.requirementTopics.status,
-        requirementCode: schema.requirements.code, revision: receipts.revision_after,
-      }).from(fragments)
-        .innerJoin(receipts, eq(receipts.id, fragments.receipt_id)).leftJoin(entries, eq(entries.id, fragments.entry_id))
-        .leftJoin(schema.requirementTopics, eq(schema.requirementTopics.id, receipts.topic_id))
-        .leftJoin(schema.requirements, eq(schema.requirements.id, receipts.requirement_id))
-        .leftJoin(schema.memoryProjectionJobs, and(eq(schema.memoryProjectionJobs.fragment_id, fragments.id), eq(schema.memoryProjectionJobs.status, 'synced'), eq(schema.memoryProjectionJobs.operation, 'upsert')))
-        .where(and(or(eq(receipts.project_id, actor.projectId), and(eq(fragments.state, 'preference'), eq(fragments.applicability, 'account'))),
-          or(ne(fragments.state, 'preference'), eq(receipts.principal_id, actor.principalId)),
-          scope === 'personal' ? eq(fragments.state, 'preference') : scope === 'project' ? ne(fragments.state, 'preference') : undefined,
-          currentEvidence(), filter)).orderBy(...relevance, desc(fragments.id)).limit(limit);
-      // Applicability cannot be widened by an edit. Revalidate the immutable
-      // first declaration so legacy rows also retain the original scope guard.
-      return rows.filter(row => row.originProject === actor.projectId || accountDeclaration(row.rootText)).map(row => {
-        const result = item(row.fragment, row.entryCode);
-        const data = result.scope === 'personal' ? { ...result, applicability: row.fragment.applicability } :
-          { ...result, ...(row.topicCode === null ? { binding: 'unbound' as const } :
-            { topicCode: row.topicCode, topicStatus: row.topicStatus, requirementCode: row.requirementCode, sourceRevision: row.revision }) };
-        return { data, externalRef: row.externalRef, literal: row.literal };
-      });
+      literal = sql<boolean>`false`, rankedRefs: readonly string[] = [], limit = 60) {
+    const relevance = rankedRefs.length ? [
+      desc(literal), sql`array_position(ARRAY[${sql.join(rankedRefs.map(ref => sql`${ref}`), sql`, `)}]::text[], ${schema.memoryProjectionJobs.external_ref}) asc nulls last`,
+    ] : [];
+    const rows = await tx.select({
+      fragment: fragments, entryCode: entries.code, originProject: receipts.project_id, literal,
+      rootText: sql<string>`(select original.text from memory_fragments original where original.id = coalesce(${fragments.root_id}, ${fragments.id}))`,
+      externalRef: schema.memoryProjectionJobs.external_ref,
+      topicCode: schema.requirementTopics.code, topicStatus: schema.requirementTopics.status,
+      requirementCode: schema.requirements.code, revision: receipts.revision_after,
+    }).from(fragments)
+      .innerJoin(receipts, eq(receipts.id, fragments.receipt_id)).leftJoin(entries, eq(entries.id, fragments.entry_id))
+      .leftJoin(schema.requirementTopics, eq(schema.requirementTopics.id, receipts.topic_id))
+      .leftJoin(schema.requirements, eq(schema.requirements.id, receipts.requirement_id))
+      .leftJoin(schema.memoryProjectionJobs, and(eq(schema.memoryProjectionJobs.fragment_id, fragments.id), eq(schema.memoryProjectionJobs.status, 'synced'), eq(schema.memoryProjectionJobs.operation, 'upsert')))
+      .where(and(or(eq(receipts.project_id, actor.projectId), and(eq(fragments.state, 'preference'), eq(fragments.applicability, 'account'))),
+        or(ne(fragments.state, 'preference'), eq(receipts.principal_id, actor.principalId)),
+        scope === 'personal' ? eq(fragments.state, 'preference') : scope === 'project' ? ne(fragments.state, 'preference') : undefined,
+        currentEvidence(), filter)).orderBy(...relevance, desc(fragments.id)).limit(limit);
+    // Applicability cannot be widened by an edit. Revalidate the immutable
+    // first declaration so legacy rows also retain the original scope guard.
+    return rows.filter(row => row.originProject === actor.projectId || accountDeclaration(row.rootText)).map(row => {
+      const result = item(row.fragment, row.entryCode);
+      const data = result.scope === 'personal' ? { ...result, applicability: row.fragment.applicability } :
+        { ...result, ...(row.topicCode === null ? { binding: 'unbound' as const } :
+          { topicCode: row.topicCode, topicStatus: row.topicStatus, requirementCode: row.requirementCode, sourceRevision: row.revision }) };
+      return {
+        data,
+        externalRef: row.externalRef,
+        literal: row.literal,
+        createdAt: row.fragment.created_at,
+        lastVerifiedAt: row.fragment.last_verified_at,
+        applicability: row.fragment.applicability,
+      };
+    });
   }
 
-  async function searchEvidence(cmd: Actor & { query: string; scope?: 'project' | 'personal'; engineRefs?: readonly string[] }) {
+  async function verifyLiveProjectSources(tx: Tx, actor: Awaited<ReturnType<typeof authorize>>, sources: readonly string[]): Promise<Set<string>> {
+    const valid = sources.filter(code => /^[0-9A-HJKMNP-TV-Z]{20}$/u.test(code)).slice(0, 40);
+    if (!valid.length) return new Set();
+    const fragmentHits = await visibleRows(tx, actor, 'project', or(inArray(entries.code, valid), inArray(fragments.code, valid)), undefined, [], 40);
+    const materialHits = await projectMaterialMemoryEvidence(tx, actor.projectId, { sources: valid, limit: 40 });
+    const docHits = await documentMemoryEvidence(tx, actor.projectId, { sources: valid, limit: 40 });
+    return new Set([
+      ...fragmentHits.map(row => row.data.source),
+      ...materialHits.map(row => row.data.source),
+      ...docHits.map(row => row.data.source),
+    ]);
+  }
+
+  async function searchEvidence(cmd: Actor & {
+    query: string;
+    alternates?: readonly string[];
+    scope?: 'project' | 'personal';
+    dateFrom?: string;
+    dateTo?: string;
+    budgetChars?: number;
+    engineRefs?: readonly string[];
+  }) {
     return db.transaction(async tx => {
       const actor = await authorize(tx, cmd, 'read');
       const query = cmd.query.trim();
       if (!query || query.length > 1000 || query.includes('\0')) reject('memory_invalid', '请输入有效查询');
       if (cmd.scope !== undefined && cmd.scope !== 'project' && cmd.scope !== 'personal') reject('memory_invalid', '检索范围无效');
+      const alternates = cmd.alternates?.map(alt => alt.trim()) ?? [];
+      if (alternates.length > 4 || alternates.some(alt => !alt || alt.length > 128 || alt.includes('\0'))) {
+        reject('memory_invalid', '改写查询词无效');
+      }
+      const dateFrom = cmd.dateFrom !== undefined ? new Date(cmd.dateFrom) : undefined;
+      const dateTo = cmd.dateTo !== undefined ? new Date(cmd.dateTo) : undefined;
+      if ((dateFrom && Number.isNaN(dateFrom.getTime())) || (dateTo && Number.isNaN(dateTo.getTime()))
+          || (dateFrom && dateTo && dateFrom.getTime() > dateTo.getTime())) {
+        reject('memory_invalid', '时间范围无效');
+      }
+      if (cmd.budgetChars !== undefined && (!Number.isSafeInteger(cmd.budgetChars) || cmd.budgetChars < 800 || cmd.budgetChars > 24000)) {
+        reject('memory_invalid', '检索字符预算无效');
+      }
+
       const refs = [...new Set(cmd.engineRefs?.slice(0, 40).filter(ref => typeof ref === 'string' && ref.length > 0 && ref.length <= 2048))];
       const jobs = schema.memoryProjectionJobs;
       const engineMatch = refs.length ? exists(tx.select({ id: jobs.id }).from(jobs).where(and(
         eq(jobs.fragment_id, fragments.id), eq(jobs.status, 'synced'), eq(jobs.operation, 'upsert'), inArray(jobs.external_ref, refs),
       ))) : undefined;
-      const literal = sql<boolean>`strpos(lower(${fragments.text}), lower(${query})) > 0`;
-      const fragmentRows = await visibleRows(tx, actor, cmd.scope, or(literal, engineMatch), literal, refs);
-      const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, { query, engineRefs: refs });
-      const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId, { query, engineRefs: refs });
+      const variants = [query, ...alternates];
+      const tsQueries = variants.map(item => toOrTsQuery(item)).filter((item): item is string => Boolean(item));
+      const ftsMatch = tsQueries.length
+        ? or(...tsQueries.map(tsq => sql`${fragments.search_tsv} @@ to_tsquery('simple', ${tsq})`))
+        : undefined;
+      const codeMatch = /^[0-9A-HJKMNP-TV-Z]{20}$/u.test(query)
+        ? or(eq(fragments.code, query), eq(entries.code, query))
+        : undefined;
+      const literal = sql<boolean>`strpos(lower(${fragments.text}), lower(${query})) > 0 or ${fragments.code} = ${query} or coalesce(${entries.code}, '') = ${query}`;
+      const fragmentRows = await visibleRows(tx, actor, cmd.scope, or(literal, codeMatch, ftsMatch, engineMatch), literal, refs, 120);
+      const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, { query, alternates, engineRefs: refs, limit: 60 });
+      const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId, { query, alternates, engineRefs: refs, limit: 60 });
+      const digests = cmd.scope === 'personal' ? [] : await projectDigestMemoryEvidence(
+        tx, actor.projectId, sources => verifyLiveProjectSources(tx, actor, sources), { query, alternates },
+      );
       const materialSources = new Set(materials.map(row => row.data.source));
-      return [...fragmentRows, ...materials, ...documents.filter(row => !materialSources.has(row.data.source))].sort((a, b) => Number(b.literal) - Number(a.literal) ||
-        ((refs.indexOf(a.externalRef ?? '') + 1 || Number.MAX_SAFE_INTEGER) -
-          (refs.indexOf(b.externalRef ?? '') + 1 || Number.MAX_SAFE_INTEGER))).slice(0, 30);
+
+      type UnifiedData =
+        | (typeof fragmentRows)[number]['data']
+        | (typeof materials)[number]['data']
+        | (typeof documents)[number]['data']
+        | (typeof digests)[number]['data'];
+
+      const candidates: RankableMemoryCandidate<UnifiedData>[] = [
+        ...fragmentRows.map(row => ({
+          source: row.data.source,
+          text: row.data.text,
+          state: row.data.state,
+          sourceKind: 'fragment' as const,
+          literal: row.literal,
+          externalRef: row.externalRef,
+          createdAt: row.createdAt,
+          lastVerifiedAt: row.lastVerifiedAt,
+          data: row.data,
+        })),
+        ...materials.map(row => ({
+          source: row.data.source,
+          text: row.data.text,
+          title: row.title,
+          state: row.data.state,
+          sourceKind: 'project_material' as const,
+          literal: row.literal,
+          externalRef: row.externalRef,
+          createdAt: row.createdAt,
+          data: row.data,
+        })),
+        ...documents.filter(row => !materialSources.has(row.data.source)).map(row => ({
+          source: row.data.source,
+          text: row.data.text,
+          title: row.title,
+          state: row.data.state,
+          sourceKind: 'project_document' as const,
+          literal: row.literal,
+          externalRef: row.externalRef,
+          createdAt: row.createdAt,
+          data: row.data,
+        })),
+        ...digests.map(row => ({
+          source: row.data.source,
+          text: row.data.text,
+          title: row.title,
+          state: row.data.state,
+          sourceKind: 'project_digest' as const,
+          literal: row.literal,
+          externalRef: row.externalRef,
+          createdAt: row.createdAt,
+          data: row.data,
+        })),
+      ];
+
+      return rankMemoryCandidates(candidates, {
+        query,
+        alternates,
+        engineRefs: refs,
+        dateFrom,
+        dateTo,
+        budgetChars: cmd.budgetChars,
+        limit: 30,
+      }).map(row => ({
+        data: row.data,
+        externalRef: row.externalRef ?? null,
+        literal: row.literal,
+        fts: row.fts,
+      }));
     });
   }
+
   async function search(cmd: Parameters<typeof searchEvidence>[0]) {
     return (await searchEvidence(cmd)).map(row => row.data);
   }
+
   async function readSources(cmd: Actor & { sources: readonly string[]; scope?: 'project' | 'personal' }) {
     if (!Array.isArray(cmd.sources) || !cmd.sources.length || cmd.sources.length > 40 ||
         cmd.sources.some(code => typeof code !== 'string' || !/^[0-9A-HJKMNP-TV-Z]{20}$/u.test(code))) {
@@ -359,12 +541,20 @@ export function createMemorySliceUseCases(db: Db) {
     }
     return db.transaction(async tx => {
       const actor = await authorize(tx, cmd, 'read');
-      const rows = await visibleRows(tx,actor,cmd.scope,or(inArray(entries.code,[...cmd.sources]),
-        inArray(fragments.code,[...cmd.sources])),undefined,[],40);
+      const rows = await visibleRows(tx, actor, cmd.scope, or(inArray(entries.code, [...cmd.sources]),
+        inArray(fragments.code, [...cmd.sources])), undefined, [], 40);
       const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, { sources: cmd.sources, limit: 40 });
       const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId, { sources: cmd.sources, limit: 40 });
+      const digests = cmd.scope === 'personal' ? [] : await projectDigestMemoryEvidence(
+        tx, actor.projectId, sources => verifyLiveProjectSources(tx, actor, sources), { sources: cmd.sources },
+      );
       const materialSources = new Set(materials.map(row => row.data.source));
-      return [...rows, ...materials, ...documents.filter(row => !materialSources.has(row.data.source))].map(row => row.data);
+      return [
+        ...rows,
+        ...materials,
+        ...documents.filter(row => !materialSources.has(row.data.source)),
+        ...digests,
+      ].map(row => row.data);
     });
   }
 
@@ -379,7 +569,32 @@ export function createMemorySliceUseCases(db: Db) {
     return db.transaction(async tx => {
       const actor = await authorize(tx, cmd, 'read');
       if (cmd.scope !== 'project' && cmd.scope !== 'personal') reject('memory_invalid', '请指定单个记忆范围');
-      const active = cmd.scope === 'project' ? or(isNull(receipts.topic_id), and(
+      const status = {
+        discussed: '此条在议题讨论中记录。方案是否采纳应查决定；原文引用的提交或测试可独立证明对应的代码或本地验证事实。',
+        confirmed: '方案已确认。此来源只证明作出了决定，实施、测试或上线需要另外的执行证据。',
+        preference: '这是本人范围的记录，适用范围见 applicability。工作习惯与单次实测笔记应按原文区分，执行操作依照当次授权。',
+        documented: '这是项目文档当前修订的摘录，文档记载不代表方案已确认或实际已完成。完整原文用 read_memory_document 按 nextOffset 分页读取。',
+      } as const;
+
+      // De-OpenViking personal brief: project-specific preferences take priority;
+      // when total active preferences fit <= 3,200 chars (<= 32 items), return all with zero search miss.
+      if (cmd.scope === 'personal') {
+        const personalRows = (await visibleRows(tx, actor, 'personal', undefined, undefined, [], 64))
+          .sort((a, b) => Number(b.applicability === 'project') - Number(a.applicability === 'project'));
+        const totalChars = personalRows.reduce((sum, row) => sum + row.data.text.length, 0);
+        const maxItems = totalChars <= 3200 ? 32 : 16;
+        let remaining = totalChars <= 3200 ? 3200 : 4800;
+        const output = [];
+        for (const { data: row } of personalRows) {
+          if (output.length >= maxItems) break;
+          if (row.text.length > remaining) continue;
+          output.push({ ...row, evidenceStatus: status.preference });
+          remaining -= row.text.length;
+        }
+        return output;
+      }
+
+      const active = or(isNull(receipts.topic_id), and(
         ne(schema.requirementTopics.status, 'archived'),
         eq(schema.requirements.current_revision, receipts.revision_after),
         or(
@@ -392,25 +607,25 @@ export function createMemorySliceUseCases(db: Db) {
             sql`not exists (select 1 from requirement_topic_entries newer where newer.topic_id = ${entries.topic_id}
               and newer.entry_type = 'decision' and newer.withdrawn_at is null and newer.id > ${entries.id})`),
         ),
-      )) : undefined;
-      const fragmentRows = await visibleRows(tx, actor, cmd.scope, active);
-      const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId);
-      const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId);
+      ));
+      const fragmentRows = await visibleRows(tx, actor, 'project', active);
+      const documents = await documentMemoryEvidence(tx, actor.projectId);
+      const materials = await projectMaterialMemoryEvidence(tx, actor.projectId);
+      const digests = await projectDigestMemoryEvidence(tx, actor.projectId, sources => verifyLiveProjectSources(tx, actor, sources));
       const projectRows = [...materials, ...documents];
-      const rows = [...fragmentRows.slice(0, 2), ...projectRows.slice(0, 2), ...fragmentRows.slice(2), ...projectRows.slice(2)];
+      const rows = [...digests.slice(0, 1), ...fragmentRows.slice(0, 2), ...projectRows.slice(0, 2), ...fragmentRows.slice(2), ...projectRows.slice(2)];
       // Budget whole excerpts. Truncating a qualification could reverse a decision.
-      const status = {
-        discussed: '此条在议题讨论中记录。方案是否采纳应查决定；原文引用的提交或测试可独立证明对应的代码或本地验证事实。',
-        confirmed: '方案已确认。此来源只证明作出了决定，实施、测试或上线需要另外的执行证据。',
-        preference: '这是本人范围的记录，适用范围见 applicability。工作习惯与单次实测笔记应按原文区分，执行操作依照当次授权。',
-        documented: '这是项目文档当前修订的摘录，文档记载不代表方案已确认或实际已完成。完整原文用 read_memory_document 按 nextOffset 分页读取。',
-      } as const;
       const result = [];
       let remaining = 4800;
-      for (const {data:row} of rows) {
+      for (const { data: row } of rows) {
         if (result.length === 6) break;
         if (row.text.length > remaining) continue;
-        result.push({ ...row, evidenceStatus: 'sourceKind' in row && row.sourceKind === 'project_material' ? row.evidenceStatus : status[row.state] });
+        result.push({
+          ...row,
+          evidenceStatus: 'sourceKind' in row && (row.sourceKind === 'project_material' || row.sourceKind === 'project_digest')
+            ? row.evidenceStatus
+            : status[row.state],
+        });
         remaining -= row.text.length;
       }
       return result;

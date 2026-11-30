@@ -1,3 +1,4 @@
+import { quotedInSource, writtenLikeSource } from '@team-synergy/application';
 import { DomainError } from '@team-synergy/domain';
 import { beginMemoryModelRequest } from './memory-observability.js';
 
@@ -69,6 +70,9 @@ export async function extractMemoryParts(source: string, fetchImpl: typeof fetch
   const parts: MemoryPart[] = [];
   for (const [id,text] of clauses.entries()) {
     const label = found.get(id);
+    if ((label === 'discussion' || label === 'preference') && (!quotedInSource(input, text) || !writtenLikeSource(input, text))) {
+      throw clarify();
+    }
     if (label === 'discussion' && proposal.test(text) && !sensitive.test(text) && !operation.test(text)
       && !compoundOrPersonal.test(text) && !/[,，：:？?]|我的|我家|这次|但是|不过|暂不|尚未决定是否发布/u.test(text)) {
       parts.push({ kind: 'discussion', text });

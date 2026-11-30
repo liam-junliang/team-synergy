@@ -15,6 +15,7 @@ const messages: Record<string, string> = {
   memory_source_changed: '来源版本已变化，请核对后创建新事件。',
   memory_model_unavailable: '整理服务暂不可用，可重试此事件。',
   memory_no_material: '此事件只用于当次工作，没有形成长期记忆。',
+  memory_revoked_previously: '此内容此前已被撤回，不会重复自动记录。',
   memory_capture_failed: '整理暂未完成，可重试或检查服务状态。',
 };
 const view = (job: Job) => ({ captureCode: job.code, status: job.status, attempts: job.attempts,
@@ -126,7 +127,7 @@ export async function processNextMemoryCapture(db: Db, extract = extractMemoryPa
       // transaction holds the job row while domain writes and ACK commit.
       const memory = createMemorySliceUseCases(tx as unknown as Db);
       const replayed = await memory.replay(command);
-      const result = replayed ?? (parts ? await memory.capture({ ...command, parts }) : null);
+      const result = replayed ?? (parts ? await memory.capture({ ...command, parts, skipRevoked: true }) : null);
       if (!result) throw new DomainError('memory_capture_failed', '来源无法恢复。');
       await tx.execute(sql`update memory_capture_jobs set status='completed',result_json=${JSON.stringify(result)},
         last_error_code=null,lease_until=null,updated_at=now() where code=${job.code} and attempts=${job.attempts} and status='processing'`);
@@ -134,7 +135,7 @@ export async function processNextMemoryCapture(db: Db, extract = extractMemoryPa
     });
   } catch (error) {
     const code = error instanceof DomainError ? error.code : 'memory_capture_failed';
-    const status = code === 'memory_no_material' ? 'skipped' :
+    const status = code === 'memory_no_material' || code === 'memory_revoked_previously' ? 'skipped' :
       ['memory_needs_clarification','memory_ambiguous','memory_source_changed','memory_revision_conflict',
         'memory_head_conflict','memory_scope_mismatch','memory_proposal_changed'].includes(code) ? 'needs_clarification' : 'failed';
     await db.$client.query(`update memory_capture_jobs set status=$3,last_error_code=$4,lease_until=null,updated_at=now()

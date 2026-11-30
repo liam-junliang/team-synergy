@@ -3,13 +3,14 @@ import type { PersonalMemoryListView, PersonalMemoryView } from '@team-synergy/c
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
+import { isMemoryReviewNeeded, memoryRevocationHash, weightedSearchTsvectorSql } from './memory-tokenizer.js';
 import { codeCondition, createPublicCode } from './public-code.js';
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type Identity = { principalCode: string };
 type Target = Identity & { source: string };
 type Change = Target & { expectedRevision: number; reason?: string };
-const { memoryFragments: fragments, memoryCaptureReceipts: receipts, memoryProjectionJobs: jobs } = schema;
+const { memoryFragments: fragments, memoryCaptureReceipts: receipts, memoryProjectionJobs: jobs, memoryRevocations: revocations } = schema;
 function fail(code: string, message: string): never { throw new DomainError(code, message); }
 const iso = (value: Date) => value.toISOString();
 
@@ -44,10 +45,13 @@ async function view(tx: Tx, rootId: bigint): Promise<PersonalMemoryView> {
   const priority = ['needs_reconcile', 'processing', 'pending'] as const;
   const status = priority.find(status => pending.some(job => job?.status === status)) ?? (latest.job?.status ?? 'not_queued');
   const lastError = pending.find(job => job?.last_error)?.last_error;
+  const active = latest.fragment.withdrawn_at === null;
   return { source: root.fragment.code, revisionSource: latest.fragment.code, revision: latest.fragment.revision,
-    text: latest.fragment.text, status: latest.fragment.withdrawn_at === null ? 'active' : 'withdrawn',
+    text: latest.fragment.text, status: active ? 'active' : 'withdrawn',
     applicability: root.fragment.applicability, projectCode: root.projectCode, projectName: root.projectName,
     createdAt: iso(root.fragment.created_at), updatedAt: iso(latest.fragment.created_at),
+    lastVerifiedAt: iso(latest.fragment.last_verified_at),
+    reviewNeeded: active && isMemoryReviewNeeded(latest.fragment.last_verified_at),
     provenance: { receiptCode: root.receipt.code, sessionId: root.receipt.session_key, eventId: root.receipt.event_key },
     projection: { status, operation: latest.job?.operation ?? (latest.fragment.withdrawn_at ? 'delete' : 'upsert'),
       generation: latest.job?.generation ?? 0, cleanupPending, ...(lastError ? { lastError } : {}) },
@@ -99,22 +103,65 @@ export function createPersonalMemoryUseCases(db: Db) {
         .orderBy(desc(fragments.revision)).limit(1).for('update');
       if (!current || current.revision !== cmd.expectedRevision) fail('memory_revision_conflict', '个人记忆已变化，请重新读取');
       if (withdrawal && current.withdrawn_at !== null) fail('memory_already_withdrawn', '个人记忆已撤回');
+      const [origin] = await tx.select({ projectId: receipts.project_id }).from(receipts).where(eq(receipts.id, current.receipt_id)).limit(1);
+      if (!origin) fail('memory_not_found', '找不到个人记忆来源');
       const previous = await tx.select({ id: fragments.id }).from(fragments).where(or(eq(fragments.id, rootId), eq(fragments.root_id, rootId)));
       // Requeue cleanup with a new fence. A worker holding the old upsert lease
       // cannot acknowledge it over this deletion intent.
       await tx.update(jobs).set({ operation: 'delete', generation: sql`${jobs.generation} + 1`, status: 'pending',
         lease_until: null, last_error: null, attempts: 0 }).where(inArray(jobs.fragment_id, previous.map(row => row.id)));
-      const [next] = await tx.insert(fragments).values({ code: createPublicCode(), receipt_id: current.receipt_id,
-        state: 'preference', applicability: current.applicability, text: withdrawal ? current.text : text,
+      const nextCode = createPublicCode();
+      const nextText = withdrawal ? current.text : text;
+      const nowTime = new Date();
+      const [next] = await tx.insert(fragments).values({ code: nextCode, receipt_id: current.receipt_id,
+        state: 'preference', applicability: current.applicability, text: nextText,
         root_id: rootId, supersedes_id: current.id, revision: current.revision + 1,
-        withdrawn_at: withdrawal ? new Date() : null, withdrawn_by: withdrawal ? principalId : null,
-        change_reason: cmd.reason?.trim() ?? null }).returning({ id: fragments.id });
+        withdrawn_at: withdrawal ? nowTime : null, withdrawn_by: withdrawal ? principalId : null,
+        change_reason: cmd.reason?.trim() ?? null,
+        search_tsv: withdrawal ? null : weightedSearchTsvectorSql({ a: nextCode, b: nextText, c: 'preference' }),
+        last_verified_at: nowTime }).returning({ id: fragments.id });
       if (!next) throw new Error('Personal memory revision insert failed');
+      if (withdrawal) {
+        const hash = memoryRevocationHash(current.text);
+        if (hash) {
+          await tx.insert(revocations).values({
+            project_id: origin.projectId,
+            principal_id: principalId,
+            scope: 'personal',
+            applicability: current.applicability,
+            normalized_hash: hash,
+          }).onConflictDoNothing();
+        }
+      } else {
+        const hashes = [...new Set([memoryRevocationHash(current.text), memoryRevocationHash(text)].filter(Boolean))];
+        if (hashes.length) {
+          await tx.delete(revocations).where(and(
+            eq(revocations.principal_id, principalId),
+            eq(revocations.scope, 'personal'),
+            inArray(revocations.normalized_hash, hashes),
+          ));
+        }
+      }
       await tx.insert(jobs).values({ fragment_id: next.id, engine: 'openviking', operation: withdrawal ? 'delete' : 'upsert' });
+      return view(tx, rootId);
+    });
+  }
+  async function renew(cmd: Change): Promise<PersonalMemoryView> {
+    if (!Number.isSafeInteger(cmd.expectedRevision) || cmd.expectedRevision < 1) {
+      fail('memory_invalid', '个人记忆版本无效');
+    }
+    return db.transaction(async tx => {
+      const principalId = await owner(tx, cmd), rootId = await rootFor(tx, principalId, cmd.source);
+      await lockAggregate(tx, 'personal_memory', rootId);
+      const [current] = await tx.select().from(fragments).where(or(eq(fragments.id, rootId), eq(fragments.root_id, rootId)))
+        .orderBy(desc(fragments.revision)).limit(1).for('update');
+      if (!current || current.revision !== cmd.expectedRevision) fail('memory_revision_conflict', '个人记忆已变化，请重新读取');
+      if (current.withdrawn_at !== null) fail('memory_already_withdrawn', '已撤回记忆需编辑后恢复');
+      await tx.update(fragments).set({ last_verified_at: new Date() }).where(eq(fragments.id, current.id));
       return view(tx, rootId);
     });
   }
   const edit = (cmd: Change & { text: string }) => change(cmd, false);
   const withdraw = (cmd: Change) => change(cmd, true);
-  return { list, read, edit, withdraw };
+  return { list, read, edit, withdraw, renew };
 }

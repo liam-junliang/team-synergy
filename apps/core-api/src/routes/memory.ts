@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { createMemoryCenterUseCases, createMemorySliceUseCases } from '@team-synergy/application';
+import { createMemoryCenterUseCases, createMemorySliceUseCases, createProjectMemoryDigestUseCases } from '@team-synergy/application';
 import { MemoryBindingQuery, MemoryBriefInput, MemoryCaptureInput, MemoryDocumentReadInput, MemorySearchQuery, MemorySourcesInput, PublicCodeSchema } from '@team-synergy/contracts';
+import { z } from 'zod';
 import { DomainError } from '@team-synergy/domain';
 import type { Db } from '@team-synergy/persistence';
 import { hasAuthenticatedSession, unauthorized } from '../auth.js';
@@ -39,7 +40,9 @@ export function registerMemoryCenterRoutes(app: FastifyInstance, db: Db, engines
 
 export function registerMemoryRoutes(app: FastifyInstance, db: Db, { engines, captureEnabled, readEnabled }: MemoryRouteOptions) {
   const memory = createMemorySliceUseCases(db);
+  const digests = createProjectMemoryDigestUseCases(db);
   const base = '/projects/:projectCode/memory';
+  const digestRefreshBody = z.object({ summaryText: z.string().trim().min(1).max(4000).optional() }).strict();
 
   async function handle(request: Request, reply: FastifyReply, action: (actor: Actor) => Promise<unknown>) {
     reply.header('Cache-Control', 'no-store');
@@ -111,7 +114,8 @@ export function registerMemoryRoutes(app: FastifyInstance, db: Db, { engines, ca
     if (explain) {
       const trace = Object.fromEntries(rows.map(row => {
         const channels = Object.entries(matches).filter(([,refs])=>row.externalRef && refs.includes(row.externalRef)).map(([name])=>name);
-        return [row.data.source, row.literal ? ['literal',...channels] : channels];
+        const nativeChannels = [...(row.literal ? ['literal'] : []), ...(!row.literal && 'fts' in row && row.fts ? ['fts'] : [])];
+        return [row.data.source, [...nativeChannels, ...channels]];
       }));
       reply.header('X-TSP-Memory-Matches', JSON.stringify(trace));
     }
@@ -134,6 +138,15 @@ export function registerMemoryRoutes(app: FastifyInstance, db: Db, { engines, ca
     const input = MemoryBriefInput.safeParse(request.body);
     if (!input.success) throw new DomainError('invalid_request', '请选择项目背景或个人偏好。');
     return memory.brief({ ...actor, scope: input.data.scope });
+  }));
+  app.get(base + '/digests/latest', { logLevel: 'silent' }, (request: Request, reply) => handle(request, reply, async actor => {
+    return digests.readLatest(actor);
+  }));
+  app.post(base + '/digests/refresh', { bodyLimit: 16 * 1024 }, (request: Request, reply) => handle(request, reply, async actor => {
+    const input = digestRefreshBody.safeParse(request.body ?? {});
+    if (!input.success) throw new DomainError('invalid_request', '演进摘要参数无效。');
+    const customSummary = input.data.summaryText;
+    return digests.refresh(actor, customSummary !== undefined ? () => customSummary : undefined);
   }));
   app.get(base + '/binding', (request: Request, reply) => handle(request, reply, async actor => {
     if (request.query && Object.keys(request.query).length === 0) return memory.inspect(actor);

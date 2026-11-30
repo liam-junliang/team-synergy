@@ -21,7 +21,9 @@ const parents = {
   memory_capture_receipts: 'project_id:projects principal_id:users topic_id:requirement_topics requirement_id:requirements',
   memory_fragments: 'receipt_id:memory_capture_receipts entry_id:requirement_topic_entries adopted_from_id:memory_fragments root_id:memory_fragments supersedes_id:memory_fragments withdrawn_by:users',
   memory_projection_jobs: 'fragment_id:memory_fragments project_document_revision_id:project_document_revisions material_index_id:project_material_index_versions',
+  memory_revocations: 'project_id:projects principal_id:users',
   project_memory_bindings: 'project_id:projects updated_by:users',
+  project_memory_digests: 'project_id:projects',
   remote_mcp_grants: 'project_id:projects principal_id:users oauth_client_id:remote_mcp_oauth_clients',
   remote_mcp_oauth_requests: 'project_id:projects principal_id:users client_id:remote_mcp_oauth_clients',
   remote_mcp_oauth_refresh_tokens: 'grant_id:remote_mcp_grants',
@@ -192,7 +194,7 @@ const projectScopes: Record<string,string> = {
 for (const table of ['project_repositories','project_workspaces','project_document_folders','project_documents','system_agent_jobs','code_hosted_analysis_jobs',
   'project_modules','project_phases','project_milestones','requirement_documents','requirement_ideas','requirement_topics','design_prototypes',
   'architecture_documents','features','requirement_baselines','context_snapshots','artifacts','context_graphs','test_cases','test_assets',
-  'test_executions','intake_batches','intake_bindings','project_skill_installations','memory_capture_jobs','memory_capture_receipts','project_memory_bindings','remote_mcp_grants']) projectScopes[table] = `SELECT id,project_id FROM ${table}`;
+  'test_executions','intake_batches','intake_bindings','project_skill_installations','memory_capture_jobs','memory_capture_receipts','memory_revocations','project_memory_bindings','project_memory_digests','remote_mcp_grants']) projectScopes[table] = `SELECT id,project_id FROM ${table}`;
 for (const [table,column,target] of [
   ['memory_fragments','receipt_id','memory_capture_receipts'],['memory_projection_jobs','fragment_id','memory_fragments'],
   ['project_document_revisions','document_id','project_documents'],['requirement_document_revisions','document_id','requirement_documents'],

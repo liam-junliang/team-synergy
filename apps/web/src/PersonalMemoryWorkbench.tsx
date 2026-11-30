@@ -8,7 +8,7 @@ import { listProjects } from './api';
 import { memoryCenterKey } from './memoryCenterApi';
 import {
   editPersonalMemory, getPersonalMemory, listPersonalMemory, personalMemoryConflict,
-  personalMemoryDetailKey, personalMemoryListKey, personalMemoryQueryKey, withdrawPersonalMemory,
+  personalMemoryDetailKey, personalMemoryListKey, personalMemoryQueryKey, renewPersonalMemory, withdrawPersonalMemory,
   type PersonalMemoryEdit, type PersonalMemoryFilter, type PersonalMemoryView, type PersonalMemoryWithdraw,
 } from './personalMemoryApi';
 
@@ -83,14 +83,16 @@ export function PersonalMemoryWithdrawal({ value, onWithdraw, onCancel }: {
   </form>;
 }
 
-export function PersonalMemoryDetails({ value, onEdit, onWithdraw }: {
-  value: PersonalMemoryView; onEdit: () => void; onWithdraw: () => void;
+export function PersonalMemoryDetails({ value, onEdit, onWithdraw, onRenew, renewing = false }: {
+  value: PersonalMemoryView; onEdit: () => void; onWithdraw: () => void; onRenew?: () => void; renewing?: boolean;
 }) {
   const cleanup = value.projection.cleanupPending;
+  const reviewNeeded = value.status === 'active' && value.reviewNeeded === true;
   return <article aria-label={t('个人记忆详情')} className="space-y-5">
-    <div className="flex flex-wrap items-start justify-between gap-3"><div><div className="flex flex-wrap items-center gap-2"><h2 className="text-base font-bold text-slate-900">{t('记忆详情')}</h2><span className={`rounded-md px-2 py-0.5 text-xs ${value.status === 'active' ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>{t(stateLabel[value.status])}</span></div>
+    <div className="flex flex-wrap items-start justify-between gap-3"><div><div className="flex flex-wrap items-center gap-2"><h2 className="text-base font-bold text-slate-900">{t('记忆详情')}</h2><span className={`rounded-md px-2 py-0.5 text-xs ${value.status === 'active' ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>{t(stateLabel[value.status])}</span>{reviewNeeded && <span className="rounded-md bg-amber-50 px-2 py-0.5 text-xs text-amber-800">{t('待复审')}</span>}</div>
       <p className="mt-1 text-xs text-slate-500">{t('当前修订 r{revision}', { revision: value.revision })}{' · '}{date(value.updatedAt)}</p></div>
-      <div className="flex gap-2"><button type="button" onClick={onEdit} className="ui-button ui-button-secondary text-xs">{t(value.status === 'withdrawn' ? '编辑并恢复' : '编辑')}</button>{value.status === 'active' && <button type="button" onClick={onWithdraw} className="ui-button ui-button-secondary text-xs text-amber-900">{t('撤回')}</button>}</div></div>
+      <div className="flex flex-wrap gap-2">{reviewNeeded && onRenew && <button type="button" disabled={renewing} onClick={onRenew} className="ui-button ui-button-secondary text-xs text-cyan-800">{t(renewing ? '正在确认…' : '确认仍有效')}</button>}<button type="button" onClick={onEdit} className="ui-button ui-button-secondary text-xs">{t(value.status === 'withdrawn' ? '编辑并恢复' : '编辑')}</button>{value.status === 'active' && <button type="button" onClick={onWithdraw} className="ui-button ui-button-secondary text-xs text-amber-900">{t('撤回')}</button>}</div></div>
+    {reviewNeeded && <p role="status" className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs leading-5 text-amber-900">{t('超过 30 天未复审，检索排序已轻微降权；确认后恢复正常权重。')}</p>}
     <p className="whitespace-pre-wrap break-words rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm leading-7 text-slate-800">{value.text}</p>
     <dl className="grid gap-4 text-sm sm:grid-cols-2"><div><dt className="text-xs text-slate-500">{t('可见范围')}</dt><dd className="mt-1 font-medium text-slate-800">{t('仅本人可见')}</dd></div><div><dt className="text-xs text-slate-500">{t('适用范围')}</dt><dd className="mt-1 font-medium text-slate-800">{t(value.applicability === 'account' ? '跨项目个人偏好' : '仅当前项目')}{value.applicability === 'project' && <span className="ml-2 break-words text-xs text-slate-500">{value.projectName ?? value.projectCode}</span>}</dd></div></dl>
     <section aria-label={t('个人记忆同步状态')} className="rounded-xl border border-slate-200 p-4"><h3 className="text-xs font-semibold text-slate-600">{t('检索与清理状态')}</h3><p role="status" className={`mt-2 text-sm font-medium ${value.projection.status === 'needs_reconcile' ? 'text-amber-800' : 'text-slate-800'}`}>{t(syncLabel[value.projection.status])}</p>
@@ -119,6 +121,7 @@ export function PersonalMemoryWorkbench({ ownerCode, initialProject, embedded = 
   }, enabled: Boolean(source), retry: false, refetchInterval: 5000 });
   const edit = useMutation({ mutationFn: ({ code, input }: { code: string; input: PersonalMemoryEdit }) => editPersonalMemory(code, input) });
   const withdraw = useMutation({ mutationFn: ({ code, input }: { code: string; input: PersonalMemoryWithdraw }) => withdrawPersonalMemory(code, input) });
+  const renew = useMutation({ mutationFn: ({ code, expectedRevision }: { code: string; expectedRevision: number }) => renewPersonalMemory(code, { expectedRevision }) });
   const occupied = operation !== null;
   useEffect(() => { onBusyChange?.(occupied); return () => onBusyChange?.(false); }, [occupied, onBusyChange]);
   const current = detail.data?.source === source ? detail.data : undefined;
@@ -126,11 +129,11 @@ export function PersonalMemoryWorkbench({ ownerCode, initialProject, embedded = 
   for (const value of list.data?.items ?? []) if (!projects.has(value.projectCode)) projects.set(value.projectCode, value.projectName ?? value.projectCode);
   if (initialProject && !projects.has(initialProject)) projects.set(initialProject, initialProject);
   async function refresh() { await Promise.all([list.refetch(), ...(source ? [detail.refetch()] : [])]); }
-  async function changed(value: PersonalMemoryView, action: 'edit' | 'withdraw') {
+  async function changed(value: PersonalMemoryView, action: 'edit' | 'withdraw' | 'renew') {
     client.setQueryData(personalMemoryDetailKey(ownerCode, value.source), value);
     setSelected(value.source);
     setOperation(null);
-    setMessage(action === 'withdraw' ? '记忆已撤回。' : '新修订已保存。');
+    setMessage(action === 'withdraw' ? '记忆已撤回。' : action === 'renew' ? '已确认记忆仍然有效。' : '新修订已保存。');
     await Promise.all([client.invalidateQueries({ queryKey: personalMemoryQueryKey(ownerCode) }),
       client.invalidateQueries({ queryKey: memoryCenterKey(ownerCode).slice(0, 2) })]);
   }
@@ -144,13 +147,13 @@ export function PersonalMemoryWorkbench({ ownerCode, initialProject, embedded = 
     {message && <p role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{t(message)}</p>}
     <div className="grid items-start gap-5 lg:grid-cols-[minmax(250px,320px)_minmax(0,1fr)]">
       <section aria-label={t('个人记忆列表')} className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm"><div className="border-b border-slate-100 px-4 py-3"><h2 className="text-sm font-semibold text-slate-800">{t('记忆条目')}</h2>{occupied && <p className="mt-1 text-xs text-slate-500">{t('完成或取消当前操作后可切换记忆。')}</p>}</div>
-        {list.isPending ? <p role="status" className="p-5 text-sm text-slate-500">{t('正在读取个人记忆…')}</p> : list.error ? <div role="alert" className="space-y-3 p-5 text-sm text-rose-700"><p>{t('个人记忆暂时无法读取，请重试。')}</p><button type="button" onClick={() => void list.refetch()} className="ui-button ui-button-secondary text-xs">{t('重试')}</button></div> : list.data?.items.length ? <ul className="divide-y divide-slate-100">{list.data.items.map(value => <li key={value.source}><button type="button" aria-pressed={source === value.source} disabled={occupied} onClick={() => { setSelected(value.source); setMessage(''); }} className={`w-full space-y-2 border-l-2 p-4 text-left transition disabled:cursor-default ${source === value.source ? 'border-cyan-500 bg-cyan-50/60' : 'border-transparent hover:bg-slate-50'}`}><p className="line-clamp-3 break-words text-sm leading-6 text-slate-800">{value.text}</p><div className="flex flex-wrap gap-2 text-[11px] text-slate-500"><span>{t(value.applicability === 'account' ? '跨项目' : '项目内')}</span><span>{t(stateLabel[value.status])}</span><span>r{value.revision}</span></div></button></li>)}</ul> : <div className="space-y-2 p-5"><p className="text-sm font-medium text-slate-700">{t(status === 'withdrawn' ? '还没有撤回的记忆' : '这里还没有记忆')}</p><p className="text-xs leading-6 text-slate-500">{t('接入 Agent 后，明确表达你的个人偏好，会话整理完成后会显示在这里。')}</p></div>}
+        {list.isPending ? <p role="status" className="p-5 text-sm text-slate-500">{t('正在读取个人记忆…')}</p> : list.error ? <div role="alert" className="space-y-3 p-5 text-sm text-rose-700"><p>{t('个人记忆暂时无法读取，请重试。')}</p><button type="button" onClick={() => void list.refetch()} className="ui-button ui-button-secondary text-xs">{t('重试')}</button></div> : list.data?.items.length ? <ul className="divide-y divide-slate-100">{list.data.items.map(value => <li key={value.source}><button type="button" aria-pressed={source === value.source} disabled={occupied} onClick={() => { setSelected(value.source); setMessage(''); }} className={`w-full space-y-2 border-l-2 p-4 text-left transition disabled:cursor-default ${source === value.source ? 'border-cyan-500 bg-cyan-50/60' : 'border-transparent hover:bg-slate-50'}`}><p className="line-clamp-3 break-words text-sm leading-6 text-slate-800">{value.text}</p><div className="flex flex-wrap gap-2 text-[11px] text-slate-500"><span>{t(value.applicability === 'account' ? '跨项目' : '项目内')}</span><span>{t(stateLabel[value.status])}</span>{value.status === 'active' && value.reviewNeeded && <span className="text-amber-700">{t('待复审')}</span>}<span>r{value.revision}</span></div></button></li>)}</ul> : <div className="space-y-2 p-5"><p className="text-sm font-medium text-slate-700">{t(status === 'withdrawn' ? '还没有撤回的记忆' : '这里还没有记忆')}</p><p className="text-xs leading-6 text-slate-500">{t('接入 Agent 后，明确表达你的个人偏好，会话整理完成后会显示在这里。')}</p></div>}
         {list.data?.truncated && <p className="border-t border-slate-100 p-4 text-xs text-amber-800">{t('这里只显示部分记忆，可以按项目缩小范围查看。')}</p>}
       </section>
       <section aria-label={t('所选个人记忆')} className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         {source ? detail.isPending ? <p role="status" className="text-sm text-slate-500">{t('正在读取记忆详情…')}</p> : detail.error && !occupied ? <div role="alert" className="space-y-3 text-sm text-rose-700"><p>{t('这条记忆暂不可用，请刷新后重新选择。')}</p><button type="button" className="ui-button ui-button-secondary text-xs" onClick={() => void detail.refetch()}>{t('重试')}</button></div> : current ? <div className="space-y-5">
           {detail.error && occupied && <p role="alert" className="text-xs text-amber-900">{t('当前版本暂时无法刷新，你的草稿仍然保留。')}</p>}
-          {operation?.kind === 'edit' ? <PersonalMemoryEditor value={current} onCancel={() => setOperation(null)} onRefresh={() => detail.refetch()} onSave={async input => changed(await edit.mutateAsync({ code: operation.source, input }), 'edit')} /> : operation?.kind === 'withdraw' ? <PersonalMemoryWithdrawal value={current} onCancel={() => setOperation(null)} onWithdraw={async input => changed(await withdraw.mutateAsync({ code: operation.source, input }), 'withdraw')} /> : <PersonalMemoryDetails value={current} onEdit={() => setOperation({ kind: 'edit', source: current.source })} onWithdraw={() => setOperation({ kind: 'withdraw', source: current.source })} />}
+          {operation?.kind === 'edit' ? <PersonalMemoryEditor value={current} onCancel={() => setOperation(null)} onRefresh={() => detail.refetch()} onSave={async input => changed(await edit.mutateAsync({ code: operation.source, input }), 'edit')} /> : operation?.kind === 'withdraw' ? <PersonalMemoryWithdrawal value={current} onCancel={() => setOperation(null)} onWithdraw={async input => changed(await withdraw.mutateAsync({ code: operation.source, input }), 'withdraw')} /> : <PersonalMemoryDetails value={current} renewing={renew.isPending} onRenew={() => void renew.mutateAsync({ code: current.source, expectedRevision: current.revision }).then(next => changed(next, 'renew')).catch(() => setMessage('记忆操作未完成，请稍后重试。'))} onEdit={() => setOperation({ kind: 'edit', source: current.source })} onWithdraw={() => setOperation({ kind: 'withdraw', source: current.source })} />}
         </div> : null : <div className="py-12 text-center text-sm text-slate-400">{t('选择一条记忆查看内容、来源与修订。')}</div>}
       </section>
     </div>

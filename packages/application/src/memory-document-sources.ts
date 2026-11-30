@@ -1,6 +1,7 @@
 import { and, desc, eq, exists, inArray, not, or, sql } from 'drizzle-orm';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
+import { toOrTsQuery } from './memory-tokenizer.js';
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 const { projectDocuments: documents, projectDocumentRevisions: revisions, memoryProjectionJobs: jobs } = schema;
@@ -14,11 +15,16 @@ function pageEnd(content: string, end: number) {
 }
 
 export async function documentMemoryEvidence(tx: Tx, projectId: bigint, input: {
-  query?: string; engineRefs?: readonly string[]; sources?: readonly string[]; limit?: number;
+  query?: string; alternates?: readonly string[]; engineRefs?: readonly string[]; sources?: readonly string[]; limit?: number;
 } = {}) {
   if (input.sources && !input.sources.length) return [];
   const refs = input.engineRefs ?? [];
   const literal = input.query ? sql<boolean>`strpos(lower(${revisions.title} || E'\n' || ${revisions.content}), lower(${input.query})) > 0` : sql<boolean>`false`;
+  const tsQueries = (input.query ? [input.query, ...(input.alternates ?? [])] : [])
+    .map(item => toOrTsQuery(item)).filter((item): item is string => Boolean(item));
+  const ftsMatch = tsQueries.length
+    ? or(...tsQueries.map(tsq => sql`to_tsvector('simple', tsp_bilingual_tokens(${revisions.title} || ' ' || substring(${revisions.content} from 1 for 4000))) @@ to_tsquery('simple', ${tsq})`))
+    : undefined;
   const engineMatch = refs.length ? exists(tx.select({ id: jobs.id }).from(jobs).where(and(
     eq(jobs.project_document_revision_id, revisions.id), eq(jobs.status, 'synced'), inArray(jobs.external_ref, [...refs]),
   ))) : undefined;
@@ -26,6 +32,7 @@ export async function documentMemoryEvidence(tx: Tx, projectId: bigint, input: {
     title: sql<string>`substring(${revisions.title} from 1 for 241)`, titleMore: sql<boolean>`char_length(${revisions.title}) > 240`,
     preview: sql<string>`substring(${revisions.content} from 1 for ${previewLimit + 1})`,
     more: sql<boolean>`char_length(${revisions.content}) > ${previewLimit}`, literal, externalRef: jobs.external_ref,
+    updatedAt: documents.updated_at,
   }).from(revisions).innerJoin(documents, eq(documents.id, revisions.document_id))
     .innerJoin(schema.projects, eq(schema.projects.id, documents.project_id))
     .leftJoin(jobs, and(eq(jobs.project_document_revision_id, revisions.id), eq(jobs.status, 'synced')))
@@ -36,15 +43,16 @@ export async function documentMemoryEvidence(tx: Tx, projectId: bigint, input: {
         eq(schema.projectMaterialIndexVersions.project_id, projectId), eq(schema.projectMaterialIndexVersions.source_citation, revisions.code),
         eq(schema.projectMaterialIndexVersions.active, true),
       )))),
-      input.query ? or(literal, engineMatch) : undefined))
+      input.query ? or(literal, ftsMatch, engineMatch) : undefined))
     .orderBy(...(input.query ? [desc(literal)] : []), ...(refs.length ? [sql`array_position(ARRAY[${sql.join(refs.map(ref => sql`${ref}`), sql`, `)}]::text[], ${jobs.external_ref}) asc nulls last`] : []),
       desc(documents.updated_at), desc(revisions.id)).limit(input.limit ?? 30);
   return rows.map(row => {
     const end = pageEnd(row.preview, Math.min(previewLimit, row.preview.length));
     const titleEnd = pageEnd(row.title, Math.min(240, row.title.length));
-    return { literal: row.literal, externalRef: row.externalRef, data: {
+    const cleanTitle = row.title.slice(0, titleEnd);
+    return { literal: row.literal, externalRef: row.externalRef, createdAt: new Date(row.updatedAt), title: cleanTitle, data: {
       source: row.source, sourceKind: 'project_document' as const, state: 'documented' as const, scope: 'project' as const,
-      documentCode: row.documentCode, sourceRevision: row.sourceRevision, title: row.title.slice(0, titleEnd),
+      documentCode: row.documentCode, sourceRevision: row.sourceRevision, title: cleanTitle,
       titleTruncated: row.titleMore || titleEnd < row.title.length, text: row.preview.slice(0, end),
       excerpt: { offset: 0, nextOffset: row.more || end < row.preview.length ? end : null, unit: 'utf16' as const },
     } };

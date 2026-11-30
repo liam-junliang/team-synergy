@@ -29,6 +29,7 @@ const memoryReason = z.string().trim().min(1).max(1000).optional();
 export const PersonalMemoryEditInput = z.object({ expectedRevision: z.number().int().positive().safe(),
   text: z.string().trim().min(1).max(4000), reason: memoryReason }).strict();
 export const PersonalMemoryWithdrawInput = z.object({ expectedRevision: z.number().int().positive().safe(), reason: memoryReason }).strict();
+export const PersonalMemoryRenewInput = z.object({ expectedRevision: z.number().int().positive().safe() }).strict();
 export interface PersonalMemoryRevisionView {
   source: string; revision: number; text: string; status: 'active' | 'withdrawn'; reason?: string; createdAt: string;
 }
@@ -44,6 +45,8 @@ export interface PersonalMemoryView {
   projectName?: string;
   createdAt: string;
   updatedAt: string;
+  lastVerifiedAt?: string;
+  reviewNeeded?: boolean;
   provenance: { receiptCode: string; sessionId: string; eventId: string };
   projection: { status: 'not_queued' | 'pending' | 'processing' | 'synced' | 'needs_reconcile';
     operation: 'upsert' | 'delete'; generation: number; cleanupPending: boolean; lastError?: string };
@@ -66,8 +69,26 @@ export const MemoryDocumentReadInput = z.object({
   .refine(value => value.occurrence === undefined || value.query !== undefined, '匹配位置需要与query一起使用');
 export const MemorySearchQuery = z.object({
   query: z.string().trim().min(1).max(256),
+  alternates: z.array(z.string().trim().min(1).max(128)).max(4).optional(),
   scope: MemoryScope.optional(),
-}).strict();
+  dateFrom: z.string().datetime({ offset: true }).optional(),
+  dateTo: z.string().datetime({ offset: true }).optional(),
+  budgetChars: z.number().int().min(800).max(24000).optional(),
+}).strict().refine(value => {
+  if (!value.dateFrom || !value.dateTo) return true;
+  return Date.parse(value.dateFrom) <= Date.parse(value.dateTo);
+}, '起始时间不能晚于结束时间');
+export type MemorySearchQueryInput = z.infer<typeof MemorySearchQuery>;
+
+export interface ProjectMemoryDigestView {
+  source: string;
+  projectCode: string;
+  periodStart: string;
+  periodEnd: string;
+  text: string;
+  citedSources: string[];
+  createdAt: string;
+}
 
 export type ProjectMemoryBindingState = 'not_enabled' | 'provisioning' | 'ready' | 'failed';
 export type ProjectMemoryProjectionStatus = 'not_queued' | 'pending' | 'processing' | 'synced' | 'needs_reconcile';

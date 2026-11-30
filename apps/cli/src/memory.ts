@@ -74,6 +74,7 @@ export const projectRetrievalPolicy = [
   '有足够片段即可引用，无需补读全文。通常一到两种有针对性的检索后，若仍无明确依据，说明在已查范围未找到并保留未知，不穷举资料、不搜索其他项目、不推测分钟数或保证。复杂问题仅按明确缺口补查；缺少结论就说明缺少结论，不为填满回答而扩展推断或做完整性断言。',
   '严格保留来源的条件、例外与身份含义，不能添加未记载的禁止、保证或责任人。关键项目结论附实际返回的 sourceCitation/source，并标明标题和修订；objectCode 是管理编码，不是不可变出处。未读取正文时只按实际目录摘要或检索片段表达，不声称读过全文。',
   '项目问题的记忆 scope 明确选 project；个人偏好与项目共识分开。讨论、确认与实际落实分别说明，代码和运行结论需对应执行证据；个人偏好或旧授权不能授予本轮提交、推送、合并或分析权限。',
+  '调用 search_memory 检索主题或概念时，若目标可能有同义表述、缩写或中英文对应词，可在 alternates 中提供 1 至 4 个改写词以提升零向量多路融合召回。',
 ] as const;
 
 function memoryGuidance(harness?: string) {
@@ -117,10 +118,24 @@ export async function readMemoryBrief(context: MemoryContext, scope: unknown) {
   return rows;
 }
 
-export async function searchMemory(context: MemoryContext, query: string, scope?: unknown) {
+export async function searchMemory(
+  context: MemoryContext,
+  query: string,
+  scope?: unknown,
+  extra?: { alternates?: string[]; dateFrom?: string; dateTo?: string; budgetChars?: number },
+) {
   if (typeof query !== 'string' || !query.trim() || query.trim().length > 256) throw new DomainError('invalid_query', '请输入 1 至 256 字符的查询');
   if (scope !== undefined && scope !== 'project' && scope !== 'personal') throw new DomainError('invalid_scope', '记忆范围应为 project 或 personal');
-  return valueOf(await context.client.request<unknown[]>('POST', context.route + '/search', { query: query.trim(), scope }));
+  const alternates = extra?.alternates?.map(item => item.trim()).filter(Boolean);
+  if (alternates && (alternates.length > 4 || alternates.some(item => item.length > 128))) {
+    throw new DomainError('invalid_query', 'alternates 最多 4 个且每项不超过 128 字符');
+  }
+  const payload: Record<string, unknown> = { query: query.trim(), scope };
+  if (alternates && alternates.length) payload.alternates = alternates;
+  if (extra?.dateFrom !== undefined) payload.dateFrom = extra.dateFrom;
+  if (extra?.dateTo !== undefined) payload.dateTo = extra.dateTo;
+  if (extra?.budgetChars !== undefined) payload.budgetChars = extra.budgetChars;
+  return valueOf(await context.client.request<unknown[]>('POST', context.route + '/search', payload));
 }
 
 export async function readMemoryDocument(context: MemoryContext, input: { source: string; offset?: number; limit?: number; query?: string; occurrence?: 'first' | 'last' }) {
@@ -155,9 +170,21 @@ export function registerMemoryCommands(program: Command, print: (result: { ok: t
     .description('读取当前项目近期共识或本人适用的偏好').action(async opts => {
       print({ ok: true, data: await readMemoryBrief(memoryContext(), opts.scope) });
     });
-  memory.command('search <query>').option('--scope <scope>', 'project 或 personal，默认使用平台授权检索').description('按当前问题检索记忆').action(async (query, opts) => {
-    print({ ok: true, data: await searchMemory(memoryContext(), query, opts.scope) });
-  });
+  memory.command('search <query>')
+    .option('--scope <scope>', 'project 或 personal，默认使用平台授权检索')
+    .option('--alternate <queries...>', '最多 4 个同义或中英改写词，参与零向量 RRF 融合')
+    .option('--date-from <iso>', '起始 ISO 时间')
+    .option('--date-to <iso>', '结束 ISO 时间')
+    .option('--budget-chars <number>', '返回字符预算（800 至 24000）', Number)
+    .description('按当前问题检索记忆')
+    .action(async (query, opts) => {
+      print({ ok: true, data: await searchMemory(memoryContext(), query, opts.scope, {
+        alternates: opts.alternate,
+        dateFrom: opts.dateFrom,
+        dateTo: opts.dateTo,
+        budgetChars: opts.budgetChars,
+      }) });
+    });
   const personal = memory.command('personal').description('管理本人偏好，source是管理ID，revisionSource才是当前可引用来源');
   personal.command('list').option('--project <code>', '仅列出适用于该项目的本人记忆')
     .option('--status <status>', 'active、withdrawn 或 all', 'active').action(async opts => {
@@ -176,6 +203,11 @@ export function registerMemoryCommands(program: Command, print: (result: { ok: t
     .option('--reason <text>', '撤回理由').description('撤回本人偏好并显示远端清理状态').action(async (source, opts) => {
       print({ ok: true, data: await (await import('./memory-personal.js')).withdrawPersonalMemory(personalMemoryContext(), source,
         { expectedRevision: opts.expectedRevision, reason: opts.reason }) });
+    });
+  personal.command('renew <source>').requiredOption('--expected-revision <number>', '必须是刚读取的当前revision', Number)
+    .description('确认本人偏好仍然有效并刷新 30 天复审时间').action(async (source, opts) => {
+      print({ ok: true, data: await (await import('./memory-personal.js')).renewPersonalMemory(personalMemoryContext(), source,
+        { expectedRevision: opts.expectedRevision }) });
     });
   memory.command('document <source>').option('--offset <number>', '沿用上次 nextOffset', Number)
     .option('--limit <number>', '每次 2 至 8000 字符，默认 4000', Number).option('--query <text>', '定位文档内字面内容，与 offset 二选一')

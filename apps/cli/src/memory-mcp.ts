@@ -24,9 +24,14 @@ const resources = [
 ] as const;
 const search = {
   name: 'search_memory',
-  description: '给定编号、错误码、路径或特定主题时先搜索，公共业务选 project，个人问题只发到 personal。一般近期项目背景用 read_memory_brief；已有足够依据时不要同题再读简报。后续传最新 context_receipt 自动核对变化。缺原文或需逐字引用才用 read_memory_source。新聊天或压缩后无宿主管理时省略回执。偏好不授予执行权限。',
+  description: '给定编号、错误码、路径或特定主题时先搜索，公共业务选 project，个人问题只发到 personal。可选传 1 至 4 个 alternates 同义或中英文改写词参与多路融合检索。一般近期项目背景用 read_memory_brief；已有足够依据时不要同题再读简报。后续传最新 context_receipt 自动核对变化。缺原文或需逐字引用才用 read_memory_source。新聊天或压缩后无宿主管理时省略回执。偏好不授予执行权限。',
   inputSchema: { type: 'object', properties: {
-    query: { type: 'string', minLength: 1, maxLength: 256 }, scope: { type: 'string', enum: ['project', 'personal'] },
+    query: { type: 'string', minLength: 1, maxLength: 256 },
+    alternates: { type: 'array', maxItems: 4, items: { type: 'string', minLength: 1, maxLength: 128 } },
+    scope: { type: 'string', enum: ['project', 'personal'] },
+    dateFrom: { type: 'string', format: 'date-time' },
+    dateTo: { type: 'string', format: 'date-time' },
+    budgetChars: { type: 'integer', minimum: 800, maximum: 24000 },
     context_receipt: receiptSchema,
   }, required: ['query'], additionalProperties: false },
   annotations: { readOnlyHint: true },
@@ -211,8 +216,16 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
       const isBrief = name === brief.name;
       const isSource = name === sourceTool.name;
       const common = ['context_receipt'];
-      const keys = isBrief ? ['scope', ...common] : isSource ? ['source', ...common] : ['query', 'scope', ...common];
-      if (!record(args) || Object.keys(args).some(key => !keys.includes(key)) ||
+      const keys = isBrief ? ['scope', ...common] : isSource ? ['source', ...common] : ['query', 'alternates', 'scope', 'dateFrom', 'dateTo', 'budgetChars', ...common];
+      const validSearchExtras = name !== search.name || !record(args) || (
+        (args.alternates === undefined || (Array.isArray(args.alternates) && args.alternates.length <= 4 &&
+          args.alternates.every(item => typeof item === 'string' && item.trim().length > 0 && item.trim().length <= 128))) &&
+        (args.dateFrom === undefined || (typeof args.dateFrom === 'string' && !Number.isNaN(Date.parse(args.dateFrom)))) &&
+        (args.dateTo === undefined || (typeof args.dateTo === 'string' && !Number.isNaN(Date.parse(args.dateTo)))) &&
+        (args.dateFrom === undefined || args.dateTo === undefined || Date.parse(String(args.dateFrom)) <= Date.parse(String(args.dateTo))) &&
+        (args.budgetChars === undefined || (typeof args.budgetChars === 'number' && Number.isInteger(args.budgetChars) && args.budgetChars >= 800 && args.budgetChars <= 24000))
+      );
+      if (!record(args) || Object.keys(args).some(key => !keys.includes(key)) || !validSearchExtras ||
           (args.context_receipt !== undefined && (typeof args.context_receipt !== 'string' || !args.context_receipt || args.context_receipt.length > 64)) ||
           (isBrief ? (args.scope !== 'project' && args.scope !== 'personal')
           : isSource ? typeof args.source !== 'string' || !args.source || args.source.length > 64
@@ -229,7 +242,12 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
       const base = receipts.begin(context.owner, args.context_receipt as string | undefined, snapshot?.epoch);
       if (restoring) base.sources = new Map(snapshot.sources.map(ref => [ref.source, { version: ref.version }]));
       const data = isSource ? await readSources(context, [String(args.source)]) :
-        isBrief ? await readMemoryBrief(context, args.scope) : await searchMemory(context, String(args.query), args.scope);
+        isBrief ? await readMemoryBrief(context, args.scope) : await searchMemory(context, String(args.query), args.scope, {
+          alternates: args.alternates as string[] | undefined,
+          dateFrom: args.dateFrom as string | undefined,
+          dateTo: args.dateTo as string | undefined,
+          budgetChars: args.budgetChars as number | undefined,
+        });
       const verified = await readSources(context, [...base.sources.keys()]);
       boundContext();
       if (isSource && !data.length) throw new DomainError('memory_source_unavailable', '该来源当前不可读，请重新检索。');

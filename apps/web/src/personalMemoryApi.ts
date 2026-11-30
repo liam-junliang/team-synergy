@@ -6,6 +6,7 @@ export type { PersonalMemoryListView, PersonalMemoryView } from '../../../packag
 export type PersonalMemoryFilter = 'active' | 'withdrawn' | 'all';
 export type PersonalMemoryEdit = { expectedRevision: number; text: string; reason?: string };
 export type PersonalMemoryWithdraw = { expectedRevision: number; reason?: string };
+export type PersonalMemoryRenew = { expectedRevision: number };
 export const personalMemoryQueryKey = (owner: string) => ['personal-memory', owner] as const;
 export const personalMemoryListKey = (owner: string, status: PersonalMemoryFilter, project?: string) => [...personalMemoryQueryKey(owner), 'list', status, project ?? ''] as const;
 export const personalMemoryDetailKey = (owner: string, source: string) => [...personalMemoryQueryKey(owner), 'detail', source] as const;
@@ -30,6 +31,9 @@ export async function editPersonalMemory(source: string, input: PersonalMemoryEd
 }
 export async function withdrawPersonalMemory(source: string, input: PersonalMemoryWithdraw) {
   return checked(await fetchEnvelope<PersonalMemoryView>(location(source) + '/withdraw', { method: 'POST', body: JSON.stringify(input) }), source);
+}
+export async function renewPersonalMemory(source: string, input: PersonalMemoryRenew) {
+  return checked(await fetchEnvelope<PersonalMemoryView>(location(source) + '/renew', { method: 'POST', body: JSON.stringify(input) }), source);
 }
 export function personalMemoryConflict(error: unknown) {
   return error instanceof ApiError && error.status === 409;
