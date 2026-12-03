@@ -16,7 +16,8 @@ const baseScope = 'project:read';
 const taskScope = 'tasks:write';
 const workspaceScope = 'workspace:write';
 const memoryScope = 'memory:personal:read';
-const supportedScopes = new Set([baseScope, taskScope, memoryScope, workspaceScope]);
+const personalPluginsScope = 'plugins:personal:read';
+const supportedScopes = new Set([baseScope, taskScope, memoryScope, workspaceScope, personalPluginsScope]);
 const clientIdPattern = /^tsp_mcp_client_[a-f0-9]{64}$/;
 const opaqueIdPattern = /^[a-f0-9]{64}$/;
 const proofPattern = /^[A-Za-z0-9._~-]{43,128}$/;
@@ -128,9 +129,10 @@ function authenticatedClient(client: OAuthClient, form: TokenForm, authorization
   return !!supplied && !!client.secret_hash && sameDigest(hashToken(supplied), client.secret_hash);
 }
 
-function scopeFor(permissions: Pick<typeof grants.$inferSelect, 'allow_task_write' | 'allow_personal_memory' | 'allow_workspace_write'>): string {
+function scopeFor(permissions: Pick<typeof grants.$inferSelect, 'allow_task_write' | 'allow_personal_memory' | 'allow_workspace_write' | 'allow_personal_plugins'>): string {
   return [baseScope, ...(permissions.allow_task_write ? [taskScope] : []),
-    ...(permissions.allow_personal_memory ? [memoryScope] : []), ...(permissions.allow_workspace_write ? [workspaceScope] : [])].join(' ');
+    ...(permissions.allow_personal_memory ? [memoryScope] : []), ...(permissions.allow_workspace_write ? [workspaceScope] : []),
+    ...(permissions.allow_personal_plugins ? [personalPluginsScope] : [])].join(' ');
 }
 
 async function createRefreshToken(tx: Tx, grantId: bigint) {
@@ -174,6 +176,7 @@ async function exchangeCode(db: Db, form: TokenForm, client: OAuthClient, resour
     const { grantId, token } = await createRemoteMcpGrant(tx, {
       ...subject, projectCode: row.projectCode, name: client.name,
       allowTaskWrite: row.request.allow_task_write, allowPersonalMemory: row.request.allow_personal_memory,
+      allowPersonalPlugins: row.request.allow_personal_plugins,
       allowWorkspaceWrite: row.request.allow_workspace_write,
       oauth: { clientId: client.id, resourceUrl, accessLifetimeMs, canRefresh: client.allow_refresh },
     });
@@ -377,6 +380,7 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
           id, client_id: client.id, resource_uri: resource.href, redirect_uri: redirect,
           state: query.state, challenge,
           requested_task_write: scopes.includes(taskScope), requested_personal_memory: scopes.includes(memoryScope),
+          requested_personal_plugins: scopes.includes(personalPluginsScope),
           requested_workspace_write: scopes.includes(workspaceScope),
           expires_at: new Date(currentTime.getTime() + requestLifetimeMs),
         });
@@ -405,6 +409,7 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
         requestedTaskWrite: entry.requested_task_write,
         requestedWorkspaceWrite: entry.requested_workspace_write,
         requestedPersonalMemory: entry.requested_personal_memory,
+        requestedPersonalPlugins: entry.requested_personal_plugins,
       } };
     });
 
@@ -416,15 +421,19 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
       if (!opaqueIdPattern.test(request.params.id)) return requestUnavailable(reply);
       const body = objectOf(request.body);
       if (!body || !['allow', 'deny'].includes(body.decision as string)
-        || Object.keys(body).some(key => !['decision', 'projectCode', 'allowTaskWrite', 'allowPersonalMemory', 'allowWorkspaceWrite'].includes(key))
+        || Object.keys(body).some(key => !['decision', 'projectCode', 'allowTaskWrite', 'allowPersonalMemory', 'allowPersonalPlugins', 'allowWorkspaceWrite'].includes(key))
         || (body.allowTaskWrite !== undefined && typeof body.allowTaskWrite !== 'boolean')
         || (body.allowWorkspaceWrite !== undefined && typeof body.allowWorkspaceWrite !== 'boolean')
-        || (body.allowPersonalMemory !== undefined && typeof body.allowPersonalMemory !== 'boolean')) {
+        || (body.allowPersonalMemory !== undefined && typeof body.allowPersonalMemory !== 'boolean')
+        || (body.allowPersonalPlugins !== undefined && typeof body.allowPersonalPlugins !== 'boolean')) {
         return consentError(reply, 'invalid_request', '请选择是否授权此连接。', 400);
       }
       const project = PublicCodeSchema.nullish().safeParse(body.projectCode);
       if (body.decision === 'allow' && !project.success) {
         return consentError(reply, 'invalid_request', '指定的项目无效。', 400);
+      }
+      if (body.decision === 'allow' && project.data != null && body.allowPersonalPlugins === true) {
+        return consentError(reply, 'invalid_request', '个人插件只可授权给账号范围的连接。', 400);
       }
       const result = await db.transaction(async tx => {
         const pending = and(eq(requests.id, request.params.id), eq(requests.resource_uri, resource.href),
@@ -445,6 +454,7 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
         const [entry] = await tx.update(requests).set({
           principal_id: subject.principalId, project_id: subject.projectId,
           allow_task_write: allowTaskWrite, allow_personal_memory: body.allowPersonalMemory === true,
+          allow_personal_plugins: body.allowPersonalPlugins === true,
           allow_workspace_write: allowWorkspaceWrite,
           code_hash: hashToken(code), expires_at: new Date(Date.now() + codeLifetimeMs),
         }).where(pending).returning(callback);

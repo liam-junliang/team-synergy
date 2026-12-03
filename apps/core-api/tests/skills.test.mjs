@@ -1,8 +1,9 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { schema } from '@team-synergy/persistence';
-import { createPublicCode, createTaskService, ensurePlatformSkillRelease, normalizeSkillPackage } from '@team-synergy/application';
+import { createPublicCode, createTaskService, ensurePlatformSkillRelease, ensurePlatformSkillReleases, normalizeSkillPackage, platformSkillReleaseRegistry } from '@team-synergy/application';
 import { buildServer } from '../dist/server.js';
 import { closeTestDb, insertProject, insertProjectMember, insertTeam, insertUser, openTestDb } from './test-db.mjs';
 
@@ -232,4 +233,32 @@ test('account-only platform catalog and reader stay independent of projects and 
   query.set('offset', '2');
   assert.equal(data(await request(c, actor, 'GET', '/skills/platform/reader?' + query)).content, '文');
   status(await request(c, actor, 'PATCH', '/skills/' + released.skill_code, { base_revision: 1, change_summary: 'denied', files: packageFiles }), 403, 'skill_forbidden');
+});
+
+test('shipped Diagram Design and Reverse Project Docs bundles coexist and deliver exact bytes to an adopting project', async () => {
+  const c = await fixture();
+  const bundles = platformSkillReleaseRegistry.map(({ artifact }) =>
+    JSON.parse(readFileSync(new URL(`../dist/${artifact}`, import.meta.url), 'utf8')));
+  await ensurePlatformSkillReleases(c.db, bundles);
+
+  const catalog = data(await request(c, c.users.outside, 'GET', '/skills/platform'));
+  assert.deepEqual(catalog.map(skill => skill.name).sort(), ['diagram-design', 'reverse-project-docs']);
+  const diagram = catalog.find(skill => skill.name === 'diagram-design');
+  const pack = bundles.find(bundle => bundle.name === diagram.name);
+  const entry = pack.files.find(file => file.path === 'SKILL.md');
+  assert.ok(entry);
+  assert.ok(pack.files.some(file => file.path === 'references/style-guide.md'));
+  assert.ok(pack.files.some(file => file.path === 'assets/template.html'));
+
+  const project = c.project.code;
+  const installUrl = `/projects/${project}/skills/${diagram.code}`;
+  const installation = { revision: 1, alias: diagram.name, enabled: true, base_generation: 0 };
+  status(await request(c, c.users.viewer, 'PUT', installUrl, installation), 403, 'project_forbidden');
+  data(await request(c, c.users.owner, 'PUT', installUrl, installation));
+  const manifest = data(await request(c, c.users.viewer, 'GET', `/projects/${project}/skills/manifest`));
+  assert.equal(manifest.skills[0].package_sha256, pack.package_sha256);
+  assert.deepEqual(manifest.skills[0].files, pack.files);
+  const guide = data(await readSkill(c, c.users.viewer, project, { skill: diagram.code, revision: 1, limit: 100 }));
+  assert.match(guide.content, /name: diagram-design/);
+  assert.equal(guide.sha256, entry.sha256);
 });

@@ -57,7 +57,7 @@ const TASK_CARD_BRIEF_STYLE: CSSProperties = {
  */
 
 // ---- 轻量 History API 路由（不引入路由库） ----
-const AGENT_TAB_LABELS = { connect: 'Agent 接入', guide: '使用指南', skills: '技能库' };
+const AGENT_TAB_LABELS = { connect: 'Agent 接入', guide: '使用指南', skills: '技能库', plugins: '插件' };
 
 export const PROJECT_VIEWS: Array<{ id: ProjectSection; label: string }> = [
   { id: 'overview', label: '项目' },
@@ -411,7 +411,7 @@ export function AuthenticatedWorkspace({ route, session, onLogout, onClosed }: {
         </div>
       </header>
       <ErrorBoundary>
-        {view === 'admin' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t('正在加载…')}</div>}><AdminWorkspace tab={route.adminTab} isSystemAdmin={session.is_system_admin} /></Suspense>}
+        {view === 'admin' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t('正在加载…')}</div>}><AdminWorkspace tab={route.adminTab} isSystemAdmin={session.is_system_admin} accountCode={session.code} /></Suspense>}
         {view === 'agent' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t('正在加载…')}</div>}><AgentWorkspace key={`${projectCode ?? ''}:${route.teamCode ?? ''}:${route.agentTab}`} route={route} user={session} guideProject={projectQuery.data} /></Suspense>}
         {view === 'teams' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t("正在加载团队…")}</div>}><TeamsWorkspace /></Suspense>}
         {view === 'personal-memory' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t('正在读取记忆中心…')}</div>}><MemoryCenterWorkbench key={`${session.code}:${route.personalMemoryProject ?? ''}`} ownerCode={session.code} initialProject={route.personalMemoryProject} /></Suspense>}

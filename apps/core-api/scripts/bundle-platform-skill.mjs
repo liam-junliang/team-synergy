@@ -2,9 +2,9 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from '
 import path from 'node:path';
 import process from 'node:process';
 import { URL, fileURLToPath, pathToFileURL } from 'node:url';
-import { normalizeSkillPackage, platformSkillVersion } from '@team-synergy/application';
+import { normalizeSkillPackage, platformSkillReleaseRegistry, platformSkillVersion } from '@team-synergy/application';
 
-export function bundlePlatformSkill(directory) {
+export function bundlePlatformSkill(directory, expectedName) {
   const files = [];
   function collect(relative) {
     const absolute = path.join(directory, relative);
@@ -20,15 +20,20 @@ export function bundlePlatformSkill(directory) {
   }
   collect('');
   const pack = normalizeSkillPackage(files);
-  if (pack.name !== 'reverse-project-docs') throw new Error('Unexpected platform skill name');
+  if ((expectedName && pack.name !== expectedName) || !platformSkillReleaseRegistry.some(skill => skill.name === pack.name)) {
+    throw new Error(`Unexpected platform skill name: ${pack.name}`);
+  }
   platformSkillVersion(pack);
   return pack;
 }
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-  const source = fileURLToPath(new URL('../../../skills/reverse-project-docs/', import.meta.url));
-  const bundle = bundlePlatformSkill(source);
-  const output = new URL('../dist/platform-skill-release.json', import.meta.url);
+  const bundles = platformSkillReleaseRegistry.map(({ name, artifact }) => ({
+    bundle: bundlePlatformSkill(fileURLToPath(new URL(`../../../skills/${name}/`, import.meta.url)), name),
+    output: new URL(`../dist/${artifact}`, import.meta.url),
+  }));
   mkdirSync(new URL('../dist/', import.meta.url), { recursive: true });
-  writeFileSync(output, JSON.stringify(bundle));
-  process.stdout.write(`Bundled ${bundle.name} ${platformSkillVersion(bundle)} (${bundle.files.length} files, ${bundle.package_sha256})\n`);
+  for (const { bundle, output } of bundles) {
+    writeFileSync(output, JSON.stringify(bundle));
+    process.stdout.write(`Bundled ${bundle.name} ${platformSkillVersion(bundle)} (${bundle.files.length} files, ${bundle.package_sha256})\n`);
+  }
 }

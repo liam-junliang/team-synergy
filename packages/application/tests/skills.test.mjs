@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { and, eq } from 'drizzle-orm';
 import { schema } from '@team-synergy/persistence';
-import { createSkillsUseCases, ensurePlatformSkillRelease, normalizeSkillPackage, captureRunSkills, resolveRunSkillManifest, copyRunSkills } from '../dist/index.js';
+import { createSkillsUseCases, ensurePlatformSkillRelease, ensurePlatformSkillReleases, normalizeSkillPackage, captureRunSkills, resolveRunSkillManifest, copyRunSkills } from '../dist/index.js';
 import { addProjectMember, addTeamMember, insertFeature, insertProject, insertTeam, insertUser, seedWorkspaceProject, useTestDb } from './test-db.mjs';
 
 const fixture = useTestDb(import.meta.url);
@@ -82,6 +82,43 @@ test('a platform release survives concurrent restarts, user name collisions, pro
   const oldSkill = oldRun.skills.find(skill => skill.skill_code === builtin.code);
   assert.equal(oldSkill.release_version, '1.0.0');
   assert.deepEqual(oldSkill.files, first.files);
+});
+
+test('registered built-in skills share a catalog and roll back a failed catalog upgrade', async () => {
+  const pack = (name, version, note = 'Original') => normalizeSkillPackage([
+    file('SKILL.md', `---\nname: ${name}\ndescription: ${note}\nmetadata:\n  version: ${version}\n---\n# ${name}`),
+  ]);
+  const reverse = pack('reverse-project-docs', '1.0.0');
+  const diagram = pack('diagram-design', '2.6.0');
+  const legacy = await ensurePlatformSkillRelease(fixture.db, reverse);
+  const [released, restarted] = await Promise.all([
+    ensurePlatformSkillReleases(fixture.db, [diagram, reverse]),
+    ensurePlatformSkillReleases(fixture.db, [reverse, diagram]),
+  ]);
+  assert.deepEqual(restarted, released);
+  const [reverseRelease, diagramRelease] = released;
+  assert.deepEqual(reverseRelease, legacy);
+  assert.equal(reverseRelease.skill_code, '0R3V3R53PR0J3CTD0C50');
+  assert.equal(diagramRelease.skill_code, '0D1AGRAMD351GN000001');
+
+  await assert.rejects(ensurePlatformSkillReleases(fixture.db, [reverse]), /技能清单/);
+  await assert.rejects(ensurePlatformSkillReleases(fixture.db, [reverse, reverse]), /缺少 diagram-design/);
+  await assert.rejects(ensurePlatformSkillRelease(fixture.db, pack('unregistered', '1.0.0')), /摘要或元数据不一致/);
+  await assert.rejects(ensurePlatformSkillReleases(fixture.db, [
+    pack('reverse-project-docs', '1.1.0'), pack('diagram-design', '2.6.0', 'Changed'),
+  ]), /已发布平台技能版本的内容已改变/);
+
+  const c = await setup();
+  const catalog = data(await c.uc.listPlatformSkills({ principalCode: c.outsider.code }));
+  assert.deepEqual(Object.fromEntries(catalog.map(skill => [skill.code, skill.release_version])), {
+    [reverseRelease.skill_code]: '1.0.0',
+    [diagramRelease.skill_code]: '2.6.0',
+  });
+  const actor = { principalCode: c.targetOwner.code, projectCode: c.targetProject.code };
+  data(await c.install({ code: diagramRelease.skill_code }, { alias: diagram.name }));
+  const manifest = data(await c.uc.getProjectManifest(actor));
+  assert.equal(manifest.skills[0].package_sha256, diagram.package_sha256);
+  assert.deepEqual(manifest.skills[0].files, diagram.files);
 });
 
 test('package validation fixes hashes and rejects traversal, case collisions, malformed metadata and oversize', () => {

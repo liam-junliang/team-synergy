@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
 import {
-  createCodeUnderstandingUseCases, createMemberUseCases, createProjectMaterialQueryUseCases,
+  createCodeUnderstandingUseCases, createMemberUseCases, createPluginUseCases, createProjectMaterialQueryUseCases,
   createProjectUseCases, createProjectUseCasesProject, createPublicCode, createTaskService, createTaskWebDelivery,
   createTaskWebExecution, createTestingUseCases, createVerificationUseCases,
   findProjectByCode, findUserByCode, isProjectManager, resolveProjectAccess,
@@ -12,7 +12,7 @@ import {
   ProfileSchema, ProjectMaterialGlobInput, ProjectMaterialGrepInput, ProjectMaterialListInput,
   ProjectMaterialReadInput, PublicCodeSchema, TaskCancelExecutionCommandSchema, TaskFinishReviewCommandSchema,
   TaskSourceSchema, TaskStartReviewCommandSchema, TaskStatusSchema,
-  agentWorkspaceActions, agentWorkspaceInputSchema, agentWorkspaceRoleAllows,
+  agentWorkspaceActions, agentWorkspaceInputSchema, agentWorkspaceRoleAllows, pluginHosts, pluginScopes,
 } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
@@ -150,6 +150,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
   const verification = createVerificationUseCases(db);
   const projects = createProjectUseCases(db);
   const projectRegistry = createProjectUseCasesProject(db);
+  const plugins = createPluginUseCases(db);
   const documents = createProjectMaterialQueryUseCases(db);
   const code = createCodeUnderstandingUseCases(db);
   const testing = createTestingUseCases(db);
@@ -255,6 +256,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
         userCode: principal.code, account: principal.account, displayName: principal.display_name,
         connectionScope: accountScoped ? 'account' : 'project',
         allowPersonalMemory: grant.allowPersonalMemory, allowTaskWrite: grant.allowTaskWrite,
+        allowPersonalPlugins: accountScoped && grant.allowPersonalPlugins === true,
         allowWorkspaceWrite: grant.allowWorkspaceWrite === true,
         connector: { ...remoteMcpRelease(), toolsetRevision, toolsetChanged },
         ...(toolsetChanged ? { toolsetNextStep: '重新列出此连接的工具（tools/list）。如果宿主缓存了工具列表，请在宿主刷新此连接。' } : {}),
@@ -282,6 +284,47 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       return { items, total: matches.length, truncated: matches.length > limit,
         nextStep: '为每项工作先调用本连接的 search_tools，传入目标 projectCode 和需求关键词。用本连接返回的工具和项目编码继续操作。' };
     }),
+    capability('skills', 'list_agent_plugins', '只读发现已发布插件。scope 选 platform、personal 或 project，项目范围须显式指定 projectCode。可按 Agent 宿主筛选。详情与下载从返回的平台链接访问。',
+      z.strictObject({
+        scope: z.enum(pluginScopes), host: z.enum(pluginHosts).optional(), projectCode: projectSelector.optional(),
+        q: text(200).optional(), cursor: PublicCodeSchema.optional().describe('上一页返回的 nextCursor。'),
+        limit: z.int().min(1).max(200).optional().describe('每页条数，默认 50。'),
+      }).refine(input => (input.scope === 'project') === (input.projectCode !== undefined), {
+        path: ['projectCode'], message: '仅项目范围需要指定 projectCode，且必须明确提供。',
+      }), async ({ scope, host, projectCode, q, cursor, limit }) => {
+        if (!accountScoped && scope !== 'project') {
+          throw new DomainError('connector_project_mismatch', '此连接只能查看原授权项目的插件。');
+        }
+        if (scope === 'personal' && !grant.allowPersonalPlugins) {
+          throw new DomainError('connector_personal_plugins_forbidden', '此连接未获授权查看个人插件清单。');
+        }
+        const principal = await currentPrincipal();
+        if (projectCode) await projectAccess(projectCode, principal);
+        const page = await plugins.list({ principalCode: principal.code, scope, projectCode, host, q,
+          cursor, limit, publishedOnly: true });
+        const items = page.items.flatMap(item => {
+          const release = item.release;
+          if (item.archived || release?.status !== 'published') return [];
+          const targets = release.targets.filter(target => !host || target.host === host);
+          const hasGenericSource = item.kind === 'virtual' && !!release.source_url;
+          if (!targets.length && !hasGenericSource) return [];
+          const detail = new URL('/agent/plugins', webOrigin);
+          detail.searchParams.set('plugin', item.code);
+          detail.searchParams.set('view', scope === 'personal' ? 'my' : scope === 'platform' ? 'market' : 'project');
+          if (projectCode) detail.searchParams.set('project', projectCode);
+          detail.searchParams.set('revision', String(release.revision));
+          return [{
+            code: item.code, scope_type: item.scope_type, kind: item.kind, revision: release.revision,
+            name: release.name, version: release.version, description: release.description, license: release.license,
+            has_generic_source: hasGenericSource,
+            targets: targets.map(({ host, host_version, verified, filename, sha256, size_bytes }) => ({
+              host, host_version, verified, filename, sha256, size_bytes,
+            })),
+            url: detail.href,
+          }];
+        });
+        return { items, nextCursor: page.next_cursor };
+      }),
     projectCapability('materials', 'list_project_materials', '列出项目、需求、架构及长期测试资料的虚拟路径、版本和引用。query 匹配标题、路径、摘要。全文用 grep_project_materials。', ProjectMaterialListInput,
       async (args, actor) => dataOf(await documents.list({ ...actor, ...args }))),
     projectCapability('materials', 'glob_project_materials', '用 Glob 模式查找项目资料虚拟路径；例如 **/*.md。', ProjectMaterialGlobInput,

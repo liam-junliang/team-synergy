@@ -9,7 +9,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import swagger from '@fastify/swagger';
 import { ProfileSchema, TaskStatusSchema, type SkillPackage } from '@team-synergy/contracts';
 import { canTransition } from '@team-synergy/domain';
-import { createHostedCodeAnalysisUseCases, createSystemAgentUseCases, ensurePlatformSkillRelease, ensureSystemAdmin } from '@team-synergy/application';
+import { createHostedCodeAnalysisUseCases, createSystemAgentUseCases, ensurePlatformSkillReleases, ensureSystemAdmin, platformSkillReleaseRegistry } from '@team-synergy/application';
 import { closeDb, openDb, databaseReady, resolveMigrationsFolder, type Db } from '@team-synergy/persistence';
 import { registerTaskRoutes } from './routes/tasks.js';
 import { registerDefectRoutes } from './routes/defects.js';
@@ -39,6 +39,7 @@ import { registerRequirementBaselineRoutes } from './routes/baselines.js';
 import { registerOwnershipRoutes } from './routes/ownership.js';
 import { registerTestingRoutes } from './routes/testing.js';
 import { registerSkillRoutes } from './routes/skills.js';
+import { registerPluginRoutes } from './routes/plugins.js';
 import { registerCliDistributionRoutes } from './routes/cli-distribution.js';
 import { registerSystemSettingsRoutes } from './routes/system-settings.js';
 import { registerAdminGovernanceRoutes } from './routes/admin-governance.js';
@@ -95,9 +96,12 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
 
   if (ownsDb) {
     try {
-      const besideServer = new URL('./platform-skill-release.json', import.meta.url);
-      const artifact = existsSync(besideServer) ? besideServer : new URL('../dist/platform-skill-release.json', import.meta.url);
-      await ensurePlatformSkillRelease(db, JSON.parse(readFileSync(artifact, 'utf8')) as SkillPackage);
+      const bundles = platformSkillReleaseRegistry.map(({ artifact }) => {
+        const besideServer = new URL(artifact, import.meta.url);
+        const bundle = existsSync(besideServer) ? besideServer : new URL(`../dist/${artifact}`, import.meta.url);
+        return JSON.parse(readFileSync(bundle, 'utf8')) as SkillPackage;
+      });
+      await ensurePlatformSkillReleases(db, bundles);
     } catch (error) {
       await closeDb(db);
       throw error;
@@ -154,6 +158,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   registerOwnershipRoutes(app, db);
   registerTestingRoutes(app, db);
   registerSkillRoutes(app, db);
+  registerPluginRoutes(app, db);
   registerCliDistributionRoutes(app);
   registerSystemSettingsRoutes(app, db, remoteMcpUrl);
   registerAdminGovernanceRoutes(app, db);

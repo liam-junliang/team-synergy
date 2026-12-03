@@ -1232,7 +1232,7 @@ async function fetchResponseEnvelope<T>(path: string, init?: RequestInit): Promi
   const headers = new Headers(init?.headers);
   const method = (init?.method ?? 'GET').toUpperCase();
   if (webCsrfToken && !['GET', 'HEAD', 'OPTIONS'].includes(method)) headers.set('X-CSRF-Token', webCsrfToken);
-  if (init?.body) headers.set('Content-Type', 'application/json');
+  if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   const res = await fetch(`/api${path}`, { ...init, headers, credentials: 'same-origin' });
   let body: unknown = null;
   try {

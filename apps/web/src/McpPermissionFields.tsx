@@ -1,16 +1,18 @@
 import { t } from './i18n';
 
 export function McpPermissionFields({
-  allowTaskWrite, allowWorkspaceWrite, allowPersonalMemory, disabled,
-  onTaskWriteChange, onWorkspaceWriteChange, onPersonalMemoryChange,
+  allowTaskWrite, allowWorkspaceWrite, allowPersonalMemory, allowPersonalPlugins, disabled,
+  onTaskWriteChange, onWorkspaceWriteChange, onPersonalMemoryChange, onPersonalPluginsChange,
 }: {
   allowTaskWrite: boolean;
   allowWorkspaceWrite: boolean;
   allowPersonalMemory: boolean;
+  allowPersonalPlugins: boolean;
   disabled: boolean;
   onTaskWriteChange: (allow: boolean) => void;
   onWorkspaceWriteChange: (allow: boolean) => void;
   onPersonalMemoryChange: (allow: boolean) => void;
+  onPersonalPluginsChange: (allow: boolean) => void;
 }) {
   return <>
     <fieldset className="space-y-2 text-sm text-slate-700" disabled={disabled}>
@@ -28,6 +30,10 @@ export function McpPermissionFields({
     <label className="flex items-start gap-2 rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
       <input type="checkbox" className="mt-1 accent-cyan-700" checked={allowPersonalMemory} onChange={event => onPersonalMemoryChange(event.target.checked)} disabled={disabled} />
       <span>{t('同时允许读取我的账号偏好')}</span>
+    </label>
+    <label className="flex items-start gap-2 rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+      <input type="checkbox" className="mt-1 accent-cyan-700" checked={allowPersonalPlugins} onChange={event => onPersonalPluginsChange(event.target.checked)} disabled={disabled} />
+      <span>{t('允许查看我的插件清单')}</span>
     </label>
   </>;
 }

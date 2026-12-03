@@ -52,6 +52,8 @@ tsp mcp --project 项目编码
 
 ## DSH 配置
 
+DSH 0.2.2-rc.5 的 `@deepseek-ai/dsh-mcp-client` 可用 `streamable-http` 连接 `/api/mcp`。使用高级接入的授权头时，查看个人插件清单需单独勾选该权限。已用隔离账号验证 DSH 原生 MCP 工具读取已保存的 Diagram Design 版本，并返回平台详情链接。
+
 DSH 使用原生 Cordis profile patch，不使用 `mcpServers` JSON。当前本机发行版可以通过 `~/.dsh/cordis.patch.yml` 应用共享配置，或通过 `dsh --profile headless --patch <文件>` 只对某次启动应用。不要覆盖已有 patch；在现有列表中加入一个 `insert` 项，避免同名服务重复注册。
 
 以下是模板，必须把两个 `C:/replace-with-actual/...` 路径替换为本机真实可执行文件和已安装 CLI 入口。它不是可直接执行的安装命令。

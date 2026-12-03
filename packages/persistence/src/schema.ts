@@ -2,6 +2,7 @@ import {
   bigint,
   boolean,
   check,
+  customType,
   index,
   foreignKey,
   integer,
@@ -832,12 +833,14 @@ export const remoteMcpOAuthRequests = pgTable('remote_mcp_oauth_requests', {
   requested_task_write: boolean('requested_task_write').notNull(),
   requested_workspace_write: boolean('requested_workspace_write').notNull().default(false),
   requested_personal_memory: boolean('requested_personal_memory').notNull(),
+  requested_personal_plugins: boolean('requested_personal_plugins').notNull().default(false),
   browser_session_code: text('browser_session_code'),
   principal_id: bigint('principal_id', { mode: 'bigint' }).references(() => users.id, { onDelete: 'cascade' }),
   project_id: bigint('project_id', { mode: 'bigint' }).references(() => projects.id, { onDelete: 'cascade' }),
   allow_task_write: boolean('allow_task_write').notNull().default(false),
   allow_workspace_write: boolean('allow_workspace_write').notNull().default(false),
   allow_personal_memory: boolean('allow_personal_memory').notNull().default(false),
+  allow_personal_plugins: boolean('allow_personal_plugins').notNull().default(false),
   code_hash: text('code_hash'),
   expires_at: timestamp('expires_at', { withTimezone: true }).notNull(),
 }, (t) => [
@@ -864,6 +867,7 @@ export const remoteMcpGrants = pgTable('remote_mcp_grants', {
     'idle_expired' | 'authorization_expired' | 'authorization_revoked' | 'access_lost' | 'scope_changed' | 'refresh_token_reused'
   >(),
   allow_personal_memory: boolean('allow_personal_memory').notNull().default(false),
+  allow_personal_plugins: boolean('allow_personal_plugins').notNull().default(false),
   allow_task_write: boolean('allow_task_write').notNull().default(false),
   allow_workspace_write: boolean('allow_workspace_write').notNull().default(false),
   created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -1811,4 +1815,98 @@ export const projectMemoryBindings = pgTable('project_memory_bindings', {
   check('ck_project_memory_bindings_ready', sql`${t.state} <> 'ready' OR (${t.wiki_id} IS NOT NULL AND ${t.engine_team_id} IS NOT NULL AND ${t.engine_user_id} IS NOT NULL)`),
   check('ck_project_memory_bindings_lease', sql`(${t.state} = 'provisioning' AND ${t.enabled}) OR ${t.provision_lease_until} IS NULL`),
   check('ck_project_memory_bindings_actor', sql`(${t.updated_source} = 'system' AND ${t.updated_by} IS NULL) OR (${t.updated_source} = 'member' AND ${t.updated_by} IS NOT NULL)`),
+]);
+
+const pluginBytes = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => 'bytea' });
+
+export const agentPlugins = pgTable('agent_plugins', {
+  id: identityId(),
+  code: publicCode(),
+  scope_type: text('scope_type', { enum: ['platform', 'personal', 'project'] }).notNull(),
+  kind: text('kind', { enum: ['hosted', 'virtual'] }).notNull(),
+  principal_id: bigint('principal_id', { mode: 'bigint' }).references(() => users.id, { onDelete: 'restrict' }),
+  project_id: bigint('project_id', { mode: 'bigint' }).references(() => projects.id, { onDelete: 'restrict' }),
+  creator_principal_id: bigint('creator_principal_id', { mode: 'bigint' }).notNull().references(() => users.id, { onDelete: 'restrict' }),
+  current_revision: integer('current_revision'),
+  archived_at: text('archived_at'),
+  skill_code: varchar('skill_code', { length: 20 }).references(() => skills.code, { onDelete: 'restrict' }),
+  created_at: text('created_at').notNull(),
+  updated_at: text('updated_at').notNull(),
+}, t => [
+  ...codeConstraints('agent_plugins', t),
+  index('idx_agent_plugins_scope').on(t.scope_type, t.project_id, t.principal_id),
+  uniqueIndex('uq_agent_plugins_skill').on(t.skill_code),
+  check('ck_agent_plugins_kind', sql`${t.kind} IN ('hosted','virtual')`),
+  check('ck_agent_plugins_scope', sql`(
+    (${t.scope_type} = 'platform' AND ${t.principal_id} IS NULL AND ${t.project_id} IS NULL) OR
+    (${t.scope_type} = 'personal' AND ${t.principal_id} IS NOT NULL AND ${t.project_id} IS NULL) OR
+    (${t.scope_type} = 'project' AND ${t.principal_id} IS NULL AND ${t.project_id} IS NOT NULL)
+  ) AND (${t.skill_code} IS NULL OR ${t.scope_type} = 'platform')`),
+  check('ck_agent_plugins_revision', sql`${t.current_revision} IS NULL OR ${t.current_revision} > 0`),
+]);
+
+export const agentPluginVersions = pgTable('agent_plugin_versions', {
+  id: identityId(),
+  plugin_id: bigint('plugin_id', { mode: 'bigint' }).notNull().references(() => agentPlugins.id, { onDelete: 'restrict' }),
+  revision: integer('revision').notNull(),
+  base_revision: integer('base_revision'),
+  status: text('status', { enum: ['draft', 'pending', 'rejected', 'published', 'withdrawn'] }).notNull().default('draft'),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  version: text('version').notNull(),
+  source_url: text('source_url'),
+  source_commit: text('source_commit'),
+  license: text('license'),
+  change_summary: text('change_summary').notNull().default(''),
+  review_reason: text('review_reason'),
+  created_by: bigint('created_by', { mode: 'bigint' }).notNull().references(() => users.id, { onDelete: 'restrict' }),
+  reviewed_by: bigint('reviewed_by', { mode: 'bigint' }).references(() => users.id, { onDelete: 'restrict' }),
+  source_platform_version_id: bigint('source_platform_version_id', { mode: 'bigint' }),
+  created_at: text('created_at').notNull(),
+  updated_at: text('updated_at').notNull(),
+  published_at: text('published_at'),
+}, t => [
+  uniqueIndex('uq_agent_plugin_version_revision').on(t.plugin_id, t.revision),
+  uniqueIndex('uq_agent_plugin_version_scope_id').on(t.plugin_id, t.id),
+  index('idx_agent_plugin_version_source').on(t.source_platform_version_id),
+  foreignKey({ name: 'fk_agent_plugin_version_source', columns: [t.source_platform_version_id], foreignColumns: [t.id] }).onDelete('restrict'),
+  check('ck_agent_plugin_versions_revision', sql`${t.revision} > 0 AND (${t.base_revision} IS NULL OR ${t.base_revision} BETWEEN 1 AND ${t.revision} - 1)`),
+  check('ck_agent_plugin_versions_status', sql`${t.status} IN ('draft','pending','rejected','published','withdrawn')`),
+]);
+
+export const agentPluginArtifacts = pgTable('agent_plugin_artifacts', {
+  id: identityId(),
+  filename: text('filename').notNull(),
+  sha256: varchar('sha256', { length: 64 }).notNull(),
+  size_bytes: integer('size_bytes').notNull(),
+  bytes: pluginBytes('bytes').notNull(),
+  created_at: text('created_at').notNull(),
+}, t => [
+  check('ck_agent_plugin_artifacts_sha', sql`${t.sha256} ~ '^[0-9a-f]{64}$'`),
+  check('ck_agent_plugin_artifacts_size', sql`${t.size_bytes} BETWEEN 1 AND 26214400 AND octet_length(${t.bytes}) = ${t.size_bytes}`),
+]);
+
+export const agentPluginTargets = pgTable('agent_plugin_targets', {
+  plugin_version_id: bigint('plugin_version_id', { mode: 'bigint' }).notNull().references(() => agentPluginVersions.id, { onDelete: 'cascade' }),
+  host: text('host', { enum: ['codex', 'dsh', 'claudecode'] }).notNull(),
+  source_url: text('source_url'),
+  installation_instructions: text('installation_instructions').notNull().default(''),
+  host_version: text('host_version'),
+  verified: boolean('verified').notNull().default(false),
+  artifact_id: bigint('artifact_id', { mode: 'bigint' }).references(() => agentPluginArtifacts.id, { onDelete: 'restrict' }),
+}, t => [
+  primaryKey({ columns: [t.plugin_version_id, t.host] }),
+  index('idx_agent_plugin_targets_artifact').on(t.artifact_id),
+  check('ck_agent_plugin_targets_host', sql`${t.host} IN ('codex','dsh','claudecode')`),
+]);
+
+export const agentPluginSaves = pgTable('agent_plugin_saves', {
+  principal_id: bigint('principal_id', { mode: 'bigint' }).notNull().references(() => users.id, { onDelete: 'cascade' }),
+  plugin_id: bigint('plugin_id', { mode: 'bigint' }).notNull(),
+  plugin_version_id: bigint('plugin_version_id', { mode: 'bigint' }).notNull(),
+  created_at: text('created_at').notNull(),
+}, t => [
+  primaryKey({ columns: [t.principal_id, t.plugin_id] }),
+  foreignKey({ name: 'fk_agent_plugin_save_version', columns: [t.plugin_id, t.plugin_version_id], foreignColumns: [agentPluginVersions.plugin_id, agentPluginVersions.id] }).onDelete('restrict'),
+  index('idx_agent_plugin_saves_version').on(t.plugin_id, t.plugin_version_id),
 ]);

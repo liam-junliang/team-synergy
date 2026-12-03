@@ -7,6 +7,7 @@ export interface McpConnection {
   name: string;
   projectCode: string | null;
   allowPersonalMemory: boolean;
+  allowPersonalPlugins?: boolean;
   allowTaskWrite: boolean;
   allowWorkspaceWrite?: boolean;
   credentialType?: 'oauth' | 'manual';
@@ -24,6 +25,7 @@ export interface McpConnection {
 export interface CreateMcpConnectionInput {
   name: string;
   allowPersonalMemory: boolean;
+  allowPersonalPlugins?: boolean;
   allowTaskWrite: boolean;
   allowWorkspaceWrite?: boolean;
 }
@@ -39,6 +41,7 @@ export interface McpAuthorizationRequest {
   requestedTaskWrite: boolean;
   requestedWorkspaceWrite?: boolean;
   requestedPersonalMemory: boolean;
+  requestedPersonalPlugins?: boolean;
 }
 
 export type McpAuthorizationDecision = { decision: 'deny' } | (Omit<CreateMcpConnectionInput, 'name'> & { decision: 'allow' });
