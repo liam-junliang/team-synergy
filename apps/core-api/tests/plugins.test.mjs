@@ -93,6 +93,9 @@ test('administrator explicitly publishes the bundled three-host Diagram Design r
   const detail = data(await request(c, member, 'GET', '/plugins/' + draft.code));
   assert.equal(detail.skill_code, '0D1AGRAMD351GN000001');
   assert.equal(detail.release.targets.length, 3);
+  const dshTarget = detail.release.targets.find(target => target.host === 'dsh');
+  assert.equal(dshTarget?.verified, true);
+  assert.equal(dshTarget.host_version, '0.2.2-rc.5');
 
   for (const { host } of manifest.artifacts) {
     const file = archive(host);

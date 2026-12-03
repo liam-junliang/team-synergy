@@ -73,6 +73,7 @@ test('Diagram Design builds repeatable native artifacts with installed skill pat
     assert.equal(createHash('sha256').update(data).digest('hex'), artifact.sha256);
 
     if (artifact.host === 'dsh') {
+      assert.equal(data[9], 3, 'gzip OS byte must match the production archive on every build host');
       const entries = readTgzEntries(data);
       const manifest = JSON.parse(entries.get('package/package.json'));
       assert.equal(manifest.version, first.version);

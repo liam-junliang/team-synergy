@@ -59,7 +59,7 @@ const nativeSmoke = {
   version: '2.6.192', commit: '8a6398c954b61fd98e0a7cfbd4f384ec10e1b7d6',
   hosts: {
     codex: { version: '0.145.0', sha256: '1a531848e8cb8132adddc7832da8e65f13aa073bf6113d679d0afc42316fad11' },
-    dsh: { version: '0.2.2-rc.5', sha256: 'a36c9d6c98df9c4090766317ab46b75efd969c7197c899310df337b3a7817349' },
+    dsh: { version: '0.2.2-rc.5', sha256: 'd675b43c3f7f6d6381d46797c5f98b7fc63cd81ad25f03515a3ca769484d6ecb' },
     claudecode: { version: '2.1.76', sha256: '087b638eaa3687150319ee47b306bcad98d4d5822f9f7ca1d337e50270eb9011' },
   },
 } as const;

@@ -82,5 +82,8 @@ export function writeNpmTarball(files) {
     entries.push(tarHeader('package/' + name, data.length), data, Buffer.alloc(padding));
   }
   entries.push(Buffer.alloc(1024));
-  return gzipSync(Buffer.concat(entries), { level: 9 });
+  const archive = gzipSync(Buffer.concat(entries), { level: 9 });
+  // Use the Unix OS byte that zlib writes on the production build host.
+  archive[9] = 3;
+  return archive;
 }
