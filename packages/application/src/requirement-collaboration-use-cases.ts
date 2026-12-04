@@ -4,6 +4,7 @@ import { and, asc, desc, eq, ilike, inArray, isNull, or } from 'drizzle-orm';
 import type { Db } from '@team-synergy/persistence';
 import { schema } from '@team-synergy/persistence';
 import { DomainError, assertAuditedChange, toAuditEvent } from '@team-synergy/domain';
+import { memoryRevocationHash } from './memory-tokenizer.js';
 import { fail, insertAudit, now, type TaskResult } from './task-service.js';
 import {
   createPublicCode,
@@ -379,6 +380,24 @@ export function createRequirementCollaborationUseCases(db: Db) {
         const access = await assertProjectAccess(tx, topic.project_id, principal.id, 'write');
         if (!isProjectManager(access.role) && entry.author_principal_id !== principal.id) throw new DomainError('requirement_topic_entry_withdraw_forbidden', '只有记录作者或项目管理者可以撤回');
         await tx.update(schema.requirementTopicEntries).set({ withdrawn_at: withdrawnAt, withdrawn_by: principal.id, withdrawal_reason: reason }).where(eq(schema.requirementTopicEntries.id, entry.id));
+        const { memoryFragments, memoryCaptureReceipts, memoryRevocations } = schema;
+        const [captured] = await tx.select({ text: memoryFragments.text }).from(memoryFragments)
+          .innerJoin(memoryCaptureReceipts, eq(memoryCaptureReceipts.id, memoryFragments.receipt_id))
+          .where(and(
+            eq(memoryFragments.entry_id, currentEntry.id),
+            eq(memoryFragments.state, 'discussed'),
+            eq(memoryCaptureReceipts.topic_id, topic.id),
+            eq(memoryCaptureReceipts.project_id, topic.project_id),
+            eq(memoryCaptureReceipts.principal_id, currentEntry.author_principal_id),
+          )).limit(1);
+        if (captured) {
+          await tx.insert(memoryRevocations).values({
+            project_id: topic.project_id,
+            principal_id: currentEntry.author_principal_id,
+            scope: 'project',
+            normalized_hash: memoryRevocationHash(captured.text),
+          }).onConflictDoNothing();
+        }
         const remainingEntries = await tx.select().from(schema.requirementTopicEntries).where(and(eq(schema.requirementTopicEntries.topic_id, topic.id), isNull(schema.requirementTopicEntries.withdrawn_at))).orderBy(asc(schema.requirementTopicEntries.created_at), asc(schema.requirementTopicEntries.id));
         const latestDecision = [...remainingEntries].reverse().find((candidate) => candidate.entry_type === 'decision');
         const hasFeedbackAfterDecision = latestDecision ? remainingEntries.some((candidate) => candidate.entry_type === 'feedback' && (candidate.created_at > latestDecision.created_at || (candidate.created_at === latestDecision.created_at && candidate.id > latestDecision.id))) : false;

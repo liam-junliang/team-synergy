@@ -98,6 +98,8 @@ export function createPersonalMemoryUseCases(db: Db) {
     }
     return db.transaction(async tx => {
       const principalId = await owner(tx, cmd), rootId = await rootFor(tx, principalId, cmd.source);
+      // Capture consults the same fence, including for account-wide preferences.
+      await lockAggregate(tx, 'memory_revocations', principalId);
       await lockAggregate(tx, 'personal_memory', rootId);
       const [current] = await tx.select().from(fragments).where(or(eq(fragments.id, rootId), eq(fragments.root_id, rootId)))
         .orderBy(desc(fragments.revision)).limit(1).for('update');
@@ -122,23 +124,34 @@ export function createPersonalMemoryUseCases(db: Db) {
         last_verified_at: nowTime }).returning({ id: fragments.id });
       if (!next) throw new Error('Personal memory revision insert failed');
       if (withdrawal) {
+        await tx.insert(revocations).values({
+          project_id: origin.projectId,
+          principal_id: principalId,
+          scope: 'personal',
+          applicability: current.applicability,
+          normalized_hash: memoryRevocationHash(current.text),
+        }).onConflictDoNothing();
+      } else if (current.withdrawn_at !== null) {
         const hash = memoryRevocationHash(current.text);
-        if (hash) {
-          await tx.insert(revocations).values({
-            project_id: origin.projectId,
-            principal_id: principalId,
-            scope: 'personal',
-            applicability: current.applicability,
-            normalized_hash: hash,
-          }).onConflictDoNothing();
-        }
-      } else {
-        const hashes = [...new Set([memoryRevocationHash(current.text), memoryRevocationHash(text)].filter(Boolean))];
-        if (hashes.length) {
+        const projectScoped = current.applicability === 'project';
+        // The marker is shared by identical text in this scope. A different
+        // withdrawn root still needs it after the target has been restored.
+        const withdrawn = await tx.select({ text: fragments.text }).from(fragments)
+          .innerJoin(receipts, eq(receipts.id, fragments.receipt_id)).where(and(
+            eq(receipts.principal_id, principalId),
+            projectScoped ? eq(receipts.project_id, origin.projectId) : undefined,
+            eq(fragments.state, 'preference'),
+            eq(fragments.applicability, current.applicability),
+            isNotNull(fragments.withdrawn_at),
+            sql`not exists (select 1 from memory_fragments newer where newer.supersedes_id = ${fragments.id})`,
+          ));
+        if (!withdrawn.some(other => memoryRevocationHash(other.text) === hash)) {
           await tx.delete(revocations).where(and(
             eq(revocations.principal_id, principalId),
             eq(revocations.scope, 'personal'),
-            inArray(revocations.normalized_hash, hashes),
+            eq(revocations.applicability, current.applicability),
+            projectScoped ? eq(revocations.project_id, origin.projectId) : undefined,
+            eq(revocations.normalized_hash, hash),
           ));
         }
       }

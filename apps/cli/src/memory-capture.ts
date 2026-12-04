@@ -366,7 +366,7 @@ export async function syncSession(sessionId: string, hook?: HookEvent) {
           else appended++;
         } catch (error) {
           if (!(error instanceof DomainError)) throw error;
-          if (error.code === 'memory_no_material') skipped++;
+          if (error.code === 'memory_no_material' || error.code === 'memory_revoked_previously') skipped++;
           else if (bare && error.code === 'memory_ambiguous') {
             // Preserve the rejected event locally. A fresh, explicit answer
             // can now arrive behind it without discarding unrelated turns.

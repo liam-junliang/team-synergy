@@ -34,31 +34,36 @@ function metadata(row: Row, sourceKind: ProjectMaterialSourceKind, projectCode: 
 
 /** Bounded metadata projection: complete bodies, images and attachment bytes stay in their original tables. */
 export async function loadProjectMaterialCatalog(db: AccessDb, projectId: bigint, only?: { sourceKind?: ProjectMaterialSourceKind; objectCode?: string },
-  options: { includeExecutionEvidence?: boolean } = {}) {
+  options: { includeExecutionEvidence?: boolean; revisionCodes?: readonly string[] } = {}) {
   const [project] = await db.select({ code: schema.projects.code }).from(schema.projects).where(eq(schema.projects.id, projectId)).limit(1);
   if (!project) throw new DomainError('project_not_found', '项目不存在');
   const p = schema.projectDocuments, pr = schema.projectDocumentRevisions, f = schema.projectDocumentFolders;
   const r = schema.requirementDocuments, rr = schema.requirementDocumentRevisions;
   const a = schema.architectureDocuments, ar = schema.architectureDocumentRevisions;
   const t = schema.testAssets, tr = schema.testAssetRevisions;
+  const revisions = options.revisionCodes ? [...options.revisionCodes] : undefined;
   const queries = [
     only?.sourceKind && only.sourceKind !== 'project' ? undefined : db.select({ objectCode: p.code, title: p.title, summary: p.summary, excerpt: sql<string>`substring(${p.content} from 1 for 600)`,
       revision: p.revision, revisionCode: pr.code, status: p.status, contentType: sql<string>`'text/markdown'`, updatedAt: p.updated_at,
       folderCode: f.code, textSearchable: sql<boolean>`true` }).from(p).innerJoin(pr, and(eq(pr.document_id, p.id), eq(pr.revision, p.revision)))
-      .leftJoin(f, eq(f.id, p.folder_id)).where(and(eq(p.project_id, projectId), only?.objectCode ? eq(p.code, only.objectCode) : undefined)).orderBy(asc(p.code)).limit(MATERIAL_CATALOG_LIMIT + 1),
+      .leftJoin(f, eq(f.id, p.folder_id)).where(and(eq(p.project_id, projectId), only?.objectCode ? eq(p.code, only.objectCode) : undefined,
+        revisions ? inArray(pr.code, revisions) : undefined)).orderBy(asc(p.code)).limit(MATERIAL_CATALOG_LIMIT + 1),
     only?.sourceKind && only.sourceKind !== 'requirement' ? undefined : db.select({ objectCode: r.code, title: r.title, summary: rr.summary, excerpt: sql<string>`substring(${rr.content} from 1 for 600)`,
       revision: r.current_revision, revisionCode: rr.code, status: r.state, contentType: sql<string>`'text/markdown'`, updatedAt: r.updated_at,
       folderCode: sql<string | null>`null`, textSearchable: sql<boolean>`true` }).from(r).innerJoin(rr, and(eq(rr.document_id, r.id), eq(rr.revision, r.current_revision)))
-      .where(and(eq(r.project_id, projectId), only?.objectCode ? eq(r.code, only.objectCode) : undefined)).orderBy(asc(r.code)).limit(MATERIAL_CATALOG_LIMIT + 1),
+      .where(and(eq(r.project_id, projectId), only?.objectCode ? eq(r.code, only.objectCode) : undefined,
+        revisions ? inArray(rr.code, revisions) : undefined)).orderBy(asc(r.code)).limit(MATERIAL_CATALOG_LIMIT + 1),
     only?.sourceKind && only.sourceKind !== 'architecture' ? undefined : db.select({ objectCode: a.code, title: a.title, summary: a.summary, excerpt: sql<string>`substring(${ar.notes_markdown} from 1 for 600)`,
       revision: a.current_revision, revisionCode: ar.code, status: sql<string>`'active'`, contentType: sql<string>`case when ${ar.content_kind} = 'image' then 'binary' when ${ar.content_kind} = 'drawio' then 'application/xml' else 'text/markdown' end`, updatedAt: a.updated_at,
       folderCode: sql<string | null>`null`, textSearchable: sql<boolean>`${ar.content_kind} <> 'image'` }).from(a).innerJoin(ar, and(eq(ar.document_id, a.id), eq(ar.revision, a.current_revision)))
-      .where(and(eq(a.project_id, projectId), only?.objectCode ? eq(a.code, only.objectCode) : undefined)).orderBy(asc(a.code)).limit(MATERIAL_CATALOG_LIMIT + 1),
+      .where(and(eq(a.project_id, projectId), only?.objectCode ? eq(a.code, only.objectCode) : undefined,
+        revisions ? inArray(ar.code, revisions) : undefined)).orderBy(asc(a.code)).limit(MATERIAL_CATALOG_LIMIT + 1),
     only?.sourceKind && only.sourceKind !== 'testing' ? undefined : db.select({ objectCode: t.code, title: t.title, summary: t.summary,
       excerpt: sql<string>`substring(${tr.content_json}::jsonb ->> 'content' from 1 for 600)`, revision: t.current_revision, revisionCode: tr.code,
       status: sql<string>`'active'`, contentType: sql<string>`case when ${tr.content_json}::jsonb ->> 'storage_kind' = 'file' then 'binary' else 'text/markdown' end`, updatedAt: t.updated_at,
       folderCode: sql<string | null>`null`, textSearchable: sql<boolean>`coalesce(${tr.content_json}::jsonb ->> 'storage_kind', '') <> 'file'` }).from(t).innerJoin(tr, and(eq(tr.document_id, t.id), eq(tr.revision, t.current_revision)))
       .where(and(eq(t.project_id, projectId), only?.objectCode ? eq(t.code, only.objectCode) : undefined,
+        revisions ? inArray(tr.code, revisions) : undefined,
         options.includeExecutionEvidence ? undefined : inArray(sql<string>`${tr.content_json}::jsonb ->> 'purpose'`, [...DOCUMENT_LIBRARY_TEST_PURPOSES])))
       .orderBy(asc(t.code)).limit(MATERIAL_CATALOG_LIMIT + 1),
   ];
@@ -84,10 +89,10 @@ export async function authorizeProjectMaterialQuery(db: AccessDb, actor: { princ
 }
 
 /** Internal worker API: the caller owns a project-scoped job; no synthetic member identity. */
-export async function listCurrentProjectMaterialCandidates(db: AccessDb, input: { projectId: bigint }): Promise<ProjectMaterialCandidate[]> {
+export async function listCurrentProjectMaterialCandidates(db: AccessDb, input: { projectId: bigint; revisionCodes?: readonly string[] }): Promise<ProjectMaterialCandidate[]> {
   const [project] = await db.select({ status: schema.projects.status }).from(schema.projects).where(eq(schema.projects.id, input.projectId)).limit(1);
   if (!project || project.status !== 'active') return [];
-  const catalog = await loadProjectMaterialCatalog(db, input.projectId);
+  const catalog = await loadProjectMaterialCatalog(db, input.projectId, undefined, { revisionCodes: input.revisionCodes });
   if (catalog.truncated) throw new DomainError('material_catalog_limit', '项目资料超过单轮索引扫描上限');
   return catalog.items.filter(row => row.status === 'active').map(row => ({ ...row, bodyLocator: {
     projectId: input.projectId, sourceKind: row.sourceKind, objectCode: row.objectCode,

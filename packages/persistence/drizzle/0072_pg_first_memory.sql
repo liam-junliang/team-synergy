@@ -1,13 +1,25 @@
 CREATE OR REPLACE FUNCTION tsp_bilingual_tokens(input text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $fn$
-  SELECT coalesce(string_agg(tok, ' '), '') FROM (
-    SELECT m[1] AS tok FROM regexp_matches(lower(input), '[a-z0-9]+(?:_[a-z0-9]+)*', 'g') AS m
+  -- Keep document search lexemes in step with tokenizeBilingualSearch.
+  WITH normalized AS (SELECT normalize(input, NFKC) COLLATE "C" AS value),
+  identifiers AS (
+    SELECT m[1] AS raw, n FROM normalized,
+      regexp_matches(value, '[A-Za-z0-9]+(?:[_./:-][A-Za-z0-9]+)*', 'g') WITH ORDINALITY AS runs(m, n)
+  ), tokens(kind, n, pos, token) AS (
+    SELECT 0, n, 0::bigint, lower(translate(raw, './:-', '____')) FROM identifiers
     UNION ALL
-    SELECT lower(sub[1]) AS tok FROM regexp_matches(regexp_replace(input, '([a-z0-9])([A-Z])', '\1 \2', 'g'), '[A-Za-z0-9]+', 'g') AS sub
+    SELECT 0, n, part_no, lower(part) FROM identifiers,
+      regexp_split_to_table(regexp_replace(regexp_replace(raw, '([a-z0-9])([A-Z])', '\1 \2', 'g'),
+        '([A-Z]+)([A-Z][a-z])', '\1 \2', 'g'), '[^A-Za-z0-9]+') WITH ORDINALITY AS parts(part, part_no)
+    WHERE length(part) >= 2 OR part ~ '^[0-9]+$'
     UNION ALL
-    SELECT CASE WHEN char_length(run[1]) = 1 THEN run[1] ELSE substr(run[1], i, 2) END AS tok
-    FROM regexp_matches(input, '[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]+', 'g') AS run,
-         LATERAL generate_series(1, GREATEST(1, char_length(run[1]) - 1)) AS i
-  ) AS tokens WHERE tok <> ''
+    SELECT 1, n, i, substr(m[1], i, 2) FROM normalized,
+      regexp_matches(value, '[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+', 'g') WITH ORDINALITY AS runs(m, n),
+      generate_series(1, greatest(1, length(m[1]) - 1)) AS i
+  ), counted AS (
+    SELECT *, row_number() OVER (PARTITION BY token ORDER BY kind, n, pos) AS copies
+    FROM tokens WHERE length(token) BETWEEN 1 AND 64
+  )
+  SELECT coalesce(string_agg(token, ' ' ORDER BY kind, n, pos), '') FROM counted WHERE copies <= 4
 $fn$;
 --> statement-breakpoint
 ALTER TABLE memory_fragments ADD COLUMN search_tsv tsvector;

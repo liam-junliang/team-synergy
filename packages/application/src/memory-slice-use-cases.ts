@@ -3,11 +3,11 @@ import { and, asc, desc, eq, exists, gt, inArray, isNull, ne, or, sql, type SQL 
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
+import { memoryCandidateDateFilter, memoryLexicalCandidateLanes, readMemoryCandidateLanes, type MemoryCandidateLane } from './memory-candidate-search.js';
 import { documentMemoryEvidence, readDocumentMemoryPage } from './memory-document-sources.js';
 import {
   memoryRevocationHash,
   rankMemoryCandidates,
-  toOrTsQuery,
   weightedSearchTsvectorSql,
   type RankableMemoryCandidate,
 } from './memory-tokenizer.js';
@@ -221,6 +221,7 @@ async function filterRevokedParts(
     .map(part => memoryRevocationHash(part.text))
     .filter(Boolean);
   if (!hashes.length) return [...parts];
+  await lockAggregate(tx, 'memory_revocations', actor.principalId);
   const blocked = await tx.select({
     scope: revocations.scope,
     applicability: revocations.applicability,
@@ -279,16 +280,16 @@ export function createMemorySliceUseCases(db: Db) {
     });
   }
 
-  async function capture(cmd: Event & { parts: readonly Part[]; skipRevoked?: boolean }) {
+  async function capture(cmd: Event & { parts: readonly Part[] }) {
     validateEvent(cmd);
     return db.transaction(async tx => {
       const actor = await authorize(tx, cmd, 'write');
       const replayed = await prior(tx, actor, cmd);
       if (replayed) return replayed;
       validateParts(cmd.parts, cmd.sourceText);
-      const effectiveParts = cmd.skipRevoked ? await filterRevokedParts(tx, actor, cmd.parts) : [...cmd.parts];
+      const effectiveParts = await filterRevokedParts(tx, actor, cmd.parts);
       if (!effectiveParts.length) {
-        reject('memory_revoked_previously', '该内容此前已被本人撤回，不再重复自动收录');
+        reject('memory_revoked_previously', '该内容此前已被撤回，不再重复自动收录');
       }
       if (cmd.topicCode === undefined && effectiveParts.some(part => part.kind === 'adopt')) {
         reject('memory_ambiguous', '请先明确要采纳方案关联的议题与需求');
@@ -360,7 +361,7 @@ export function createMemorySliceUseCases(db: Db) {
   }
 
   async function visibleRows(tx: Tx, actor: Awaited<ReturnType<typeof authorize>>, scope?: 'project' | 'personal', filter?: SQL,
-      literal = sql<boolean>`false`, rankedRefs: readonly string[] = [], limit = 60) {
+      literal = sql<boolean>`false`, rankedRefs: readonly string[] = [], limit = 60, laneOrder?: SQL) {
     const relevance = rankedRefs.length ? [
       desc(literal), sql`array_position(ARRAY[${sql.join(rankedRefs.map(ref => sql`${ref}`), sql`, `)}]::text[], ${schema.memoryProjectionJobs.external_ref}) asc nulls last`,
     ] : [];
@@ -378,7 +379,7 @@ export function createMemorySliceUseCases(db: Db) {
       .where(and(or(eq(receipts.project_id, actor.projectId), and(eq(fragments.state, 'preference'), eq(fragments.applicability, 'account'))),
         or(ne(fragments.state, 'preference'), eq(receipts.principal_id, actor.principalId)),
         scope === 'personal' ? eq(fragments.state, 'preference') : scope === 'project' ? ne(fragments.state, 'preference') : undefined,
-        currentEvidence(), filter)).orderBy(...relevance, desc(fragments.id)).limit(limit);
+         currentEvidence(), filter)).orderBy(...(laneOrder ? [laneOrder] : relevance), desc(fragments.id)).limit(limit);
     // Applicability cannot be widened by an edit. Revalidate the immutable
     // first declaration so legacy rows also retain the original scope guard.
     return rows.filter(row => row.originProject === actor.projectId || accountDeclaration(row.rootText)).map(row => {
@@ -388,6 +389,7 @@ export function createMemorySliceUseCases(db: Db) {
           { topicCode: row.topicCode, topicStatus: row.topicStatus, requirementCode: row.requirementCode, sourceRevision: row.revision }) };
       return {
         data,
+        fragmentCode: row.fragment.code,
         externalRef: row.externalRef,
         literal: row.literal,
         createdAt: row.fragment.created_at,
@@ -395,19 +397,6 @@ export function createMemorySliceUseCases(db: Db) {
         applicability: row.fragment.applicability,
       };
     });
-  }
-
-  async function verifyLiveProjectSources(tx: Tx, actor: Awaited<ReturnType<typeof authorize>>, sources: readonly string[]): Promise<Set<string>> {
-    const valid = sources.filter(code => /^[0-9A-HJKMNP-TV-Z]{20}$/u.test(code)).slice(0, 40);
-    if (!valid.length) return new Set();
-    const fragmentHits = await visibleRows(tx, actor, 'project', or(inArray(entries.code, valid), inArray(fragments.code, valid)), undefined, [], 40);
-    const materialHits = await projectMaterialMemoryEvidence(tx, actor.projectId, { sources: valid, limit: 40 });
-    const docHits = await documentMemoryEvidence(tx, actor.projectId, { sources: valid, limit: 40 });
-    return new Set([
-      ...fragmentHits.map(row => row.data.source),
-      ...materialHits.map(row => row.data.source),
-      ...docHits.map(row => row.data.source),
-    ]);
   }
 
   async function searchEvidence(cmd: Actor & {
@@ -443,20 +432,25 @@ export function createMemorySliceUseCases(db: Db) {
       const engineMatch = refs.length ? exists(tx.select({ id: jobs.id }).from(jobs).where(and(
         eq(jobs.fragment_id, fragments.id), eq(jobs.status, 'synced'), eq(jobs.operation, 'upsert'), inArray(jobs.external_ref, refs),
       ))) : undefined;
-      const variants = [query, ...alternates];
-      const tsQueries = variants.map(item => toOrTsQuery(item)).filter((item): item is string => Boolean(item));
-      const ftsMatch = tsQueries.length
-        ? or(...tsQueries.map(tsq => sql`${fragments.search_tsv} @@ to_tsquery('simple', ${tsq})`))
-        : undefined;
       const codeMatch = /^[0-9A-HJKMNP-TV-Z]{20}$/u.test(query)
         ? or(eq(fragments.code, query), eq(entries.code, query))
         : undefined;
       const literal = sql<boolean>`strpos(lower(${fragments.text}), lower(${query})) > 0 or ${fragments.code} = ${query} or coalesce(${entries.code}, '') = ${query}`;
-      const fragmentRows = await visibleRows(tx, actor, cmd.scope, or(literal, codeMatch, ftsMatch, engineMatch), literal, refs, 120);
-      const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, { query, alternates, engineRefs: refs, limit: 60 });
-      const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId, { query, alternates, engineRefs: refs, limit: 60 });
+      const dates = { dateFrom, dateTo };
+      const dateFilter = memoryCandidateDateFilter(fragments.created_at, dates);
+      const lanes: MemoryCandidateLane[] = [
+        { match: literal, ...(codeMatch ? { order: desc(sql`coalesce(${codeMatch}, false)`) } : {}) },
+        ...memoryLexicalCandidateLanes(fragments.search_tsv, [query, ...alternates]),
+        ...(engineMatch ? [{ match: engineMatch }] : []),
+      ];
+      const fragmentRows = await readMemoryCandidateLanes(lanes, lane => visibleRows(
+        tx, actor, cmd.scope, and(dateFilter, lane?.match), literal, lane?.match === engineMatch ? refs : [], 60, lane?.order,
+      ), row => row.data.source);
+      const sourceSearch = { query, alternates, engineRefs: refs, ...dates, limit: 60 };
+      const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, sourceSearch);
+      const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId, sourceSearch);
       const digests = cmd.scope === 'personal' ? [] : await projectDigestMemoryEvidence(
-        tx, actor.projectId, sources => verifyLiveProjectSources(tx, actor, sources), { query, alternates },
+        tx, actor.projectId, { query, alternates, ...dates },
       );
       const materialSources = new Set(materials.map(row => row.data.source));
 
@@ -473,6 +467,7 @@ export function createMemorySliceUseCases(db: Db) {
           state: row.data.state,
           sourceKind: 'fragment' as const,
           literal: row.literal,
+          exactReference: row.data.source === query || row.fragmentCode === query,
           externalRef: row.externalRef,
           createdAt: row.createdAt,
           lastVerifiedAt: row.lastVerifiedAt,
@@ -485,6 +480,7 @@ export function createMemorySliceUseCases(db: Db) {
           state: row.data.state,
           sourceKind: 'project_material' as const,
           literal: row.literal,
+          exactReference: row.data.source === query || row.data.objectCode === query,
           externalRef: row.externalRef,
           createdAt: row.createdAt,
           data: row.data,
@@ -492,10 +488,12 @@ export function createMemorySliceUseCases(db: Db) {
         ...documents.filter(row => !materialSources.has(row.data.source)).map(row => ({
           source: row.data.source,
           text: row.data.text,
+          lexicalText: row.lexicalText,
           title: row.title,
           state: row.data.state,
           sourceKind: 'project_document' as const,
           literal: row.literal,
+          exactReference: row.data.source === query || row.data.documentCode === query,
           externalRef: row.externalRef,
           createdAt: row.createdAt,
           data: row.data,
@@ -507,6 +505,7 @@ export function createMemorySliceUseCases(db: Db) {
           state: row.data.state,
           sourceKind: 'project_digest' as const,
           literal: row.literal,
+          exactReference: row.data.source === query,
           externalRef: row.externalRef,
           createdAt: row.createdAt,
           data: row.data,
@@ -546,7 +545,7 @@ export function createMemorySliceUseCases(db: Db) {
       const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, { sources: cmd.sources, limit: 40 });
       const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId, { sources: cmd.sources, limit: 40 });
       const digests = cmd.scope === 'personal' ? [] : await projectDigestMemoryEvidence(
-        tx, actor.projectId, sources => verifyLiveProjectSources(tx, actor, sources), { sources: cmd.sources },
+        tx, actor.projectId, { sources: cmd.sources },
       );
       const materialSources = new Set(materials.map(row => row.data.source));
       return [
@@ -611,7 +610,7 @@ export function createMemorySliceUseCases(db: Db) {
       const fragmentRows = await visibleRows(tx, actor, 'project', active);
       const documents = await documentMemoryEvidence(tx, actor.projectId);
       const materials = await projectMaterialMemoryEvidence(tx, actor.projectId);
-      const digests = await projectDigestMemoryEvidence(tx, actor.projectId, sources => verifyLiveProjectSources(tx, actor, sources));
+      const digests = await projectDigestMemoryEvidence(tx, actor.projectId);
       const projectRows = [...materials, ...documents];
       const rows = [...digests.slice(0, 1), ...fragmentRows.slice(0, 2), ...projectRows.slice(0, 2), ...fragmentRows.slice(2), ...projectRows.slice(2)];
       // Budget whole excerpts. Truncating a qualification could reverse a decision.

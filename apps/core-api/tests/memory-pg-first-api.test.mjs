@@ -56,6 +56,13 @@ test('HTTP search supports zero-vector FTS + alternates, personal renew + revoca
       assert.equal(items.length, 1);
       const matches = JSON.parse(searchRes.headers['x-tsp-memory-matches']);
       assert.deepEqual(matches[items[0].source], ['fts']);
+      const get = params => app.inject({ method: 'GET', url: `${f.base}?${params}`, headers: f.headers.owner });
+      const viaGet = await get('query=unrelated&scope=project&alternates=PaymentRetry&budgetChars=2000');
+      assert.equal(viaGet.statusCode, 200, viaGet.body);
+      assert.deepEqual(viaGet.json().data.map(item => item.source), [items[0].source]);
+      assert.equal((await get('query=payment&budgetChars=8e2')).statusCode, 422);
+      assert.equal((await app.inject({ method: 'POST', url: `${f.base}/search`, headers: f.headers.owner,
+        payload: { query: 'payment', budgetChars: '2000' } })).statusCode, 422);
 
       // 2. Capture preference -> age >30d -> renew -> withdraw -> re-capture skipped via revocation registry
       const cap1 = await app.inject({

@@ -3,7 +3,8 @@ import type { ProjectMemoryDigestView } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
-import { lexicalVariantScore, toOrTsQuery, uniqueQueryTokens, weightedSearchTsvectorSql, writtenLikeSource } from './memory-tokenizer.js';
+import { memoryCandidateDateFilter, type MemoryCandidateDates } from './memory-candidate-search.js';
+import { lexicalVariantScore, tokenizeBilingualSearch, toOrTsQuery, uniqueQueryTokens, weightedSearchTsvectorSql, writtenLikeSource } from './memory-tokenizer.js';
 import { assertProjectAccess } from './project-access.js';
 import { listCurrentProjectMaterialCandidates } from './project-material-catalog.js';
 import { codeCondition, createPublicCode } from './public-code.js';
@@ -84,10 +85,11 @@ export function buildDeterministicProjectDigest(candidates: readonly DigestCandi
   return lines.join('\n');
 }
 
-async function loadAuthoritativeDigestCandidates(tx: Tx, projectId: bigint): Promise<DigestCandidateItem[]> {
+async function loadAuthoritativeDigestCandidates(tx: Tx, projectId: bigint, sources?: readonly string[]): Promise<DigestCandidateItem[]> {
+  if (sources && !sources.length) return [];
   const { memoryFragments: fragments, memoryCaptureReceipts: receipts, requirementTopicEntries: entries } = schema;
   const decisionRows = await tx.select({
-    source: sql<string>`coalesce(${entries.code}, ${fragments.code})`,
+    source: entries.code,
     text: fragments.text,
     createdAt: fragments.created_at,
   }).from(fragments)
@@ -97,6 +99,7 @@ async function loadAuthoritativeDigestCandidates(tx: Tx, projectId: bigint): Pro
     .innerJoin(schema.requirements, eq(schema.requirements.id, receipts.requirement_id))
     .where(and(
       eq(receipts.project_id, projectId),
+      sources ? inArray(entries.code, [...sources]) : undefined,
       eq(fragments.state, 'confirmed'),
       isNull(fragments.withdrawn_at),
       isNull(entries.withdrawn_at),
@@ -107,10 +110,10 @@ async function loadAuthoritativeDigestCandidates(tx: Tx, projectId: bigint): Pro
       sql`not exists (select 1 from requirement_topic_entries newer where newer.topic_id = ${entries.topic_id} and newer.entry_type = 'decision' and newer.withdrawn_at is null and newer.id > ${entries.id})`,
     ))
     .orderBy(desc(fragments.id))
-    .limit(12);
+    .limit(sources?.length ?? 12);
 
-  const materials = await listCurrentProjectMaterialCandidates(tx, { projectId });
-  const materialItems: DigestCandidateItem[] = materials.slice(0, 12).map(item => ({
+  const materials = await listCurrentProjectMaterialCandidates(tx, { projectId, revisionCodes: sources });
+  const materialItems: DigestCandidateItem[] = (sources ? materials : materials.slice(0, 12)).map(item => ({
     source: item.sourceCitation,
     kind: 'project_material',
     title: item.title,
@@ -132,8 +135,7 @@ async function loadAuthoritativeDigestCandidates(tx: Tx, projectId: bigint): Pro
 export async function projectDigestMemoryEvidence(
   tx: Tx,
   projectId: bigint,
-  verifyLiveSources: (sources: readonly string[]) => Promise<Set<string>>,
-  input: { query?: string; alternates?: readonly string[]; sources?: readonly string[] } = {},
+  input: MemoryCandidateDates & { query?: string; alternates?: readonly string[]; sources?: readonly string[] } = {},
 ) {
   if (input.sources && !input.sources.length) return [];
   const variants = input.query ? [input.query, ...(input.alternates ?? [])] : [];
@@ -148,6 +150,7 @@ export async function projectDigestMemoryEvidence(
   const rows = await tx.select().from(digests).where(and(
     eq(digests.project_id, projectId),
     eq(digests.active, true),
+    memoryCandidateDateFilter(digests.created_at, input),
     input.sources ? inArray(digests.code, [...input.sources]) : (input.query ? or(literalSql, ftsSql) : undefined),
   )).orderBy(desc(digests.id)).limit(4);
 
@@ -155,14 +158,15 @@ export async function projectDigestMemoryEvidence(
   for (const row of rows) {
     const citedSources = parseCitedSources(row.cited_sources);
     if (!citedSources.length) continue;
-    const live = await verifyLiveSources(citedSources);
+    const current = await loadAuthoritativeDigestCandidates(tx, projectId, citedSources);
+    const live = new Set(current.map(item => item.source));
     if (citedSources.some(code => !live.has(code))) continue;
     const literal = input.query
       ? `${row.code} ${row.summary_text}`.toLocaleLowerCase().includes(input.query.toLocaleLowerCase())
       : false;
     if (input.query && !literal && queryTokenSets.length) {
-      const titleSet = new Set(uniqueQueryTokens(row.code));
-      const docSet = new Set([...titleSet, ...uniqueQueryTokens(row.summary_text)]);
+      const titleSet = new Set(tokenizeBilingualSearch(row.code));
+      const docSet = new Set([...titleSet, ...tokenizeBilingualSearch(row.summary_text)]);
       if (!queryTokenSets.some(tokens => lexicalVariantScore(docSet, titleSet, tokens) !== null)) continue;
     }
     output.push({
@@ -204,9 +208,7 @@ export function createProjectMemoryDigestUseCases(db: Db) {
   async function readLatest(cmd: Actor): Promise<ProjectMemoryDigestView | null> {
     return db.transaction(async tx => {
       const actor = await authorize(tx, cmd, false);
-      const candidates = await loadAuthoritativeDigestCandidates(tx, actor.projectId);
-      const liveSet = new Set(candidates.map(item => item.source));
-      const rows = await projectDigestMemoryEvidence(tx, actor.projectId, async () => liveSet);
+      const rows = await projectDigestMemoryEvidence(tx, actor.projectId);
       const first = rows[0];
       if (!first) return null;
       return {
@@ -231,21 +233,24 @@ export function createProjectMemoryDigestUseCases(db: Db) {
       if (!candidates.length) {
         throw new DomainError('memory_no_material', '当前项目尚无可用于生成演进摘要的已确认方案或资料。');
       }
-      return { actor, candidates };
+      return candidates;
     });
 
-    const rawSummary = summarize
-      ? await summarize(snapshot.candidates)
-      : buildDeterministicProjectDigest(snapshot.candidates);
+    const rawSummary = summarize ? (await summarize(snapshot)).trim() : undefined;
+    const selectedSources = rawSummary === undefined ? undefined : verifyProjectDigestText(rawSummary, snapshot);
 
     return db.transaction(async tx => {
       const actor = await authorize(tx, cmd, true);
-      const currentCandidates = await loadAuthoritativeDigestCandidates(tx, actor.projectId);
+      // A new decision in another topic may displace a still-current source from the generation shortlist.
+      const currentCandidates = await loadAuthoritativeDigestCandidates(tx, actor.projectId, selectedSources);
+      if (selectedSources && selectedSources.some(source => !currentCandidates.some(item => item.source === source))) {
+        throw new DomainError('memory_digest_citation_invalid', '演进摘要引用了不存在或不属于当前有效版本的来源。');
+      }
       if (!currentCandidates.length) {
         throw new DomainError('memory_no_material', '当前项目尚无可用于生成演进摘要的已确认方案或资料。');
       }
-      const summaryText = summarize ? rawSummary.trim() : buildDeterministicProjectDigest(currentCandidates);
-      const citedSources = verifyProjectDigestText(summaryText, currentCandidates);
+      const summaryText = rawSummary ?? buildDeterministicProjectDigest(currentCandidates);
+      const citedSources = selectedSources ?? verifyProjectDigestText(summaryText, currentCandidates);
       const times = currentCandidates.map(item => item.createdAt.getTime());
       const nowTime = new Date();
       const periodStart = new Date(Math.min(...times, nowTime.getTime()));

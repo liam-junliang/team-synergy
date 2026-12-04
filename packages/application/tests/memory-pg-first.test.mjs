@@ -97,6 +97,26 @@ test('four-channel RRF ranker boosts multi-query alternates, decays stale 30d it
   assert.equal(ranked.length, 2, 'budgetChars drops third item without truncating item text');
 });
 
+test('late lexical matches survive reranking and the whole-item budget remains a hard limit', () => {
+  const padding = Array.from({ length: 80 }, (_, i) => `word${i}`).join(' ');
+  const candidate = (source, text) => ({ source, text, state: 'documented', literal: false, data: { text } });
+  const long = candidate('long', `${padding} latekeyword`);
+  const short = candidate('short', 'latekeyword');
+  assert.equal(rankMemoryCandidates([long], { query: 'latekeyword' })[0]?.source, 'long');
+  assert.deepEqual(rankMemoryCandidates([long], { query: 'latekeyword', budgetChars: 30 }), []);
+  assert.deepEqual(rankMemoryCandidates([long, short], { query: 'latekeyword', budgetChars: 30, limit: 1 })
+    .map(item => item.source), ['short']);
+});
+
+test('a source identifier takes precedence over newer confirmed items that mention it', () => {
+  const query = '0123456789ABCDEFGHJK';
+  const mentions = Array.from({ length: 31 }, (_, i) => ({ source: `mention${i}`,
+    state: 'confirmed', literal: true, text: query, data: { text: query } }));
+  const target = { source: query, state: 'discussed', literal: true, exactReference: true,
+    text: 'original evidence', data: { text: 'original evidence' } };
+  assert.equal(rankMemoryCandidates([...mentions, target], { query, limit: 30 })[0].source, query);
+});
+
 test('verifyProjectDigestText enforces citation conservation and rejects hallucinated sources', () => {
   const candidates = [
     { source: '0123456789ABCDEFGHJK', kind: 'confirmed_decision', text: '支付回调幂等重试三次', createdAt: new Date() },
@@ -118,6 +138,9 @@ test('verifyProjectDigestText enforces citation conservation and rejects halluci
 test('PG-first zero-vector search, revocation anti-resurrection, 30d review, and read-only digests work end-to-end without external engines',
   { skip: !baseUrl }, async () => withIntegrityFixture(baseUrl, 'memorypgfirst', async db => {
     const q = (text, params = []) => db.$client.query(text, params).then(res => res.rows[0]);
+    const mixedText = 'ＡＰＩGateway/foo.bar:ERR-４２ 我爱中文 日 한국어 ' + 'repeat '.repeat(8) + 'x'.repeat(65);
+    const { tokens } = await q('select tsp_bilingual_tokens($1) as tokens', [mixedText]);
+    assert.equal(tokens, tokenizeBilingualSearch(mixedText).join(' '));
     const project = await q("select * from projects where name='Fixture A'");
     const user = await q("select * from users where account='integrity.fixture'");
     const feature = await q('select id from features where project_id=$1', [project.id]);
@@ -192,14 +215,13 @@ test('PG-first zero-vector search, revocation anti-resurrection, 30d review, and
     const renewedView = await personal.renew({ principalCode: user.code, source: targetPref.source, expectedRevision: staleView.revision });
     assert.equal(renewedView.reviewNeeded, false);
 
-    // Withdraw -> automatic capture with skipRevoked rejects resurrection, manual restore clears revocation
+    // Capture rejects resurrection by default, and explicit restoration clears the marker.
     await personal.withdraw({ principalCode: user.code, source: targetPref.source, expectedRevision: renewedView.revision, reason: '不再需要' });
     await assert.rejects(
       memory.capture({
         ...actor, sessionId: 'prefs', eventId: 'resurrect-attempt',
         sourceText: '我习惯在本项目步骤1保留审计日志！',
         parts: [{ kind: 'preference', text: '我习惯在本项目步骤1保留审计日志！' }],
-        skipRevoked: true,
       }),
       { code: 'memory_revoked_previously' },
     );
@@ -211,7 +233,6 @@ test('PG-first zero-vector search, revocation anti-resurrection, 30d review, and
       ...actor, sessionId: 'prefs', eventId: 'after-restore',
       sourceText: '我习惯在本项目步骤1保留审计日志。',
       parts: [{ kind: 'preference', text: '我习惯在本项目步骤1保留审计日志。' }],
-      skipRevoked: true,
     });
     assert.equal(afterRestore.items.length, 1);
 

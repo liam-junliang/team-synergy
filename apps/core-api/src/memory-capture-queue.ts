@@ -127,7 +127,7 @@ export async function processNextMemoryCapture(db: Db, extract = extractMemoryPa
       // transaction holds the job row while domain writes and ACK commit.
       const memory = createMemorySliceUseCases(tx as unknown as Db);
       const replayed = await memory.replay(command);
-      const result = replayed ?? (parts ? await memory.capture({ ...command, parts, skipRevoked: true }) : null);
+      const result = replayed ?? (parts ? await memory.capture({ ...command, parts }) : null);
       if (!result) throw new DomainError('memory_capture_failed', '来源无法恢复。');
       await tx.execute(sql`update memory_capture_jobs set status='completed',result_json=${JSON.stringify(result)},
         last_error_code=null,lease_until=null,updated_at=now() where code=${job.code} and attempts=${job.attempts} and status='processing'`);

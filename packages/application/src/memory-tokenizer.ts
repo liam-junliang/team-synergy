@@ -187,9 +187,11 @@ export function lexicalVariantScore(
 export interface RankableMemoryCandidate<T> {
   source: string;
   text: string;
+  lexicalText?: string;
   title?: string;
   state: 'discussed' | 'confirmed' | 'preference' | 'documented';
   sourceKind?: 'fragment' | 'project_material' | 'project_document' | 'project_digest';
+  exactReference?: boolean;
   literal: boolean;
   externalRef?: string | null;
   createdAt?: Date | null;
@@ -249,8 +251,8 @@ export function rankMemoryCandidates<T extends { text: string }>(
 
   const docTokenMap = new Map<string, { all: Set<string>; title: Set<string> }>();
   for (const item of filtered) {
-    const titleSet = new Set(uniqueQueryTokens(`${item.source} ${item.title ?? ''}`));
-    const bodySet = new Set(uniqueQueryTokens(item.text));
+    const titleSet = new Set(tokenizeBilingualSearch(`${item.source} ${item.title ?? ''}`));
+    const bodySet = new Set(tokenizeBilingualSearch(item.lexicalText ?? item.text));
     for (const token of titleSet) bodySet.add(token);
     docTokenMap.set(item.source, { all: bodySet, title: titleSet });
   }
@@ -280,7 +282,7 @@ export function rankMemoryCandidates<T extends { text: string }>(
 
   const eligible = filtered.filter(item => {
     const engineHit = (item.externalRef && refRank.has(item.externalRef)) || refRank.has(item.source);
-    return item.literal || ftsMatched.has(item.source) || Boolean(engineHit);
+    return item.exactReference || item.literal || ftsMatched.has(item.source) || Boolean(engineHit);
   });
 
   // 4-bucket temporal coverage bonus when explicit date window or multiple timestamps exist
@@ -311,28 +313,22 @@ export function rankMemoryCandidates<T extends { text: string }>(
   });
 
   ranked.sort((a, b) => {
+    if (Boolean(a.exactReference) !== Boolean(b.exactReference)) return a.exactReference ? -1 : 1;
     if (a.literal !== b.literal) return Number(b.literal) - Number(a.literal);
-    if (!a.literal && a.fts !== b.fts && (a.extRank === Number.MAX_SAFE_INTEGER || b.extRank === Number.MAX_SAFE_INTEGER)) {
-      // Preserve explicit engine rank order when neither matched FTS, otherwise prefer higher fused score
-    }
     if (Math.abs(b.score - a.score) > 1e-9) return b.score - a.score;
     if (a.extRank !== b.extRank) return a.extRank - b.extRank;
     return 0;
   });
 
   const cap = options.limit ?? 30;
-  const top = ranked.slice(0, cap);
-  if (options.budgetChars === undefined) return top;
+  if (options.budgetChars === undefined) return ranked.slice(0, cap);
 
   let remaining = options.budgetChars;
-  const budgeted: typeof top = [];
-  for (const entry of top) {
+  const budgeted: typeof ranked = [];
+  for (const entry of ranked) {
+    if (budgeted.length >= cap) break;
     const cost = entry.data.text.length;
-    if (budgeted.length > 0 && cost > remaining) continue;
-    if (budgeted.length === 0 && cost > remaining) {
-      budgeted.push(entry);
-      break;
-    }
+    if (cost > remaining) continue;
     budgeted.push(entry);
     remaining -= cost;
     if (remaining <= 0) break;

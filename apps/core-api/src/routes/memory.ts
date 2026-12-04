@@ -72,7 +72,13 @@ export function registerMemoryRoutes(app: FastifyInstance, db: Db, { engines, ca
   if (!readEnabled) return;
 
   const search = (request: Request, reply: FastifyReply) => handle(request, reply, async actor => {
-    const input = MemorySearchQuery.safeParse(request.method === 'POST' ? request.body : request.query);
+    const params = request.query as Record<string, unknown>;
+    const input = MemorySearchQuery.safeParse(request.method === 'POST' ? request.body : {
+      ...params,
+      budgetChars: typeof params.budgetChars === 'string' && /^\d+$/u.test(params.budgetChars)
+        ? Number(params.budgetChars) : params.budgetChars,
+      alternates: typeof params.alternates === 'string' ? [params.alternates] : params.alternates,
+    });
     if (!input.success) throw new DomainError('invalid_request', '请提供有效的记忆查询。');
     const command = { ...actor, ...input.data };
     const authorized = await memory.searchEvidence(command);

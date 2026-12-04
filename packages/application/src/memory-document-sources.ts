@@ -1,7 +1,10 @@
-import { and, desc, eq, exists, inArray, not, or, sql } from 'drizzle-orm';
+import { and, desc, eq, exists, inArray, not, sql } from 'drizzle-orm';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
-import { toOrTsQuery } from './memory-tokenizer.js';
+import {
+  memoryCandidateDateFilter, memoryLexicalCandidateLanes, readMemoryCandidateLanes,
+  type MemoryCandidateDates, type MemoryCandidateLane,
+} from './memory-candidate-search.js';
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 const { projectDocuments: documents, projectDocumentRevisions: revisions, memoryProjectionJobs: jobs } = schema;
@@ -14,28 +17,37 @@ function pageEnd(content: string, end: number) {
   return end;
 }
 
-export async function documentMemoryEvidence(tx: Tx, projectId: bigint, input: {
+export async function documentMemoryEvidence(tx: Tx, projectId: bigint, input: MemoryCandidateDates & {
   query?: string; alternates?: readonly string[]; engineRefs?: readonly string[]; sources?: readonly string[]; limit?: number;
 } = {}) {
   if (input.sources && !input.sources.length) return [];
   const refs = input.engineRefs ?? [];
-  const literal = input.query ? sql<boolean>`strpos(lower(${revisions.title} || E'\n' || ${revisions.content}), lower(${input.query})) > 0` : sql<boolean>`false`;
-  const tsQueries = (input.query ? [input.query, ...(input.alternates ?? [])] : [])
-    .map(item => toOrTsQuery(item)).filter((item): item is string => Boolean(item));
-  const ftsMatch = tsQueries.length
-    ? or(...tsQueries.map(tsq => sql`to_tsvector('simple', tsp_bilingual_tokens(${revisions.title} || ' ' || substring(${revisions.content} from 1 for 4000))) @@ to_tsquery('simple', ${tsq})`))
-    : undefined;
-  const engineMatch = refs.length ? exists(tx.select({ id: jobs.id }).from(jobs).where(and(
-    eq(jobs.project_document_revision_id, revisions.id), eq(jobs.status, 'synced'), inArray(jobs.external_ref, [...refs]),
-  ))) : undefined;
-  const rows = await tx.select({ source: revisions.code, documentCode: documents.code, sourceRevision: revisions.revision,
+  const exact = input.query ? sql<boolean>`${revisions.code} = ${input.query} or ${documents.code} = ${input.query}` : sql<boolean>`false`;
+  const literal = input.query
+    ? sql<boolean>`${exact} or strpos(lower(${revisions.title} || E'\n' || ${revisions.content}), lower(${input.query})) > 0`
+    : sql<boolean>`false`;
+  const indexedBody = sql<string>`substring(${revisions.content} from 1 for 4000)`;
+  const vector = sql`to_tsvector('simple', tsp_bilingual_tokens(${revisions.title} || ' ' || ${indexedBody}))`;
+  const engineMatch = refs.length ? inArray(jobs.external_ref, [...refs]) : undefined;
+  const lanes: MemoryCandidateLane[] = input.query ? [
+    { match: literal, order: desc(exact) },
+    ...memoryLexicalCandidateLanes(vector, [input.query, ...(input.alternates ?? [])]),
+    ...(engineMatch ? [{ match: engineMatch, order: sql`array_position(
+      ARRAY[${sql.join(refs.map(ref => sql`${ref}`), sql`, `)}]::text[], ${jobs.external_ref}) asc nulls last` }] : []),
+  ] : [];
+  const updatedAt = sql`case when pg_input_is_valid(${documents.updated_at}, 'timestamp with time zone')
+    then ${documents.updated_at}::timestamptz end`;
+  const dateFilter = memoryCandidateDateFilter(updatedAt, input);
+  const rows = await readMemoryCandidateLanes(lanes, lane => tx.select({
+    source: revisions.code, documentCode: documents.code, sourceRevision: revisions.revision,
     title: sql<string>`substring(${revisions.title} from 1 for 241)`, titleMore: sql<boolean>`char_length(${revisions.title}) > 240`,
     preview: sql<string>`substring(${revisions.content} from 1 for ${previewLimit + 1})`,
     more: sql<boolean>`char_length(${revisions.content}) > ${previewLimit}`, literal, externalRef: jobs.external_ref,
+    lexicalText: input.query ? indexedBody : sql<string | null>`null`,
     updatedAt: documents.updated_at,
   }).from(revisions).innerJoin(documents, eq(documents.id, revisions.document_id))
     .innerJoin(schema.projects, eq(schema.projects.id, documents.project_id))
-    .leftJoin(jobs, and(eq(jobs.project_document_revision_id, revisions.id), eq(jobs.status, 'synced')))
+    .leftJoin(jobs, and(eq(jobs.project_document_revision_id, revisions.id), eq(jobs.status, 'synced'), eq(jobs.operation, 'upsert')))
     .where(and(eq(documents.project_id, projectId), eq(documents.status, 'active'), eq(schema.projects.status, 'active'),
       eq(revisions.revision, documents.revision), input.sources ? inArray(revisions.code, [...input.sources]) : undefined,
       // New material indexes return bounded cards, never a second legacy body excerpt for the same current source.
@@ -43,14 +55,15 @@ export async function documentMemoryEvidence(tx: Tx, projectId: bigint, input: {
         eq(schema.projectMaterialIndexVersions.project_id, projectId), eq(schema.projectMaterialIndexVersions.source_citation, revisions.code),
         eq(schema.projectMaterialIndexVersions.active, true),
       )))),
-      input.query ? or(literal, ftsMatch, engineMatch) : undefined))
-    .orderBy(...(input.query ? [desc(literal)] : []), ...(refs.length ? [sql`array_position(ARRAY[${sql.join(refs.map(ref => sql`${ref}`), sql`, `)}]::text[], ${jobs.external_ref}) asc nulls last`] : []),
-      desc(documents.updated_at), desc(revisions.id)).limit(input.limit ?? 30);
+      dateFilter, lane?.match))
+    .orderBy(...(lane?.order ? [lane.order] : []), desc(documents.updated_at), desc(revisions.id))
+    .limit(input.limit ?? 30), row => row.source);
   return rows.map(row => {
     const end = pageEnd(row.preview, Math.min(previewLimit, row.preview.length));
     const titleEnd = pageEnd(row.title, Math.min(240, row.title.length));
     const cleanTitle = row.title.slice(0, titleEnd);
-    return { literal: row.literal, externalRef: row.externalRef, createdAt: new Date(row.updatedAt), title: cleanTitle, data: {
+    return { literal: row.literal, externalRef: row.externalRef, createdAt: new Date(row.updatedAt),
+      title: cleanTitle, lexicalText: row.lexicalText ?? undefined, data: {
       source: row.source, sourceKind: 'project_document' as const, state: 'documented' as const, scope: 'project' as const,
       documentCode: row.documentCode, sourceRevision: row.sourceRevision, title: cleanTitle,
       titleTruncated: row.titleMore || titleEnd < row.title.length, text: row.preview.slice(0, end),
