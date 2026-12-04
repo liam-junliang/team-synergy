@@ -230,3 +230,11 @@ test('English personal memory renders translated chrome and preserves user-provi
   assert.match(html, /我偏好先说明原因/);
   assert.doesNotMatch(html, /记忆详情|修订历史|仅本人可见|待复审|确认仍有效/);
 });
+
+test('an in-flight renewal disables editing and withdrawal until it settles', () => {
+  const details = ui.PersonalMemoryDetails({ value: memory({ reviewNeeded: true }),
+    renewing: true, onRenew() {}, onEdit() {}, onWithdraw() {} });
+  const buttons = elements(details).filter(node => node.type === 'button');
+  assert.equal(buttons.length, 3);
+  assert.ok(buttons.every(button => button.props.disabled));
+});
