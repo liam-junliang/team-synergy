@@ -24,7 +24,7 @@ export async function projectMaterialMemoryEvidence(tx: AccessDb, projectId: big
   const engineMatch = refs.length ? and(eq(jobs.status, 'synced'), eq(jobs.operation, 'upsert'),
     or(inArray(jobs.external_ref, [...refs]), inArray(versions.code, [...refs]))) : undefined;
   const lanes: MemoryCandidateLane[] = input.query && !input.sources ? [
-    { match: literal, order: desc(sql`${versions.object_code} = ${input.query} or ${versions.source_citation} = ${input.query}`) },
+    { match: literal, order: desc(sql`(${versions.object_code} = ${input.query} or ${versions.source_citation} = ${input.query})`) },
     ...memoryLexicalCandidateLanes(versions.search_tsv, variants),
     ...(engineMatch ? [{ match: engineMatch }] : []),
   ] : [];

@@ -22,9 +22,9 @@ export async function documentMemoryEvidence(tx: Tx, projectId: bigint, input: M
 } = {}) {
   if (input.sources && !input.sources.length) return [];
   const refs = input.engineRefs ?? [];
-  const exact = input.query ? sql<boolean>`${revisions.code} = ${input.query} or ${documents.code} = ${input.query}` : sql<boolean>`false`;
+  const exact = input.query ? sql<boolean>`(${revisions.code} = ${input.query} or ${documents.code} = ${input.query})` : sql<boolean>`false`;
   const literal = input.query
-    ? sql<boolean>`${exact} or strpos(lower(${revisions.title} || E'\n' || ${revisions.content}), lower(${input.query})) > 0`
+    ? sql<boolean>`(${exact} or strpos(lower(${revisions.title} || E'\n' || ${revisions.content}), lower(${input.query})) > 0)`
     : sql<boolean>`false`;
   const indexedBody = sql<string>`substring(${revisions.content} from 1 for 4000)`;
   const vector = sql`to_tsvector('simple', tsp_bilingual_tokens(${revisions.title} || ' ' || ${indexedBody}))`;

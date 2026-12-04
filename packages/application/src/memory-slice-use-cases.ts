@@ -435,7 +435,7 @@ export function createMemorySliceUseCases(db: Db) {
       const codeMatch = /^[0-9A-HJKMNP-TV-Z]{20}$/u.test(query)
         ? or(eq(fragments.code, query), eq(entries.code, query))
         : undefined;
-      const literal = sql<boolean>`strpos(lower(${fragments.text}), lower(${query})) > 0 or ${fragments.code} = ${query} or coalesce(${entries.code}, '') = ${query}`;
+      const literal = sql<boolean>`(strpos(lower(${fragments.text}), lower(${query})) > 0 or ${fragments.code} = ${query} or coalesce(${entries.code}, '') = ${query})`;
       const dates = { dateFrom, dateTo };
       const dateFilter = memoryCandidateDateFilter(fragments.created_at, dates);
       const lanes: MemoryCandidateLane[] = [

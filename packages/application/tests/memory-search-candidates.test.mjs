@@ -116,3 +116,27 @@ test('current native document search keeps lexical evidence beyond its preview',
     assert.doesNotMatch(result[0].data.text, /orchestration/);
     assert.equal((await search({ query: document.code }))[0]?.data.source, revision.code);
   }));
+
+test('native document search stays within the selected project for a shared topic',
+  { skip: !baseUrl }, async () => withIntegrityFixture(baseUrl, 'memorydocscope', async db => {
+    const { query, principal } = await searchFixture(db);
+    const seeded = await query(
+      `with documents as (
+         insert into project_documents (project_id, title, content, revision, status, created_by, created_at, updated_by, updated_at)
+         select id, 'Release checklist', 'Release checklist for ' || name, 1, 'active', $1, now(), $1, now()
+         from projects where name in ('Fixture A', 'Fixture B') returning id, project_id, title, content
+       ), revisions as (
+         insert into project_document_revisions (document_id, revision, title, content, change_summary, created_by, created_at)
+         select id, 1, title, content, 'initial draft', $1, now() from documents returning document_id, code
+       )
+       select projects.code as project_code, revisions.code as source_code from documents
+       join projects on projects.id = documents.project_id
+       join revisions on revisions.document_id = documents.id`, [principal.id],
+    );
+    assert.equal(seeded.length, 2);
+    const memory = createMemorySliceUseCases(db);
+    for (const { project_code: projectCode, source_code: sourceCode } of seeded) {
+      const results = await memory.search({ projectCode, principalCode: principal.code, scope: 'project', query: 'release checklist' });
+      assert.deepEqual(results.map(row => row.source), [sourceCode]);
+    }
+  }));
