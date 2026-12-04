@@ -91,7 +91,7 @@ test('角色英文短标签和权限面板翻译不改变用户内容', () => {
 
 test('所有权接收独立于编辑权限，创建者和负责人分别展示', () => {
   const current = api.currentPrincipalCode();
-  const html = render(OwnershipTransferPanel, { scope: 'project', scopeCode: 'P', teamCode: 'T', ownerCode: 'O', createdByCode: 'V', pending: false, mayTransfer: false, actorRole: 'viewer', members: people }, [[['ownership-transfers'], [{ code: 'TR', scope: 'project', scope_code: 'P', target_user_code: current, status: 'pending', expires_at: '2026-12-01' }]]]);
+  const html = render(OwnershipTransferPanel, { scope: 'project', scopeCode: 'P', teamCode: 'T', ownerCode: 'O', createdByCode: 'V', pending: false, mayTransfer: false, actorRole: 'viewer', members: people }, [[['ownership-transfers'], [{ code: 'TR', scope: 'project', scope_code: 'P', target_user_code: current, status: 'pending', expires_at: new Date(Date.now() + 86_400_000).toISOString() }]]]);
   assert.match(html, /当前负责人[\s\S]*唯一负责人/);
   assert.match(html, /历史创建者[\s\S]*指定只读成员/);
   assert.match(html, /接受转移/);

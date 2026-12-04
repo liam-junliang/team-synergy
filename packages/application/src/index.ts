@@ -30,8 +30,9 @@ export * from './ownership-use-cases.js';
 export * from './testing-use-cases.js';
 
 export { createSkillsUseCases } from './skills-use-cases.js';
+export { createPluginUseCases } from './plugin-use-cases.js';
 export { normalizeSkillPackage } from './skills-content.js';
-export { ensurePlatformSkillRelease, platformSkillVersion } from './platform-skill-release.js';
+export { ensurePlatformSkillRelease, ensurePlatformSkillReleases, platformSkillReleaseRegistry, platformSkillVersion } from './platform-skill-release.js';
 export { captureRunSkills, resolveRunSkillManifest, copyRunSkills, projectSkillManifest, skillManifestMetadata } from './skills-run.js';
 
 export { resolveSessionToken, revokeStableDevice } from './auth-device.js';

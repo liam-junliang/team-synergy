@@ -1,0 +1,3 @@
+# Preserve pinned upstream bytes across clone configurations.
+upstream/** -text
+dsh-provider.mjs text eol=lf

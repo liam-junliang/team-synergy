@@ -18,6 +18,7 @@ const connectionFields = {
   code: grants.code,
   name: grants.name,
   allowPersonalMemory: grants.allow_personal_memory,
+  allowPersonalPlugins: grants.allow_personal_plugins,
   allowTaskWrite: grants.allow_task_write,
   allowWorkspaceWrite: grants.allow_workspace_write,
   oauthClientId: grants.oauth_client_id,
@@ -34,6 +35,7 @@ function describeConnection(connection: {
   code: string;
   name: string;
   allowPersonalMemory: boolean;
+  allowPersonalPlugins: boolean;
   allowTaskWrite: boolean;
   allowWorkspaceWrite: boolean;
   oauthClientId: string | null;
@@ -50,6 +52,7 @@ function describeConnection(connection: {
     name: connection.name,
     projectCode,
     allowPersonalMemory: connection.allowPersonalMemory,
+    allowPersonalPlugins: projectCode === null && connection.allowPersonalPlugins,
     allowTaskWrite: connection.allowTaskWrite,
     allowWorkspaceWrite: connection.allowWorkspaceWrite,
     credentialType: connection.oauthClientId ? 'oauth' as const : 'manual' as const,
@@ -71,16 +74,19 @@ function webPrincipal(request: FastifyRequest): string | null {
 
 function parseNewGrant(body: unknown) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-  if (Object.keys(body).some(key => !['name', 'projectCode', 'allowPersonalMemory', 'allowTaskWrite', 'allowWorkspaceWrite'].includes(key))) return null;
+  if (Object.keys(body).some(key => !['name', 'projectCode', 'allowPersonalMemory', 'allowPersonalPlugins', 'allowTaskWrite', 'allowWorkspaceWrite'].includes(key))) return null;
   const input = body as Record<string, unknown>;
   const name = typeof input.name === 'string' ? input.name.trim() : '';
   const project = PublicCodeSchema.nullish().safeParse(input.projectCode);
   if (!name || name.length > 100 || /[\p{Cc}]/u.test(name) || !project.success ||
       (input.allowPersonalMemory !== undefined && typeof input.allowPersonalMemory !== 'boolean') ||
+      (input.allowPersonalPlugins !== undefined && typeof input.allowPersonalPlugins !== 'boolean') ||
+      (project.data != null && input.allowPersonalPlugins === true) ||
       (input.allowTaskWrite !== undefined && typeof input.allowTaskWrite !== 'boolean') ||
       (input.allowWorkspaceWrite !== undefined && typeof input.allowWorkspaceWrite !== 'boolean')) return null;
   return {
     name, projectCode: project.data ?? null, allowPersonalMemory: input.allowPersonalMemory === true,
+    allowPersonalPlugins: input.allowPersonalPlugins === true,
     allowTaskWrite: input.allowTaskWrite === true, allowWorkspaceWrite: input.allowWorkspaceWrite === true,
   };
 }
@@ -90,6 +96,7 @@ export interface RemoteMcpGrant {
   principalCode: string;
   projectCode: string | null;
   allowPersonalMemory: boolean;
+  allowPersonalPlugins: boolean;
   allowTaskWrite: boolean;
   allowWorkspaceWrite?: boolean;
 }
@@ -100,6 +107,7 @@ async function effectiveRemoteMcpGrant(db: Db, grant: RemoteMcpGrant & { princip
   return {
     connectionCode: grant.connectionCode, principalCode: grant.principalCode, projectCode: grant.projectCode,
     allowPersonalMemory: grant.allowPersonalMemory,
+    allowPersonalPlugins: grant.projectId === null && grant.allowPersonalPlugins,
     allowTaskWrite: grant.allowTaskWrite && role !== 'viewer',
     allowWorkspaceWrite: grant.allowWorkspaceWrite && role !== 'viewer',
   };
@@ -115,6 +123,7 @@ export async function resolveRemoteMcpGrant(db: Db, token: string, resourceUrl?:
     projectId: grants.project_id,
     projectCode: schema.projects.code,
     allowPersonalMemory: grants.allow_personal_memory,
+    allowPersonalPlugins: grants.allow_personal_plugins,
     allowTaskWrite: grants.allow_task_write,
     allowWorkspaceWrite: grants.allow_workspace_write,
   }).from(grants)
@@ -147,18 +156,21 @@ export async function authorizeRemoteMcpGrantSubject(tx: Tx, principalCode: stri
 }
 
 export async function createRemoteMcpGrant(tx: Tx, input: {
-  principalId: bigint; projectId: bigint | null; projectCode: string | null; name: string; allowTaskWrite: boolean; allowPersonalMemory: boolean; allowWorkspaceWrite: boolean;
+  principalId: bigint; projectId: bigint | null; projectCode: string | null; name: string;
+  allowTaskWrite: boolean; allowPersonalMemory: boolean; allowPersonalPlugins?: boolean; allowWorkspaceWrite: boolean;
   oauth?: { clientId: string; resourceUrl: string; accessLifetimeMs: number; canRefresh: boolean };
 }) {
   const token = 'tsp_mcp_' + generateToken();
   const createdAt = new Date();
   const canRefresh = input.oauth?.canRefresh === true;
+  const allowPersonalPlugins = input.projectId === null && input.allowPersonalPlugins === true;
   const [connection] = await tx.insert(grants).values({
     principal_id: input.principalId,
     project_id: input.projectId,
     name: input.name,
     token_hash: hashToken(token),
     allow_personal_memory: input.allowPersonalMemory,
+    allow_personal_plugins: allowPersonalPlugins,
     allow_task_write: input.allowTaskWrite,
     allow_workspace_write: input.allowWorkspaceWrite,
     created_at: createdAt,
@@ -174,6 +186,7 @@ export async function createRemoteMcpGrant(tx: Tx, input: {
     payload: {
       connection_code: connection.code, project_code: input.projectCode,
       allow_personal_memory: input.allowPersonalMemory, allow_task_write: input.allowTaskWrite,
+      allow_personal_plugins: allowPersonalPlugins,
       allow_workspace_write: input.allowWorkspaceWrite,
     },
   }, createPublicCode(), createdAt.toISOString()));

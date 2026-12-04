@@ -127,7 +127,8 @@ export function RemoteMcpConnectionGuide({ accountCode, projects, onLocalSetup }
                   {connection.allowTaskWrite && ' · ' + t('可协作')}
                   {connection.allowWorkspaceWrite && ' · ' + t('管理团队和项目')}
                   {!connection.allowTaskWrite && !connection.allowWorkspaceWrite && ' · ' + t('仅查看')}
-                  {connection.allowPersonalMemory && <> · {t('含账号偏好')}</>}</p>
+                  {connection.allowPersonalMemory && <> · {t('含账号偏好')}</>}
+                  {connection.allowPersonalPlugins && <> · {t('含个人插件清单')}</>}</p>
                 <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600">
                   {connection.credentialType === 'manual' && <span>{t('手动凭据')}</span>}
                   {connection.canRefresh && <span>{t('支持自动续期')}</span>}
@@ -169,6 +170,7 @@ function CreateRemoteMcpDialog({ accountCode, endpoint, onClose }: {
   const client = useQueryClient();
   const [name, setName] = useState('');
   const [allowPersonalMemory, setAllowPersonalMemory] = useState(false);
+  const [allowPersonalPlugins, setAllowPersonalPlugins] = useState(false);
   const [allowTaskWrite, setAllowTaskWrite] = useState(false);
   const [allowWorkspaceWrite, setAllowWorkspaceWrite] = useState(false);
   const [created, setCreated] = useState<NewMcpConnection>();
@@ -188,7 +190,7 @@ function CreateRemoteMcpDialog({ accountCode, endpoint, onClose }: {
     setPending(true);
     setFailed(false);
     try {
-      const result = await createMcpConnection({ name: name.trim(), allowPersonalMemory, allowTaskWrite, allowWorkspaceWrite });
+      const result = await createMcpConnection({ name: name.trim(), allowPersonalMemory, allowPersonalPlugins, allowTaskWrite, allowWorkspaceWrite });
       if (mounted.current) setCreated(result);
       void client.invalidateQueries({ queryKey: connectionsKey(accountCode) });
     } catch {
@@ -210,9 +212,9 @@ function CreateRemoteMcpDialog({ accountCode, endpoint, onClose }: {
       <label className="ui-field-label block">{t('连接名称')}
         <input autoFocus required maxLength={100} className="form-control mt-2" value={name} onChange={event => setName(event.target.value)} disabled={pending} />
       </label>
-      <McpPermissionFields allowTaskWrite={allowTaskWrite} allowWorkspaceWrite={allowWorkspaceWrite} allowPersonalMemory={allowPersonalMemory}
+      <McpPermissionFields allowTaskWrite={allowTaskWrite} allowWorkspaceWrite={allowWorkspaceWrite} allowPersonalMemory={allowPersonalMemory} allowPersonalPlugins={allowPersonalPlugins}
         disabled={pending} onTaskWriteChange={setAllowTaskWrite} onWorkspaceWriteChange={setAllowWorkspaceWrite}
-        onPersonalMemoryChange={setAllowPersonalMemory} />
+        onPersonalMemoryChange={setAllowPersonalMemory} onPersonalPluginsChange={setAllowPersonalPlugins} />
       {failed && <p role="alert" className="text-sm text-rose-700">{t('未能创建远程连接，请检查账号后重试。')}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" className="ui-button ui-button-secondary" disabled={pending} onClick={onClose}>{t('取消')}</button>

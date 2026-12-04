@@ -94,17 +94,19 @@ test('Connector consent authorizes the account with optional permissions and no 
   const request = 'a'.repeat(64);
   const route = { view: 'agent', agentTab: 'mcp-consent', mcpConsentRequest: request };
   const html = render(agent.AgentWorkspace, { route, user }, [
-    [['mcp-authorization-request', 'U', request], { clientName: 'Personal Assistant', redirectOrigin: 'https://agent.example', requestedTaskWrite: true, requestedWorkspaceWrite: true, requestedPersonalMemory: true }],
+    [['mcp-authorization-request', 'U', request], { clientName: 'Personal Assistant', redirectOrigin: 'https://agent.example', requestedTaskWrite: true, requestedWorkspaceWrite: true, requestedPersonalMemory: true, requestedPersonalPlugins: true }],
   ]);
   for (const label of ['Personal Assistant', 'liam', 'https://agent.example', 'Agent 在每次调用时指定项目', '客户端申请了任务协作和个人记忆读取', '客户端申请了团队和项目管理', '管理团队和项目', '记忆仅供读取']) assert.ok(html.includes(label), label);
+  assert.match(html, /客户端申请读取个人插件清单/);
+  assert.match(html, /允许查看我的插件清单/);
   assert.doesNotMatch(html, /<select|正在加载项目|--capture|Bearer/);
-  assert.equal([...html.matchAll(/<input type="checkbox"(?![^>]*checked=)/g)].length, 3);
+  assert.equal([...html.matchAll(/<input type="checkbox"(?![^>]*checked=)/g)].length, 4);
   assert.doesNotMatch(html, /<input type="(?:checkbox|radio)"[^>]*checked=/);
   assert.match(html, /<button type="submit"(?![^>]*disabled=)[^>]*>确认授权/);
 });
 
 test('Agent usage guide sits between setup and skills and preserves the current return path', () => {
-  assert.deepEqual(routing.AGENT_WORKSPACE_TABS, ['connect', 'guide', 'skills']);
+  assert.deepEqual(routing.AGENT_WORKSPACE_TABS, ['connect', 'guide', 'skills', 'plugins']);
   const route = { view: 'agent', agentTab: 'guide', projectCode: 'P', teamCode: 'T', agentReturnPath: '/projects/P/understanding' };
   const path = routing.agentWorkspacePath('guide', route);
   assert.ok(routing.isWorkspacePath(path));

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { and, eq } from 'drizzle-orm';
 import { createAuthUseCases, createMemorySliceUseCases, hashPassword } from '@team-synergy/application';
@@ -386,4 +387,119 @@ test('an account grant alternates between two projects and rechecks each project
   await db.update(schema.projects).set({ status: 'archived' }).where(eq(schema.projects.id, other.id));
   const current = await call('list_projects', {});
   assert.deepEqual(current.items.map(item => item.projectCode), [project.code]);
+});
+
+test('plugin discovery is read-only, host-filtered and shared by independent clients with the same account', async t => {
+  const { app, db, owner, member, project, other, grant, mcp } = await fixture(t);
+  const created_at = new Date().toISOString();
+  const bytes = Buffer.from('never-return-plugin-binary');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const [artifact] = await db.insert(schema.agentPluginArtifacts).values({ filename: 'fixture.zip', sha256,
+    size_bytes: bytes.length, bytes, created_at }).returning();
+
+  async function seedPlugin(scope_type, name, hosts, ownership = {}, status = 'published') {
+    const published = status === 'published';
+    const [plugin] = await db.insert(schema.agentPlugins).values({ scope_type, kind: 'hosted', creator_principal_id: owner.id,
+      current_revision: published ? 1 : null, created_at, updated_at: created_at, ...ownership }).returning();
+    const [release] = await db.insert(schema.agentPluginVersions).values({ plugin_id: plugin.id, revision: 1, status,
+      name: 'Connector plugin fixture ' + name, version: '1.0.0', description: 'Plugin summary', created_by: owner.id,
+      created_at, updated_at: created_at, published_at: published ? created_at : null }).returning();
+    await db.insert(schema.agentPluginTargets).values(hosts.map(host => ({ plugin_version_id: release.id, host,
+      artifact_id: artifact.id, installation_instructions: 'install instructions stay in the browser', verified: true })));
+    return { plugin, release };
+  }
+
+  const platform = await seedPlugin('platform', 'platform', ['codex', 'dsh']);
+  await seedPlugin('platform', 'unpublished', ['codex'], {}, 'draft');
+  const projectPlugin = await seedPlugin('project', 'project', ['claudecode'], { project_id: project.id });
+  const [projectDraft] = await db.insert(schema.agentPluginVersions).values({ plugin_id: projectPlugin.plugin.id, revision: 2,
+    base_revision: 1, status: 'draft', name: 'Unpublished revision', version: '2.0.0', created_by: owner.id,
+    created_at, updated_at: created_at }).returning();
+  await db.insert(schema.agentPluginTargets).values({ plugin_version_id: projectDraft.id, host: 'claudecode', artifact_id: artifact.id });
+  await seedPlugin('project', 'other project', ['claudecode'], { project_id: other.id });
+  const ownerPlugin = await seedPlugin('personal', 'other account', ['dsh'], { principal_id: owner.id });
+  const [virtual] = await db.insert(schema.agentPlugins).values({ scope_type: 'personal', kind: 'virtual', principal_id: member.id,
+    creator_principal_id: member.id, current_revision: 1, created_at, updated_at: created_at }).returning();
+  await db.insert(schema.agentPluginVersions).values({ plugin_id: virtual.id, revision: 1, status: 'published',
+    name: 'Generic external companion', version: '1.0.0', source_url: 'https://plugin.example/overview?marker=external-opaque-fixture',
+    created_by: member.id, created_at, updated_at: created_at, published_at: created_at });
+  await db.insert(schema.agentPluginSaves).values({ principal_id: member.id, plugin_id: platform.plugin.id,
+    plugin_version_id: platform.release.id, created_at });
+  await db.update(schema.users).set({ is_system_admin: true }).where(eq(schema.users.id, owner.id));
+
+  const codex = await grant(member, { name: 'Codex plugin fixture', projectCode: null, allowPersonalPlugins: true });
+  const dsh = await grant(member, { name: 'DSH plugin fixture', projectCode: null, allowPersonalPlugins: true });
+  const ownerClient = await grant(owner, { projectCode: null, allowPersonalPlugins: true });
+  const separatePermissions = await grant(member, { projectCode: null, allowPersonalMemory: true, allowWorkspaceWrite: true });
+  const pinned = await grant(member, {});
+  assert.notEqual(codex.connection.code, dsh.connection.code);
+  assert.equal(codex.connection.allowPersonalPlugins, true);
+  assert.equal(separatePermissions.connection.allowPersonalPlugins, false);
+
+  const invoke = async (token, args) => (await mcp(token, 'tools/call', { name: 'list_agent_plugins', arguments: args })).body;
+  async function discoverPage(token, args) {
+    const body = await invoke(token, args);
+    assert.equal(body.result?.isError, false, JSON.stringify(body));
+    return body.result.structuredContent;
+  }
+  const discover = async (token, args) => (await discoverPage(token, args)).items;
+  async function denied(token, args, code) {
+    const body = await invoke(token, args);
+    assert.equal(body.result?.isError, true, JSON.stringify(body));
+    assert.equal(body.result.structuredContent.error.code, code);
+  }
+
+  const tools = (await mcp(codex.token, 'tools/list', {})).body.result.tools;
+  assert.equal(tools.find(tool => tool.name === 'list_agent_plugins').annotations.readOnlyHint, true);
+  assert.deepEqual((await discover(ownerClient.token, { scope: 'platform', host: 'codex', q: 'Connector plugin fixture' }))
+    .map(item => item.code), [platform.plugin.code]);
+  const [foundCodex] = await discover(codex.token, { scope: 'personal', host: 'codex', q: 'Connector plugin fixture' });
+  const [foundDsh] = await discover(dsh.token, { scope: 'personal', host: 'dsh', q: 'Connector plugin fixture' });
+  for (const [item, host] of [[foundCodex, 'codex'], [foundDsh, 'dsh']]) {
+    assert.equal(item.code, platform.plugin.code);
+    assert.equal(item.revision, 1);
+    assert.equal(item.version, '1.0.0');
+    assert.deepEqual(item.targets, [{ host, host_version: null, verified: true, filename: 'fixture.zip', sha256, size_bytes: bytes.length }]);
+    const detail = new URL(item.url);
+    assert.equal(detail.origin, origin);
+    assert.equal(detail.pathname, '/agent/plugins');
+    assert.deepEqual(Object.fromEntries(detail.searchParams), { plugin: item.code, view: 'my', revision: '1' });
+    assert.doesNotMatch(JSON.stringify(item), /install instructions|never-return-plugin-binary|authorization|source_url/i);
+    assert.ok(!JSON.stringify(item).includes(bytes.toString('base64')));
+  }
+  const [general] = await discover(dsh.token, { scope: 'personal', host: 'dsh', q: 'Generic external companion' });
+  assert.equal(general.code, virtual.code);
+  assert.equal(general.has_generic_source, true);
+  assert.deepEqual(general.targets, []);
+  assert.doesNotMatch(JSON.stringify(general), /plugin\.example|external-opaque-fixture/);
+  const pageArgs = { scope: 'personal', host: 'dsh', limit: 1 };
+  const firstPage = await discoverPage(dsh.token, pageArgs);
+  assert.equal(firstPage.items.length, 1);
+  assert.match(firstPage.nextCursor, /^[0-9A-HJKMNP-TV-Z]{20}$/);
+  const lastPage = await discoverPage(dsh.token, { ...pageArgs, cursor: firstPage.nextCursor });
+  assert.equal(lastPage.items.length, 1);
+  assert.equal(lastPage.nextCursor, null);
+  assert.deepEqual([...firstPage.items, ...lastPage.items].map(item => item.code).sort(), [platform.plugin.code, virtual.code].sort());
+  const invalidCursor = await invoke(dsh.token, { ...pageArgs, cursor: 'invalid cursor' });
+  assert.ok(invalidCursor.error || invalidCursor.result?.isError === true);
+  assert.deepEqual((await discover(ownerClient.token, { scope: 'personal', host: 'dsh' })).map(item => item.code), [ownerPlugin.plugin.code]);
+  await denied(separatePermissions.token, { scope: 'personal', host: 'dsh' }, 'connector_personal_plugins_forbidden');
+
+  const [projectItem] = await discover(pinned.token, { scope: 'project', projectCode: project.code, host: 'claudecode' });
+  assert.equal(projectItem.code, projectPlugin.plugin.code);
+  assert.equal(new URL(projectItem.url).searchParams.get('project'), project.code);
+  assert.equal((await discover(ownerClient.token, { scope: 'project', projectCode: project.code, host: 'claudecode' }))[0].revision, 1);
+  assert.deepEqual(await discover(ownerClient.token, { scope: 'project', projectCode: project.code, host: 'dsh' }), []);
+  await denied(pinned.token, { scope: 'project', projectCode: other.code }, 'connector_project_mismatch');
+  await denied(pinned.token, { scope: 'platform' }, 'connector_project_mismatch');
+  await denied(codex.token, { scope: 'project', projectCode: other.code }, 'project_forbidden');
+  const missingProject = await invoke(codex.token, { scope: 'project' });
+  assert.ok(missingProject.error || missingProject.result?.isError === true);
+
+  const revoke = await app.inject({ method: 'DELETE', url: `${connectionPath}/${codex.connection.code}`, headers: codex.headers });
+  assert.equal(revoke.statusCode, 200);
+  assert.equal((await mcp(codex.token, 'tools/list', {})).status, 401);
+  assert.deepEqual(await discover(dsh.token, { scope: 'personal', host: 'dsh', q: 'Connector plugin fixture' }), [foundDsh]);
+  await db.delete(schema.members).where(and(eq(schema.members.project_id, project.id), eq(schema.members.principal_id, member.id)));
+  await denied(dsh.token, { scope: 'project', projectCode: project.code }, 'project_forbidden');
 });

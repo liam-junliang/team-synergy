@@ -1,6 +1,6 @@
 ---
 name: team-synergy-connector
-description: 通过 TeamSynergy HTTP Connector 按项目查资料、记忆和代码，创建和处理任务，以及提交可复核的交付证据。适用于已接入 Connector 的 Agent。
+description: 通过 TeamSynergy HTTP Connector 查找 Agent 插件，按项目查资料、记忆和代码，处理任务并提交可复核的交付证据。适用于已接入 Connector 的 Agent。
 metadata:
   version: 1.3.0
 ---
@@ -36,10 +36,10 @@ metadata:
 | `requirements` | [需求与议题](references/requirements.md) | 先查想法、议题、需求及当前修订 |
 | `design` | [设计与架构](references/design.md) | 先查看现有原型、架构图源和引用 |
 | `defects` | [缺陷管理](references/defects.md) | 先查重并核对同项目的 Feature |
-| `skills` | [技能库](references/skills.md) | 先查看项目采用的版本，再按修订号读取所选技能的入口或参考文件 |
+| `skills` | [技能与插件](references/skills.md) | 按宿主查找已发布插件，或按修订号读取项目采用的技能 |
 | `handovers` | [交接记录](references/handovers.md) | 按项目查交接记录，再从原任务和 Run 核对交接上下文 |
 
-业务写入需要「管理团队和项目」授权。账号范围可查所属团队并创建项目。任务协作和个人记忆使用各自的授权。
+业务写入需要「管理团队和项目」授权。账号范围可查所属团队并创建项目。任务协作、个人记忆和个人插件清单使用各自的授权。
 
 ## 取证与交付
 

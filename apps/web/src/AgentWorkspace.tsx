@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { fetchEnvelope, listProjects, listTeams, type AuthUser, type ProjectSummary } from './api';
-import { agentWorkspacePath, personalMemoryWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { agentWorkspacePath, personalMemoryWorkspacePath, pluginWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 import { navigateWorkspace } from './workspaceNavigation';
 import { t } from './i18n';
 import { useLocale } from './useLocale';
@@ -13,6 +13,7 @@ import { CopyCommand, SkillError } from './SkillShared';
 import { clientConnectionUrls, cliLoginCommand, getPlatformClientConfig, PLATFORM_CLIENT_CONFIG_QUERY_KEY } from './platformClientConfig';
 import { RemoteMcpConnectionGuide } from './RemoteMcpConnectionGuide';
 import { McpConsentWorkspace } from './McpConsentWorkspace';
+import { PluginWorkbench } from './PluginWorkbench';
 
 export function AgentConnectionWorkspace({ user, project, projects }: { user: AuthUser; project?: ProjectSummary; projects?: ProjectSummary[] }) {
   const [mode, setMode] = useState<'remote' | 'local'>(() => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('setup') === 'capture' ? 'local' : 'remote');
@@ -156,6 +157,19 @@ export function AgentWorkspace({ route, user, guideProject }: { route: Workspace
   if (route.agentTab === 'authorize') return <DeviceAuthorization key={route.authorizationCode ?? ''} user={user} code={route.authorizationCode} />;
   if (route.agentTab === 'mcp-consent') return <McpConsentWorkspace key={`${user.code}:${route.mcpConsentRequest ?? ''}`} request={route.mcpConsentRequest} user={user} />;
   if (route.agentTab === 'guide') return <AgentUsageGuide route={route} project={guideProject} />;
+  if (route.agentTab === 'plugins') {
+    const view = route.pluginView ?? 'market';
+    return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50">
+      <section className="mx-auto max-w-[1440px] p-4 sm:p-6">
+        <h1 className="mb-5 text-2xl font-bold text-slate-900">{t('插件')}</h1>
+        <PluginWorkbench key={[user.code, view, route.projectCode, route.pluginCode, route.pluginRevision, route.pluginSkillCode].join(':')}
+          accountCode={user.code} view={view} projectCode={route.projectCode} project={guideProject}
+          initialCode={route.pluginCode} initialRevision={route.pluginRevision} initialSkillCode={route.pluginSkillCode}
+          hrefForView={(next) => pluginWorkspacePath(route, { view: next })}
+          onOpenProjectDraft={({ code, revision }) => navigateWorkspace(pluginWorkspacePath(route, { view: 'project', code, revision }))} />
+      </section>
+    </main>;
+  }
   return <AgentLibraryWorkspace route={route} user={user} />;
 }
 
@@ -177,7 +191,7 @@ function AgentLibraryWorkspace({ route, user }: { route: WorkspaceRoute; user: A
   return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50"><section className="mx-auto max-w-[1440px] p-4 sm:p-6">
     <header className="mb-6"><p className="text-xs font-bold tracking-[0.16em] text-cyan-700">AGENT WORKSPACE</p><h1 className="mt-1 text-2xl font-bold text-slate-950">{t(route.agentTab === 'skills' ? '技能库' : 'Agent 接入')}</h1><p className="mt-2 text-sm text-slate-500">{t(route.agentTab === 'skills' ? '管理可用技能、项目固定版本和本机同步。' : '日常查询和协作使用 HTTP Connector。需要本机工作树或会话采集时，选择本地接入。')}</p></header>
     <SkillError error={projects.error || teams.error} />
-    {route.agentTab === 'skills' ? <SkillsWorkbench key={user.code} initialTab={initialTab} project={project} team={team} projects={projects.data} teams={teams.data} projectIssue={projectIssue}
+    {route.agentTab === 'skills' ? <SkillsWorkbench key={user.code + ':' + (route.skillCode ?? '')} initialSkillCode={route.skillCode} initialTab={initialTab} project={project} team={team} projects={projects.data} teams={teams.data} projectIssue={projectIssue}
       onProjectChange={(code, view) => navigateWorkspace(skillLibraryContextPath({ ...route, projectCode: code || undefined }, view))}
       onTeamChange={(code, view) => navigateWorkspace(skillLibraryContextPath({ ...route, teamCode: code || undefined }, view))} /> : <AgentConnectionWorkspace user={user} project={project} projects={projects.data} />}
   </section></main>;

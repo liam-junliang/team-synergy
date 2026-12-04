@@ -1,9 +1,10 @@
 export const PROJECT_SECTIONS = ['overview', 'documents', 'understanding', 'plan', 'requirements', 'design', 'board', 'testing', 'defects', 'handovers'] as const;
 export type ProjectSection = (typeof PROJECT_SECTIONS)[number];
 export type WorkspaceView = 'teams' | 'account' | 'personal-memory' | 'agent' | 'admin' | ProjectSection;
-export type AdminSection = 'teams' | 'users' | 'settings';
+export type AdminSection = 'teams' | 'users' | 'settings' | 'plugins';
+export type PluginWorkspaceView = 'market' | 'my' | 'project';
 export type ProjectWorkspaceTab = 'overview' | 'structure' | 'architecture' | 'intake';
-export const AGENT_WORKSPACE_TABS = ['connect', 'guide', 'skills'] as const;
+export const AGENT_WORKSPACE_TABS = ['connect', 'guide', 'skills', 'plugins'] as const;
 export const MCP_CONSENT_PATH = '/agent/connect/authorize';
 type AgentWorkspaceTab = (typeof AGENT_WORKSPACE_TABS)[number];
 
@@ -30,6 +31,11 @@ export interface WorkspaceRoute {
   teamCode?: string;
   agentReturnPath?: string;
   adminTab?: AdminSection;
+  pluginView?: PluginWorkspaceView;
+  pluginCode?: string;
+  pluginRevision?: number;
+  pluginSkillCode?: string;
+  skillCode?: string;
   personalMemoryProject?: string;
   understandingRepository?: string;
   understandingRun?: string;
@@ -41,7 +47,7 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
   const [path, query = ''] = pathname.split('#', 1)[0].split('?');
   const parts = (path ?? '').split('/').filter(Boolean);
   if (parts[0] === 'admin') {
-    return { view: 'admin', adminTab: parts[1] === 'settings' || parts[1] === 'users' ? parts[1] : 'teams' };
+    return { view: 'admin', adminTab: parts[1] === 'settings' || parts[1] === 'users' || parts[1] === 'plugins' ? parts[1] : 'teams' };
   }
   if (path === MCP_CONSENT_PATH || path === `${MCP_CONSENT_PATH}/`) {
     const requests = new URLSearchParams(query).getAll('request');
@@ -57,8 +63,25 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
     const projectCode = params.get('project') || undefined;
     const teamCode = params.get('team') || undefined;
     const returnPath = params.get('return');
-    return { view: 'agent', agentTab: parts[1], ...(projectCode ? { projectCode } : {}), ...(teamCode ? { teamCode } : {}),
+    const route: WorkspaceRoute = { view: 'agent', agentTab: parts[1], ...(projectCode ? { projectCode } : {}), ...(teamCode ? { teamCode } : {}),
       ...(returnPath && safeAgentReturnPath(returnPath, projectCode) === returnPath ? { agentReturnPath: returnPath } : {}) };
+    if (route.agentTab === 'plugins') {
+      const view = params.get('view');
+      if (view === 'market' || view === 'my' || view === 'project') route.pluginView = view;
+      const skill = params.get('skill');
+      if (skill && /^[A-Za-z0-9_-]{1,80}$/.test(skill)) route.pluginSkillCode = skill;
+      const codes = params.getAll('plugin');
+      if (codes.length === 1 && /^[A-Za-z0-9_-]{1,80}$/.test(codes[0])) {
+        route.pluginCode = codes[0];
+        const revision = Number(params.get('revision'));
+        if (Number.isSafeInteger(revision) && revision > 0) route.pluginRevision = revision;
+      }
+    }
+    if (route.agentTab === 'skills') {
+      const code = params.get('skill');
+      if (code && /^[A-Za-z0-9_-]{1,80}$/.test(code)) route.skillCode = code;
+    }
+    return route;
   }
   if (parts[0] === 'projects' && parts[1]) {
     let projectCode: string;
@@ -167,6 +190,19 @@ export function agentWorkspacePath(tab: AgentWorkspaceTab = 'connect', context: 
   return `/agent/${tab}${params.size ? `?${params}` : ''}`;
 }
 
+export function pluginWorkspacePath(
+  context: { projectCode?: string; teamCode?: string; agentReturnPath?: string } = {},
+  selection: { view?: PluginWorkspaceView; code?: string; revision?: number; skillCode?: string } = {},
+): string {
+  const url = agentWorkspacePath('plugins', context);
+  const values = new URLSearchParams();
+  if (selection.view) values.set('view', selection.view);
+  if (selection.skillCode) values.set('skill', selection.skillCode);
+  if (selection.code) values.set('plugin', selection.code);
+  if (selection.code && selection.revision) values.set('revision', String(selection.revision));
+  return values.size ? url + (url.includes('?') ? '&' : '?') + values.toString() : url;
+}
+
 export function testingWorkspacePath(projectCode: string, tab: 'cases' | 'assets' | 'executions' = 'cases', code?: string, revision?: number): string {
   const params = new URLSearchParams({ tab });
   if (code) params.set('item', code);
@@ -229,7 +265,7 @@ export function isWorkspacePath(path: string): boolean {
   if (/^\/account\/memory\/?$/.test(pathname)) return true;
   const agent = /^\/agent\/([^/]+)\/?$/.exec(pathname);
   if (agent) return agent[1] === 'authorize' || isAgentWorkspaceTab(agent[1]);
-  if (/^\/admin(?:\/(?:teams|users|settings))?\/?$/.test(pathname)) return true;
+  if (/^\/admin(?:\/(?:teams|users|settings|plugins))?\/?$/.test(pathname)) return true;
   const match = /^\/projects\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname);
   if (!match) return false;
   try { decodeURIComponent(match[1]); } catch { return false; }

@@ -96,8 +96,8 @@ async function fixture(t) {
   return { app, db, actor, viewer, project, hidden, login, register, authorizationQuery, authorize, consentPath, token };
 }
 
-async function approvedCode(f, client, headers, flags = {}) {
-  const path = await f.consentPath(client);
+async function approvedCode(f, client, headers, flags = {}, requestParams) {
+  const path = await f.consentPath(client, requestParams);
   assert.equal((await f.app.inject({ url: path, headers })).statusCode, 200);
   const response = await f.app.inject({ method: 'POST', url: path, headers,
     payload: { decision: 'allow', projectCode: f.project.code, ...flags } });
@@ -127,6 +127,7 @@ test('discovery advertises the public resource, issuer and S256 code flow', asyn
   assert.equal(discovery.registration_endpoint, issuer + '/api' + base + '/register');
   assert.deepEqual(discovery.code_challenge_methods_supported, ['S256']);
   assert.ok(discovery.scopes_supported.includes('workspace:write'));
+  assert.ok(discovery.scopes_supported.includes('plugins:personal:read'));
   assert.equal(discovery.authorization_response_iss_parameter_supported, true);
 });
 
@@ -174,7 +175,7 @@ test('consent requires a current browser session, matching CSRF and the approver
   assert.equal((await f.app.inject({ method: 'POST', url: path, headers: viewer, payload: approval })).statusCode, 404);
   const pending = await f.app.inject({ url: path, headers: viewer });
   assert.deepEqual(pending.json(), { ok: true, data: { clientName: 'Personal Agent', redirectOrigin: 'https://agent.example',
-    requestedTaskWrite: true, requestedWorkspaceWrite: true, requestedPersonalMemory: false } });
+    requestedTaskWrite: true, requestedWorkspaceWrite: true, requestedPersonalMemory: false, requestedPersonalPlugins: false } });
   assert.equal((await f.app.inject({ url: path, headers: actor })).statusCode, 404);
   assert.equal((await f.app.inject({ method: 'POST', url: path, headers: actor, payload: denial })).statusCode, 404);
   assert.equal((await f.app.inject({ method: 'POST', url: path, headers: { ...viewer, 'x-csrf-token': 'forged' }, payload: denial })).statusCode, 403);
@@ -219,7 +220,7 @@ test('OAuth binds one-time codes to PKCE, the registered client, callback and MC
   assert.equal(await resolveRemoteMcpGrant(f.db, data.access_token), null);
   assert.equal(await resolveRemoteMcpGrant(f.db, data.access_token, 'https://another.example/api/mcp'), null);
   const grant = await resolveRemoteMcpGrant(f.db, data.access_token, resource);
-  assert.deepEqual(grant, { connectionCode: grant.connectionCode, principalCode: f.actor.code, projectCode: f.project.code, allowTaskWrite: true, allowPersonalMemory: true, allowWorkspaceWrite: true });
+  assert.deepEqual(grant, { connectionCode: grant.connectionCode, principalCode: f.actor.code, projectCode: f.project.code, allowTaskWrite: true, allowPersonalMemory: true, allowPersonalPlugins: false, allowWorkspaceWrite: true });
   assert.equal((await f.app.inject({ url: '/auth/whoami', headers: { authorization: 'Bearer ' + data.access_token } })).statusCode, 401);
   const [persisted] = await f.db.select().from(schema.remoteMcpGrants);
   assert.equal(persisted.token_hash, hashToken(data.access_token));
@@ -319,13 +320,45 @@ test('account OAuth consent without a project remains valid for exchange and ref
   assert.equal(account.scope, 'project:read tasks:write workspace:write');
   assert.equal((await f.token(pinnedCode)).json().error, 'invalid_grant');
   const grant = await resolveRemoteMcpGrant(f.db, account.access_token, resource);
-  assert.deepEqual(grant, { connectionCode: grant.connectionCode, principalCode: f.actor.code, projectCode: null, allowTaskWrite: true, allowPersonalMemory: false, allowWorkspaceWrite: true });
+  assert.deepEqual(grant, { connectionCode: grant.connectionCode, principalCode: f.actor.code, projectCode: null, allowTaskWrite: true, allowPersonalMemory: false, allowPersonalPlugins: false, allowWorkspaceWrite: true });
 
   const refresh = { client_id: client.client_id, grant_type: 'refresh_token', refresh_token: account.refresh_token, resource };
   const rotated = await f.token(refresh);
   assert.equal(rotated.statusCode, 200, rotated.body);
   assert.equal(rotated.json().scope, account.scope);
   assert.deepEqual(await resolveRemoteMcpGrant(f.db, rotated.json().access_token, resource), grant);
+});
+
+test('personal plugin OAuth scope requires independent account consent and survives refresh', async t => {
+  const f = await fixture(t);
+  const headers = await f.login(f.actor);
+  const client = (await f.register()).json();
+  const scope = 'project:read plugins:personal:read';
+  const pending = await f.consentPath(client, { scope });
+  const preview = (await f.app.inject({ url: pending, headers })).json().data;
+  assert.equal(preview.requestedPersonalPlugins, true);
+  assert.equal(preview.requestedPersonalMemory, false);
+  const projectApproval = await f.app.inject({ method: 'POST', url: pending, headers,
+    payload: { decision: 'allow', projectCode: f.project.code, allowPersonalPlugins: true } });
+  assert.equal(projectApproval.statusCode, 400);
+
+  const withoutConsent = await approvedCode(f, client, headers, { projectCode: null, allowPersonalMemory: true }, { scope });
+  const standard = (await f.token(withoutConsent)).json();
+  assert.equal(standard.scope, 'project:read memory:personal:read');
+  const standardGrant = await resolveRemoteMcpGrant(f.db, standard.access_token, resource);
+  assert.equal(standardGrant.allowPersonalPlugins, false);
+
+  const withConsent = await approvedCode(f, client, headers, { projectCode: null, allowPersonalPlugins: true }, { scope });
+  const issued = (await f.token(withConsent)).json();
+  assert.equal(issued.scope, scope);
+  const active = await resolveRemoteMcpGrant(f.db, issued.access_token, resource);
+  assert.equal(active.allowPersonalPlugins, true);
+  assert.equal(active.allowPersonalMemory, false);
+  assert.equal(active.allowWorkspaceWrite, false);
+  const refreshed = await f.token({ client_id: client.client_id, grant_type: 'refresh_token', refresh_token: issued.refresh_token, resource, scope });
+  assert.equal(refreshed.statusCode, 200);
+  assert.equal(refreshed.json().scope, scope);
+  assert.deepEqual(await resolveRemoteMcpGrant(f.db, refreshed.json().access_token, resource), active);
 });
 
 test('confidential clients must present their one-time disclosed secret through their registered auth method', async t => {

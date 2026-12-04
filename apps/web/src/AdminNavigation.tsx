@@ -5,6 +5,7 @@ export const ADMIN_SECTIONS: Array<{ id: AdminSection; label: string }> = [
   { id: 'settings', label: '系统配置' },
   { id: 'teams', label: '团队项目管理' },
   { id: 'users', label: '用户管理' },
+  { id: 'plugins', label: '插件' },
 ];
 
 export function AdminNavigation({ tab }: { tab?: AdminSection }) {

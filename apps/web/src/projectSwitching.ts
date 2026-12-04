@@ -1,8 +1,9 @@
 import type { ProjectSummary, TeamSummary } from './api';
-import { PROJECT_SECTIONS, agentWorkspacePath, projectHomeWorkspacePath, projectWorkspacePath, requirementWorkspacePath, testingWorkspacePath, type WorkspaceRoute } from './workspaceRouting.ts';
+import { PROJECT_SECTIONS, agentWorkspacePath, pluginWorkspacePath, projectHomeWorkspacePath, projectWorkspacePath, requirementWorkspacePath, testingWorkspacePath, type WorkspaceRoute } from './workspaceRouting.ts';
 
 /** Carry navigation context across projects, never identifiers owned by the previous project. */
 export function projectSwitchPath(route: WorkspaceRoute, projectCode: string): string {
+  if (route.view === 'agent' && route.agentTab === 'plugins') return pluginWorkspacePath({ projectCode }, { view: route.pluginView });
   if (route.view === 'agent') return agentWorkspacePath(route.agentTab === 'authorize' || route.agentTab === 'mcp-consent' ? 'connect' : route.agentTab, { projectCode });
   if (route.view === 'overview') return projectHomeWorkspacePath(projectCode, route.projectTab);
   if (route.view === 'requirements') return requirementWorkspacePath(projectCode, { tab: route.requirementsTab });

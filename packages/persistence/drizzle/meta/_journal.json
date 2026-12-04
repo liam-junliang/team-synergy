@@ -495,8 +495,15 @@
     {
       "idx": 70,
       "version": "7",
-      "when": 1795046760000,
-      "tag": "0071_pg_first_memory",
+      "when": 1795046820000,
+      "tag": "0071_agent_plugins",
+      "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1795046880000,
+      "tag": "0072_pg_first_memory",
       "breakpoints": true
     }
   ]

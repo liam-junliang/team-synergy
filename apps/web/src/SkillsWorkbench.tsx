@@ -8,6 +8,7 @@ import { MarkdownDocument } from './MarkdownDocument';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { SkillEditor, SkillInstallEditor, SkillShareEditor } from './SkillDialogs';
 import { skillFileChanges, skillFileText } from './skills';
+import { pluginWorkspacePath } from './workspaceRouting';
 
 export type SkillLibraryTab = 'platform' | 'owned' | 'shared' | 'project';
 type Tab = SkillLibraryTab;
@@ -51,7 +52,11 @@ export function SkillContentReader({ skill, initialRevision, onEdit, onAction, b
   }
   return <article className="flex h-[min(74dvh,960px)] min-h-[460px] min-w-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
     <header className="shrink-0 space-y-3 border-b border-slate-200 bg-white p-4 sm:p-5">
-      {skill.scope_type === 'platform' && revision?.published_at && <button type="button" className="ui-button ui-button-secondary" onClick={download}>{t('下载技能包（JSON）')}</button>}
+      {skill.scope_type === 'platform' && revision?.published_at && <div className="flex flex-wrap gap-2">
+        <button type="button" className="ui-button ui-button-secondary" onClick={download}>{t('下载技能包（JSON）')}</button>
+        {skill.name === 'diagram-design' && <a className="ui-button ui-button-secondary"
+          href={pluginWorkspacePath({ projectCode: projectSkills?.project_code }, { view: 'market', skillCode: skill.code })}>{t('查看 Diagram Design 插件')}</a>}
+      </div>}
       <div className="flex flex-wrap items-center justify-between gap-3"><span className="rounded bg-cyan-50 px-2 py-1 text-xs font-medium text-cyan-700">{t(skill.scope_type === 'platform' ? '平台内置技能' : skill.scope_type === 'team' ? '团队技能' : '项目技能')}{revision?.release_version && ' · ' + revision.release_version}</span><div className="flex flex-wrap gap-2">{skill.can_edit && !skill.archived && <button type="button" className="ui-button ui-button-secondary" onClick={onEdit}>{t('修订技能包')}</button>}{skill.can_manage && !skill.archived && revision && !revision.published_at && <button type="button" className="ui-button ui-button-primary" disabled={busy} onClick={() => onAction('publish', revision.revision)}>{t('发布此版本')}</button>}{showInstall && <button type="button" className="ui-button ui-button-primary" onClick={onInstall}>{t(installation ? '更新项目采用版本' : '采用到当前项目')}</button>}<button type="button" aria-expanded={historyOpen} aria-controls={`skill-history-${skill.code}`} className="ui-button ui-button-secondary" onClick={() => setHistoryOpen(!historyOpen)}>{t('版本记录')}</button></div></div>
       <h2 className="break-words text-xl font-bold text-slate-950">{revision?.name ?? skill.name}</h2><p className="text-sm leading-6 text-slate-500">{revision?.description ?? skill.description}</p><div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500"><span>r{revision?.revision ?? skill.current_revision} · {t(revision?.published_at ? '已发布' : '草稿')}</span><time>{formatDateTime(revision?.created_at)}</time>{skill.archived && <span className="text-amber-700">{t('已归档')}</span>}<code>{skill.code}</code></div>
     </header>
@@ -67,17 +72,17 @@ export function SkillContentReader({ skill, initialRevision, onEdit, onAction, b
   </article>;
 }
 
-export function SkillsWorkbench({ project, team, projects = [], teams = [], projectIssue, onProjectChange, onTeamChange, initialTab = 'platform' }: {
+export function SkillsWorkbench({ project, team, projects = [], teams = [], projectIssue, onProjectChange, onTeamChange, initialTab = 'platform', initialSkillCode }: {
   project?: ProjectSummary; team?: TeamSummary; projects?: ProjectSummary[]; teams?: TeamSummary[]; projectIssue?: string;
-  onProjectChange?: (code: string, view: Tab) => void; onTeamChange?: (code: string, view: Tab) => void; initialTab?: Tab;
+  onProjectChange?: (code: string, view: Tab) => void; onTeamChange?: (code: string, view: Tab) => void; initialTab?: Tab; initialSkillCode?: string;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const [targetOpen, setTargetOpen] = useState(false);
   const [sharedScope, setSharedScope] = useState<SkillScope>(project ? 'project' : 'team');
   const [search, setSearch] = useState(''); const query = useDeferredValue(search).trim().toLocaleLowerCase();
   const [showHistory, setShowHistory] = useState(false);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [showDetail, setShowDetail] = useState(false);
+  const [selected, setSelected] = useState<string | null>(initialSkillCode ?? null);
+  const [showDetail, setShowDetail] = useState(Boolean(initialSkillCode));
   const [editor, setEditor] = useState<'create' | 'revise' | 'share' | 'install' | null>(null);
   const [confirmation, setConfirmation] = useState<{ action: 'archive' | 'revoke'; value?: string } | null>(null);
   const queryClient = useQueryClient();

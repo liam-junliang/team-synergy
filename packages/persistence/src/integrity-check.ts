@@ -5,6 +5,10 @@ import { withReadOnlySnapshot } from './read-only-snapshot.js';
 interface IntegrityRule { readonly name: string; readonly references: readonly string[]; readonly query: string }
 /** Explicit reviewed parent tables. Never infer SQL identifiers from caller input or payloads. */
 const parents = {
+  agent_plugin_saves: 'principal_id:users plugin_id:agent_plugins plugin_version_id:agent_plugin_versions',
+  agent_plugin_targets: 'plugin_version_id:agent_plugin_versions artifact_id:agent_plugin_artifacts',
+  agent_plugin_versions: 'plugin_id:agent_plugins created_by:users reviewed_by:users source_platform_version_id:agent_plugin_versions',
+  agent_plugins: 'principal_id:users project_id:projects creator_principal_id:users',
   agent_sessions: 'run_id:runs device_id:devices resumed_from_session_id:agent_sessions',
   architecture_document_revisions: 'document_id:architecture_documents created_by:users',
   architecture_documents: 'project_id:projects owner_principal_id:users',
@@ -115,7 +119,7 @@ const auditTypes = {
   requirement_document: 'requirement_documents', requirement_idea: 'requirement_ideas', requirement_topic: 'requirement_topics',
   requirement_topic_entry: 'requirement_topic_entries', requirement_document_review: 'requirement_document_reviews',
   requirement_baseline: 'requirement_baselines', architecture_document: 'architecture_documents', design_prototype: 'design_prototypes',
-  remote_mcp_connection: 'remote_mcp_grants',
+  remote_mcp_connection: 'remote_mcp_grants', agent_plugin: 'agent_plugins',
   test_case: 'test_cases', test_asset: 'test_assets', test_execution: 'test_executions', skill: 'skills', system_agent_job: 'system_agent_jobs', system_settings: 'system_settings', intake_batch: 'intake_batches',
 } as const;
 const polymorphic = Object.entries(auditTypes).map(([kind, target]) => reference('audit_events', 'entity_id', target, `AND s.entity_type = '${kind}'`, `.${kind}`));
@@ -194,7 +198,7 @@ const projectScopes: Record<string,string> = {
 for (const table of ['project_repositories','project_workspaces','project_document_folders','project_documents','system_agent_jobs','code_hosted_analysis_jobs',
   'project_modules','project_phases','project_milestones','requirement_documents','requirement_ideas','requirement_topics','design_prototypes',
   'architecture_documents','features','requirement_baselines','context_snapshots','artifacts','context_graphs','test_cases','test_assets',
-  'test_executions','intake_batches','intake_bindings','project_skill_installations','memory_capture_jobs','memory_capture_receipts','memory_revocations','project_memory_bindings','project_memory_digests','remote_mcp_grants']) projectScopes[table] = `SELECT id,project_id FROM ${table}`;
+  'test_executions','agent_plugins','intake_batches','intake_bindings','project_skill_installations','memory_capture_jobs','memory_capture_receipts','memory_revocations','project_memory_bindings','project_memory_digests','remote_mcp_grants']) projectScopes[table] = `SELECT id,project_id FROM ${table}`;
 for (const [table,column,target] of [
   ['memory_fragments','receipt_id','memory_capture_receipts'],['memory_projection_jobs','fragment_id','memory_fragments'],
   ['project_document_revisions','document_id','project_documents'],['requirement_document_revisions','document_id','requirement_documents'],
