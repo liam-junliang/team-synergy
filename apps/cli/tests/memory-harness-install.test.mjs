@@ -28,7 +28,10 @@ function localRows(installation, session) {
   const file = path.join(config.memberHome, 'memory-native-outbox', hash + '.sqlite');
   if (!existsSync(file)) return [];
   const db = new DatabaseSync(file, { readOnly: true });
-  try { return db.prepare('SELECT event_id,source_text,state FROM events').all(); } finally { db.close(); }
+  try {
+    db.exec('PRAGMA busy_timeout=2500');
+    return db.prepare('SELECT event_id,source_text,state FROM events').all();
+  } finally { db.close(); }
 }
 async function waitForPosts(f, count) {
   const deadline = Date.now() + 6000;
@@ -221,17 +224,16 @@ test('Codex lifecycle sends an observed test through the local outbox and live A
         async function acceptedJob(turn) {
           const expected = nativeCaptureEventId('codex', session, turn);
           const deadline = Date.now() + 10000;
-          let job;
           while (Date.now() < deadline) {
-            job = await q('select code,status,payload_json from memory_capture_jobs where event_key=$1', [expected]);
-            if (job && localRows(registration, session).some(row => row.event_id === expected && row.state === 'accepted')) break;
+            const job = await q('select code,status,payload_json from memory_capture_jobs where event_key=$1', [expected]);
+            if (job && localRows(registration, session).some(row => row.event_id === expected && row.state === 'accepted')) {
+              assert.equal(JSON.parse(job.payload_json).sourceText, body);
+              assert.equal(job.status, 'pending');
+              return job;
+            }
             await new Promise(resolve => setTimeout(resolve, 30));
           }
-          assert.ok(job, 'native outbox never delivered to the real capture-events route');
-          assert.ok(localRows(registration, session).some(row => row.event_id === expected && row.state === 'accepted'));
-          assert.equal(JSON.parse(job.payload_json).sourceText, body);
-          assert.equal(job.status, 'pending');
-          return job;
+          assert.fail('native outbox did not record an accepted receipt for the real capture-events job');
         }
 
         const stop = await submit('first-observation');
