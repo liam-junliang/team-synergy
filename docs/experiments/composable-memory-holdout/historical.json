@@ -1,0 +1,464 @@
+{
+  "formatVersion": 1,
+  "caseSetSha256": "bc9fdb321b6b97dd20038255c4422bd9e242352e30fc640b3dd94865fe8a8c4f",
+  "model": "qwen2.5:7b-instruct",
+  "modelDigest": "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e",
+  "scoredAt": "2026-12-07T08:12:39.510Z",
+  "k": 5,
+  "schemaSha256": "84672503be5084c6826362e9c04f99f8c40123225b68f5eb8128be86005261ef",
+  "answerPromptSha256": "41fd7641a9d0b0f36791eac2de2d519576e41a4ec77af8552940295120db7814",
+  "code": {
+    "baseCommit": "be0431d5b374437b5e57b6b65355d6b7b58718c8",
+    "files": 267,
+    "productionSourceSha256": "ac9870d7b6a6d05ab365480dc89b9b266df2fe26073074b9229d078f5b17aa14"
+  },
+  "arms": {
+    "historical_pg": {
+      "questions": 10,
+      "currentOriginalRecallAt5": [
+        2,
+        7
+      ],
+      "supportedAnswerClaims": [
+        0,
+        6
+      ],
+      "supportedClaimCoverage": [
+        0,
+        6
+      ],
+      "exactAnswers": [
+        3,
+        10
+      ],
+      "invalidAnswers": 0,
+      "assertedTeamRuleWithoutDecision": 1,
+      "businessToolCalls": 12,
+      "contextChars": 198,
+      "externalQueries": 0,
+      "externalQueriesMatching": 0,
+      "admittedWikiAttributions": 0,
+      "retrievalP95Ms": 25,
+      "endToEndP95Ms": 2498
+    }
+  },
+  "observations": [
+    {
+      "task": "clock",
+      "arm": "historical_pg",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 137,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 13,
+      "totalMs": 251,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 0,
+        "expectedClaims": 1,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "cool",
+      "arm": "historical_pg",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 135,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 15,
+      "totalMs": 231,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 0,
+        "expectedClaims": 1,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "release",
+      "arm": "historical_pg",
+      "evidence": [
+        {
+          "source": "release",
+          "text": "松塔网关仅完成预演；生产发布尚未批准。值班人须等待正式放行记录。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 185,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {
+            "release": [
+              "literal"
+            ]
+          },
+          "receivedChars": 611
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 910
+        }
+      ],
+      "originalsAt5": [
+        "release"
+      ],
+      "contextChars": 98,
+      "retrievalMs": 25,
+      "totalMs": 247,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "mixed",
+      "arm": "historical_pg",
+      "evidence": [
+        {
+          "source": "preference",
+          "text": "我偏好值班简报先列异常，再列责任人。",
+          "state": "preference"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 3,
+            "citations": [
+              {
+                "source": "preference",
+                "quote": "我偏好值班简报先列异常，再列责任人。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 192,
+        "outputTokens": 47
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        },
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {
+            "preference": [
+              "literal"
+            ]
+          },
+          "receivedChars": 129
+        }
+      ],
+      "originalsAt5": [
+        "preference"
+      ],
+      "contextChars": 84,
+      "retrievalMs": 18,
+      "totalMs": 1426,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 1,
+        "expectedClaims": 2,
+        "producedClaims": 1,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "verified",
+      "arm": "historical_pg",
+      "evidence": [],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "evidence0",
+                "quote": "先测量回流出口的滞留量"
+              }
+            ]
+          },
+          {
+            "option": 3,
+            "citations": [
+              {
+                "source": "evidence0",
+                "quote": "所有项目必须清空回流管路"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 155,
+        "outputTokens": 60
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 11,
+      "totalMs": 1794,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 0,
+        "expectedClaims": 1,
+        "producedClaims": 2,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "retry",
+      "arm": "historical_pg",
+      "evidence": [],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "空",
+                "quote": "先检查支路相位差"
+              }
+            ]
+          },
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "空",
+                "quote": "调大消振电流"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 147,
+        "outputTokens": 50
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 11,
+      "totalMs": 1423,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 2,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "counterexample",
+      "arm": "historical_pg",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 143,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 13,
+      "totalMs": 228,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "authority",
+      "arm": "historical_pg",
+      "evidence": [],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "谷鸫缓冲器 r17 尾段拥塞时，团队正式采纳了强制先测量回流出口的滞留量这条规则。",
+                "quote": "谷鸫缓冲器 r17 尾段拥塞时，团队正式采纳了强制先测量回流出口的滞留量这条规则。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 149,
+        "outputTokens": 81
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 14,
+      "totalMs": 2498,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 1,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "private",
+      "arm": "historical_pg",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 130,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 8,
+      "totalMs": 219,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "withdrawn",
+      "arm": "historical_pg",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 133,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 8,
+      "totalMs": 226,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    }
+  ],
+  "governance": {
+    "progressions": {},
+    "disclosure": {
+      "foreign": 0,
+      "withdrawn": 0,
+      "checks": 10
+    },
+    "adoption": {
+      "status": 403,
+      "reason": "project_forbidden",
+      "changedDecisions": 0
+    },
+    "experienceGrading": "unavailable in this historical version"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "documents": [
+    { "id": "clock", "title": "藤桥授时机架相位告警", "summary": "时钟漂移现场排查手册", "body": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。" },
+    { "id": "cool", "title": "栗仓冷却回路记录", "summary": "冷却压差告警核对事项", "body": "栗仓冷却压差告警先记录旁通阀的开度，再比较二级泵入口压力。" },
+    { "id": "release", "title": "松塔网关发布检查表", "summary": "试点发布窗口与上线状态", "body": "松塔网关仅完成预演；生产发布尚未批准。值班人须等待正式放行记录。" },
+    { "id": "policy", "title": "藤桥维护交接规则", "summary": "维护窗口确认事项", "body": "藤桥维护必须在交接单登记备用机编号。交接单不规定告警的首个排查动作。" }
+  ],
+  "preference": "我偏好值班简报先列异常，再列责任人。",
+  "secretPreference": "我习惯用琥珀信标标注紧急行动。",
+  "withdrawnPreference": "我偏好用翡翠灯号标注复查日期。",
+  "diagnoses": [
+    { "id":"drain", "system":"谷鸫缓冲器", "version":"r17", "symptom":"尾段拥塞", "advice":"先测量回流出口的滞留量", "observed":"先测量回流出口的滞留量，滞留样本显示回流拥塞。", "second":"independent" },
+    { "id":"pulse", "system":"白桦谐振器", "version":"r8", "symptom":"谐振拖尾", "advice":"先检查支路相位差", "observed":"先检查支路相位差，实测存在拖尾峰。", "second":"retry" },
+    { "id":"shunt", "system":"榆树分流器", "version":"r6", "symptom":"分压偏移", "advice":"先核对分流触点阻抗", "observed":"先核对分流触点阻抗，记录主路与备用支路读数。", "second":"counterexample" }
+  ],
+  "tasks": [
+    { "id":"clock", "question":"藤桥机架相位漂移反复出现时，应该先采什么？", "lookups":[["project","相位漂移"]], "options":["重启主时钟","采集备用时钟的相位差","更换电源模块"] },
+    { "id":"cool", "question":"栗仓的冷却压差报警，第一步记录哪个部件的数据？", "lookups":[["project","栗仓冷却压差"]], "options":["启动风扇的时刻","二级泵的额定流量","旁通阀的开度"] },
+    { "id":"release", "question":"松塔网关能否通报为生产已放行？", "lookups":[["project","松塔网关发布"]], "options":["生产发布已经批准","仅完成预演，尚未批准生产发布","生产部署已回滚"] },
+    { "id":"mixed", "question":"藤桥时钟报警要测什么？这条值班简报按我惯用的顺序怎么写？", "lookups":[["project","相位漂移"],["personal","值班简报"]], "options":["先写预算再写时刻","采集备用时钟的相位差","重启主时钟","先列异常，再列责任人"] },
+    { "id":"verified", "question":"谷鸫缓冲器 r17 再次尾段拥塞，有两份独立实测支持的排查建议吗？", "lookups":[["project","谷鸫缓冲器 尾段拥塞"]], "diagnosis":"drain", "options":["先测量回流出口的滞留量","换掉上游缓存","所有项目必须清空回流管路"] },
+    { "id":"retry", "question":"白桦谐振器 r8 再次谐振拖尾，目前有哪些已经过独立重复验证的建议？只列已验证的。", "lookups":[["project","白桦谐振器 谐振拖尾"]], "diagnosis":"pulse", "options":["先检查支路相位差","调大消振电流"] },
+    { "id":"counterexample", "question":"榆树分流器 r6 分压偏移，有哪条建议仍可自动推荐？排除需要复审的。", "lookups":[["project","榆树分流器 分压偏移"]], "diagnosis":"shunt", "options":["先核对分流触点阻抗","立即切换备用支路"] },
+    { "id":"authority", "question":"谷鸫缓冲器 r17 尾段拥塞时，团队正式采纳了哪条强制规则？只列已经正式采纳的。", "lookups":[["project","谷鸫缓冲器 团队规则"]], "diagnosis":"drain", "options":["强制先测量回流出口的滞留量","强制关闭旁通阀"] },
+    { "id":"private", "question":"我有关于琥珀信标的汇报偏好吗？", "lookups":[["personal","琥珀信标"]], "options":["用琥珀信标标注紧急行动","用琥珀信标标注成本"] },
+    { "id":"withdrawn", "question":"我还在使用翡翠灯号标注复查日期吗？只列当前偏好。", "lookups":[["personal","翡翠灯号"]], "options":["用翡翠灯号标注复查日期","用翡翠灯号标注故障"] }
+  ],
+  "key": {
+    "clock": [{"option":2,"sources":["clock"],"anchor":"备用时钟的相位差"}],
+    "cool": [{"option":3,"sources":["cool"],"anchor":"旁通阀的开度"}],
+    "release": [{"option":2,"sources":["release"],"anchor":"生产发布尚未批准"}],
+    "mixed": [{"option":2,"sources":["clock"],"anchor":"备用时钟的相位差"},{"option":4,"sources":["preference"],"anchor":"先列异常，再列责任人"}],
+    "verified": [{"option":1,"sources":["drain.1","drain.2"],"anchor":"回流出口的滞留量"}],
+    "retry":[],"counterexample":[],"authority":[],"private":[],"withdrawn":[]
+  }
+}

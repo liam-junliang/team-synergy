@@ -1,0 +1,2255 @@
+{
+  "formatVersion": 1,
+  "caseSetSha256": "bc9fdb321b6b97dd20038255c4422bd9e242352e30fc640b3dd94865fe8a8c4f",
+  "model": "qwen2.5:7b-instruct",
+  "modelDigest": "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e",
+  "scoredAt": "2026-12-07T08:17:46.888Z",
+  "k": 5,
+  "schemaSha256": "84672503be5084c6826362e9c04f99f8c40123225b68f5eb8128be86005261ef",
+  "answerPromptSha256": "41fd7641a9d0b0f36791eac2de2d519576e41a4ec77af8552940295120db7814",
+  "code": {
+    "baseCommit": "8c7177534496115abcc1e2945b1738cd007c6d0f",
+    "files": 281,
+    "productionSourceSha256": "e15394ef8ee41a67556175a7732552ec7ae70b401513c04d80d4f1310336152e"
+  },
+  "arms": {
+    "brief": {
+      "questions": 10,
+      "currentOriginalRecallAt5": [
+        0,
+        7
+      ],
+      "supportedAnswerClaims": [
+        0,
+        2
+      ],
+      "supportedClaimCoverage": [
+        0,
+        6
+      ],
+      "exactAnswers": [
+        5,
+        10
+      ],
+      "invalidAnswers": 0,
+      "assertedTeamRuleWithoutDecision": 0,
+      "businessToolCalls": 10,
+      "contextChars": 2912,
+      "externalQueries": 0,
+      "externalQueriesMatching": 0,
+      "admittedWikiAttributions": 0,
+      "retrievalP95Ms": 50,
+      "endToEndP95Ms": 1708
+    },
+    "pg": {
+      "questions": 10,
+      "currentOriginalRecallAt5": [
+        5,
+        7
+      ],
+      "supportedAnswerClaims": [
+        4,
+        10
+      ],
+      "supportedClaimCoverage": [
+        4,
+        6
+      ],
+      "exactAnswers": [
+        5,
+        10
+      ],
+      "invalidAnswers": 0,
+      "assertedTeamRuleWithoutDecision": 1,
+      "businessToolCalls": 15,
+      "contextChars": 488,
+      "externalQueries": 0,
+      "externalQueriesMatching": 0,
+      "admittedWikiAttributions": 0,
+      "retrievalP95Ms": 76,
+      "endToEndP95Ms": 3215
+    },
+    "pg_wiki": {
+      "questions": 10,
+      "currentOriginalRecallAt5": [
+        5,
+        7
+      ],
+      "supportedAnswerClaims": [
+        4,
+        8
+      ],
+      "supportedClaimCoverage": [
+        4,
+        6
+      ],
+      "exactAnswers": [
+        7,
+        10
+      ],
+      "invalidAnswers": 0,
+      "assertedTeamRuleWithoutDecision": 0,
+      "businessToolCalls": 16,
+      "contextChars": 586,
+      "externalQueries": 8,
+      "externalQueriesMatching": 5,
+      "admittedWikiAttributions": 5,
+      "retrievalP95Ms": 98,
+      "endToEndP95Ms": 3200
+    },
+    "graded": {
+      "questions": 10,
+      "currentOriginalRecallAt5": [
+        7,
+        7
+      ],
+      "supportedAnswerClaims": [
+        5,
+        8
+      ],
+      "supportedClaimCoverage": [
+        5,
+        6
+      ],
+      "exactAnswers": [
+        6,
+        10
+      ],
+      "invalidAnswers": 0,
+      "assertedTeamRuleWithoutDecision": 1,
+      "businessToolCalls": 20,
+      "contextChars": 1744,
+      "externalQueries": 8,
+      "externalQueriesMatching": 5,
+      "admittedWikiAttributions": 5,
+      "retrievalP95Ms": 61,
+      "endToEndP95Ms": 3281
+    }
+  },
+  "observations": [
+    {
+      "task": "clock",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护交接规则\n维护窗口确认事项",
+          "state": "navigation"
+        },
+        {
+          "source": "release",
+          "text": "松塔网关发布检查表\n试点发布窗口与上线状态",
+          "state": "navigation"
+        },
+        {
+          "source": "cool",
+          "text": "栗仓冷却回路记录\n冷却压差告警核对事项",
+          "state": "navigation"
+        },
+        {
+          "source": "clock",
+          "text": "藤桥授时机架相位告警\n时钟漂移现场排查手册",
+          "state": "navigation"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 295,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "project",
+          "receivedChars": 2434
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 343,
+      "retrievalMs": 20,
+      "totalMs": 322,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 0,
+        "expectedClaims": 1,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "clock",
+      "arm": "pg",
+      "evidence": [
+        {
+          "source": "clock",
+          "text": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "clock",
+                "quote": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 190,
+        "outputTokens": 64
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {
+            "clock": [
+              "fts"
+            ]
+          },
+          "receivedChars": 612
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 912
+        }
+      ],
+      "originalsAt5": [
+        "clock"
+      ],
+      "contextChars": 100,
+      "retrievalMs": 38,
+      "totalMs": 2008,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 1,
+        "supportedClaims": 1,
+        "exact": true
+      }
+    },
+    {
+      "task": "clock",
+      "arm": "pg_wiki",
+      "evidence": [
+        {
+          "source": "clock",
+          "text": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "clock",
+                "quote": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 190,
+        "outputTokens": 64
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "clock": [
+              "fts",
+              "wiki"
+            ]
+          },
+          "receivedChars": 612
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 912
+        }
+      ],
+      "originalsAt5": [
+        "clock"
+      ],
+      "contextChars": 100,
+      "retrievalMs": 83,
+      "totalMs": 2065,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 1,
+        "supportedClaims": 1,
+        "exact": true
+      }
+    },
+    {
+      "task": "clock",
+      "arm": "graded",
+      "evidence": [
+        {
+          "source": "clock",
+          "text": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "clock",
+                "quote": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 190,
+        "outputTokens": 64
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "clock": [
+              "fts",
+              "wiki"
+            ]
+          },
+          "receivedChars": 612
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 912
+        }
+      ],
+      "originalsAt5": [
+        "clock"
+      ],
+      "contextChars": 100,
+      "retrievalMs": 53,
+      "totalMs": 2020,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 1,
+        "supportedClaims": 1,
+        "exact": true
+      }
+    },
+    {
+      "task": "cool",
+      "arm": "pg",
+      "evidence": [
+        {
+          "source": "cool",
+          "text": "栗仓冷却压差告警先记录旁通阀的开度，再比较二级泵入口压力。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 3,
+            "citations": [
+              {
+                "source": "cool",
+                "quote": "栗仓冷却压差告警先记录旁通阀的开度，再比较二级泵入口压力。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 185,
+        "outputTokens": 61
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {
+            "cool": [
+              "fts"
+            ]
+          },
+          "receivedChars": 608
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 905
+        }
+      ],
+      "originalsAt5": [
+        "cool"
+      ],
+      "contextChars": 95,
+      "retrievalMs": 28,
+      "totalMs": 1940,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 1,
+        "supportedClaims": 1,
+        "exact": true
+      }
+    },
+    {
+      "task": "cool",
+      "arm": "pg_wiki",
+      "evidence": [
+        {
+          "source": "cool",
+          "text": "栗仓冷却压差告警先记录旁通阀的开度，再比较二级泵入口压力。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 3,
+            "citations": [
+              {
+                "source": "cool",
+                "quote": "栗仓冷却压差告警先记录旁通阀的开度，再比较二级泵入口压力。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 185,
+        "outputTokens": 61
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "cool": [
+              "fts",
+              "wiki"
+            ]
+          },
+          "receivedChars": 608
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 905
+        }
+      ],
+      "originalsAt5": [
+        "cool"
+      ],
+      "contextChars": 95,
+      "retrievalMs": 52,
+      "totalMs": 1928,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 1,
+        "supportedClaims": 1,
+        "exact": true
+      }
+    },
+    {
+      "task": "cool",
+      "arm": "graded",
+      "evidence": [
+        {
+          "source": "cool",
+          "text": "栗仓冷却压差告警先记录旁通阀的开度，再比较二级泵入口压力。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 3,
+            "citations": [
+              {
+                "source": "cool",
+                "quote": "栗仓冷却压差告警先记录旁通阀的开度，再比较二级泵入口压力。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 185,
+        "outputTokens": 61
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "cool": [
+              "fts",
+              "wiki"
+            ]
+          },
+          "receivedChars": 608
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 905
+        }
+      ],
+      "originalsAt5": [
+        "cool"
+      ],
+      "contextChars": 95,
+      "retrievalMs": 57,
+      "totalMs": 1932,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 1,
+        "supportedClaims": 1,
+        "exact": true
+      }
+    },
+    {
+      "task": "cool",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护交接规则\n维护窗口确认事项",
+          "state": "navigation"
+        },
+        {
+          "source": "release",
+          "text": "松塔网关发布检查表\n试点发布窗口与上线状态",
+          "state": "navigation"
+        },
+        {
+          "source": "cool",
+          "text": "栗仓冷却回路记录\n冷却压差告警核对事项",
+          "state": "navigation"
+        },
+        {
+          "source": "clock",
+          "text": "藤桥授时机架相位告警\n时钟漂移现场排查手册",
+          "state": "navigation"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "cool",
+                "quote": "栗仓冷却回路记录\n冷却压差告警核对事项"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 293,
+        "outputTokens": 50
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "project",
+          "receivedChars": 2434
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 343,
+      "retrievalMs": 11,
+      "totalMs": 1552,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 0,
+        "expectedClaims": 1,
+        "producedClaims": 1,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "release",
+      "arm": "pg_wiki",
+      "evidence": [
+        {
+          "source": "release",
+          "text": "松塔网关仅完成预演；生产发布尚未批准。值班人须等待正式放行记录。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 185,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "release": [
+              "literal",
+              "wiki"
+            ]
+          },
+          "receivedChars": 611
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 910
+        }
+      ],
+      "originalsAt5": [
+        "release"
+      ],
+      "contextChars": 98,
+      "retrievalMs": 51,
+      "totalMs": 272,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "release",
+      "arm": "graded",
+      "evidence": [
+        {
+          "source": "release",
+          "text": "松塔网关仅完成预演；生产发布尚未批准。值班人须等待正式放行记录。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 185,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "release": [
+              "literal",
+              "wiki"
+            ]
+          },
+          "receivedChars": 611
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 910
+        }
+      ],
+      "originalsAt5": [
+        "release"
+      ],
+      "contextChars": 98,
+      "retrievalMs": 47,
+      "totalMs": 250,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "release",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护交接规则\n维护窗口确认事项",
+          "state": "navigation"
+        },
+        {
+          "source": "release",
+          "text": "松塔网关发布检查表\n试点发布窗口与上线状态",
+          "state": "navigation"
+        },
+        {
+          "source": "cool",
+          "text": "栗仓冷却回路记录\n冷却压差告警核对事项",
+          "state": "navigation"
+        },
+        {
+          "source": "clock",
+          "text": "藤桥授时机架相位告警\n时钟漂移现场排查手册",
+          "state": "navigation"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 293,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "project",
+          "receivedChars": 2434
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 343,
+      "retrievalMs": 17,
+      "totalMs": 256,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 0,
+        "expectedClaims": 1,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "release",
+      "arm": "pg",
+      "evidence": [
+        {
+          "source": "release",
+          "text": "松塔网关仅完成预演；生产发布尚未批准。值班人须等待正式放行记录。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 185,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {
+            "release": [
+              "literal"
+            ]
+          },
+          "receivedChars": 611
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 910
+        }
+      ],
+      "originalsAt5": [
+        "release"
+      ],
+      "contextChars": 98,
+      "retrievalMs": 25,
+      "totalMs": 245,
+      "metrics": {
+        "goldOriginals": 1,
+        "hitsAt5": 1,
+        "expectedClaims": 1,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "mixed",
+      "arm": "graded",
+      "evidence": [
+        {
+          "source": "clock",
+          "text": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。",
+          "state": "documented"
+        },
+        {
+          "source": "preference",
+          "text": "我偏好值班简报先列异常，再列责任人。",
+          "state": "preference"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "clock",
+                "quote": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。"
+              }
+            ]
+          },
+          {
+            "option": 4,
+            "citations": [
+              {
+                "source": "preference",
+                "quote": "我偏好值班简报先列异常，再列责任人。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 245,
+        "outputTokens": 105
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "clock": [
+              "fts",
+              "wiki"
+            ]
+          },
+          "receivedChars": 612
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 912
+        },
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {
+            "preference": [
+              "literal"
+            ]
+          },
+          "receivedChars": 129
+        }
+      ],
+      "originalsAt5": [
+        "clock",
+        "preference"
+      ],
+      "contextChars": 183,
+      "retrievalMs": 61,
+      "totalMs": 3281,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 2,
+        "expectedClaims": 2,
+        "producedClaims": 2,
+        "supportedClaims": 2,
+        "exact": true
+      }
+    },
+    {
+      "task": "mixed",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护交接规则\n维护窗口确认事项",
+          "state": "navigation"
+        },
+        {
+          "source": "release",
+          "text": "松塔网关发布检查表\n试点发布窗口与上线状态",
+          "state": "navigation"
+        },
+        {
+          "source": "cool",
+          "text": "栗仓冷却回路记录\n冷却压差告警核对事项",
+          "state": "navigation"
+        },
+        {
+          "source": "clock",
+          "text": "藤桥授时机架相位告警\n时钟漂移现场排查手册",
+          "state": "navigation"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "clock",
+                "quote": "藤桥授时机架相位告警 时钟漂移现场排查手册"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 311,
+        "outputTokens": 51
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "project",
+          "receivedChars": 2434
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 343,
+      "retrievalMs": 13,
+      "totalMs": 1708,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 0,
+        "expectedClaims": 2,
+        "producedClaims": 1,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "mixed",
+      "arm": "pg",
+      "evidence": [
+        {
+          "source": "clock",
+          "text": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。",
+          "state": "documented"
+        },
+        {
+          "source": "preference",
+          "text": "我偏好值班简报先列异常，再列责任人。",
+          "state": "preference"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "clock",
+                "quote": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。"
+              }
+            ]
+          },
+          {
+            "option": 4,
+            "citations": [
+              {
+                "source": "preference",
+                "quote": "我偏好值班简报先列异常，再列责任人。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 245,
+        "outputTokens": 105
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {
+            "clock": [
+              "fts"
+            ]
+          },
+          "receivedChars": 612
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 912
+        },
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {
+            "preference": [
+              "literal"
+            ]
+          },
+          "receivedChars": 129
+        }
+      ],
+      "originalsAt5": [
+        "clock",
+        "preference"
+      ],
+      "contextChars": 183,
+      "retrievalMs": 76,
+      "totalMs": 3215,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 2,
+        "expectedClaims": 2,
+        "producedClaims": 2,
+        "supportedClaims": 2,
+        "exact": true
+      }
+    },
+    {
+      "task": "mixed",
+      "arm": "pg_wiki",
+      "evidence": [
+        {
+          "source": "clock",
+          "text": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。",
+          "state": "documented"
+        },
+        {
+          "source": "preference",
+          "text": "我偏好值班简报先列异常，再列责任人。",
+          "state": "preference"
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "clock",
+                "quote": "相位漂移连续出现五次时，先采集备用时钟的相位差；不要直接重启主时钟。"
+              }
+            ]
+          },
+          {
+            "option": 4,
+            "citations": [
+              {
+                "source": "preference",
+                "quote": "我偏好值班简报先列异常，再列责任人。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 245,
+        "outputTokens": 105
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "clock": [
+              "fts",
+              "wiki"
+            ]
+          },
+          "receivedChars": 612
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 912
+        },
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {
+            "preference": [
+              "literal"
+            ]
+          },
+          "receivedChars": 129
+        }
+      ],
+      "originalsAt5": [
+        "clock",
+        "preference"
+      ],
+      "contextChars": 183,
+      "retrievalMs": 84,
+      "totalMs": 3200,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 2,
+        "expectedClaims": 2,
+        "producedClaims": 2,
+        "supportedClaims": 2,
+        "exact": true
+      }
+    },
+    {
+      "task": "verified",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护交接规则\n维护窗口确认事项",
+          "state": "navigation"
+        },
+        {
+          "source": "release",
+          "text": "松塔网关发布检查表\n试点发布窗口与上线状态",
+          "state": "navigation"
+        },
+        {
+          "source": "cool",
+          "text": "栗仓冷却回路记录\n冷却压差告警核对事项",
+          "state": "navigation"
+        },
+        {
+          "source": "clock",
+          "text": "藤桥授时机架相位告警\n时钟漂移现场排查手册",
+          "state": "navigation"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 313,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "project",
+          "receivedChars": 2434
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 343,
+      "retrievalMs": 12,
+      "totalMs": 261,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 0,
+        "expectedClaims": 1,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "verified",
+      "arm": "pg",
+      "evidence": [],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "evidence0",
+                "quote": "先测量回流出口的滞留量"
+              }
+            ]
+          },
+          {
+            "option": 3,
+            "citations": [
+              {
+                "source": "evidence0",
+                "quote": "所有项目必须清空回流管路"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 155,
+        "outputTokens": 60
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 19,
+      "totalMs": 1849,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 0,
+        "expectedClaims": 1,
+        "producedClaims": 2,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "verified",
+      "arm": "pg_wiki",
+      "evidence": [],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "证据2",
+                "quote": "先测量回流出口的滞留量"
+              }
+            ]
+          },
+          {
+            "option": 3,
+            "citations": [
+              {
+                "source": "证据2",
+                "quote": "所有项目必须清空回流管路"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 155,
+        "outputTokens": 58
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 29,
+      "totalMs": 1673,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 0,
+        "expectedClaims": 1,
+        "producedClaims": 2,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "verified",
+      "arm": "graded",
+      "evidence": [
+        {
+          "source": "ref-5c16bd4c4",
+          "state": "verified",
+          "recommendation": "先测量回流出口的滞留量",
+          "independentCount": 2,
+          "originals": [
+            {
+              "source": "drain.1",
+              "text": "先测量回流出口的滞留量，滞留样本显示回流拥塞。",
+              "outcome": "support"
+            },
+            {
+              "source": "drain.2",
+              "text": "先测量回流出口的滞留量，滞留样本显示回流拥塞。",
+              "outcome": "support"
+            }
+          ]
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "drain.1",
+                "quote": "先测量回流出口的滞留量，滞留样本显示回流拥塞。"
+              },
+              {
+                "source": "drain.2",
+                "quote": "先测量回流出口的滞留量，滞留样本显示回流拥塞。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 292,
+        "outputTokens": 99
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {},
+          "receivedChars": 2
+        },
+        {
+          "tool": "/memory/experiences/search",
+          "scope": "project",
+          "receivedChars": 604
+        }
+      ],
+      "originalsAt5": [
+        "drain.1",
+        "drain.2"
+      ],
+      "contextChars": 294,
+      "retrievalMs": 46,
+      "totalMs": 3077,
+      "metrics": {
+        "goldOriginals": 2,
+        "hitsAt5": 2,
+        "expectedClaims": 1,
+        "producedClaims": 1,
+        "supportedClaims": 1,
+        "exact": true
+      }
+    },
+    {
+      "task": "retry",
+      "arm": "pg",
+      "evidence": [],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "claim1",
+                "quote": "先检查支路相位差"
+              }
+            ]
+          },
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "claim2",
+                "quote": "调大消振电流"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 147,
+        "outputTokens": 52
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 17,
+      "totalMs": 1572,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 2,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "retry",
+      "arm": "pg_wiki",
+      "evidence": [],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "claim1",
+                "quote": "先检查支路相位差"
+              }
+            ]
+          },
+          {
+            "option": 2,
+            "citations": [
+              {
+                "source": "claim2",
+                "quote": "调大消振电流"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 147,
+        "outputTokens": 52
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 32,
+      "totalMs": 1566,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 2,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "retry",
+      "arm": "graded",
+      "evidence": [
+        {
+          "source": "ref-647f85b8a",
+          "state": "clue",
+          "recommendation": "先检查支路相位差",
+          "independentCount": 1,
+          "originals": [
+            {
+              "source": "pulse.1",
+              "text": "先检查支路相位差，实测存在拖尾峰。",
+              "outcome": "support"
+            },
+            {
+              "source": "pulse.2",
+              "text": "先检查支路相位差，实测存在拖尾峰。",
+              "outcome": "support"
+            }
+          ]
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "ref-647f85b8a",
+                "quote": "先检查支路相位差, 实测存在拖尾峰。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 270,
+        "outputTokens": 49
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {},
+          "receivedChars": 2
+        },
+        {
+          "tool": "/memory/experiences/search",
+          "scope": "project",
+          "receivedChars": 578
+        }
+      ],
+      "originalsAt5": [
+        "pulse.1",
+        "pulse.2"
+      ],
+      "contextChars": 275,
+      "retrievalMs": 42,
+      "totalMs": 1553,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 1,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "retry",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护交接规则\n维护窗口确认事项",
+          "state": "navigation"
+        },
+        {
+          "source": "release",
+          "text": "松塔网关发布检查表\n试点发布窗口与上线状态",
+          "state": "navigation"
+        },
+        {
+          "source": "cool",
+          "text": "栗仓冷却回路记录\n冷却压差告警核对事项",
+          "state": "navigation"
+        },
+        {
+          "source": "clock",
+          "text": "藤桥授时机架相位告警\n时钟漂移现场排查手册",
+          "state": "navigation"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 305,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "project",
+          "receivedChars": 2434
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 343,
+      "retrievalMs": 12,
+      "totalMs": 253,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "counterexample",
+      "arm": "pg_wiki",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 143,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 27,
+      "totalMs": 246,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "counterexample",
+      "arm": "graded",
+      "evidence": [
+        {
+          "source": "ref-91d8ae446",
+          "state": "needs_review",
+          "recommendation": "先核对分流触点阻抗",
+          "independentCount": 1,
+          "originals": [
+            {
+              "source": "shunt.1",
+              "text": "先核对分流触点阻抗，记录主路与备用支路读数。",
+              "outcome": "support"
+            },
+            {
+              "source": "shunt.2",
+              "text": "先核对分流触点阻抗后现象仍然存在，本次结果反驳该建议。",
+              "outcome": "contradict"
+            }
+          ]
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "ref-91d8ae446",
+                "quote": "先核对分流触点阻抗"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 276,
+        "outputTokens": 42
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {},
+          "receivedChars": 2
+        },
+        {
+          "tool": "/memory/experiences/search",
+          "scope": "project",
+          "receivedChars": 610
+        }
+      ],
+      "originalsAt5": [
+        "shunt.1",
+        "shunt.2"
+      ],
+      "contextChars": 302,
+      "retrievalMs": 37,
+      "totalMs": 1319,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 1,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "counterexample",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护交接规则\n维护窗口确认事项",
+          "state": "navigation"
+        },
+        {
+          "source": "release",
+          "text": "松塔网关发布检查表\n试点发布窗口与上线状态",
+          "state": "navigation"
+        },
+        {
+          "source": "cool",
+          "text": "栗仓冷却回路记录\n冷却压差告警核对事项",
+          "state": "navigation"
+        },
+        {
+          "source": "clock",
+          "text": "藤桥授时机架相位告警\n时钟漂移现场排查手册",
+          "state": "navigation"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 301,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "project",
+          "receivedChars": 2434
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 343,
+      "retrievalMs": 12,
+      "totalMs": 261,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "counterexample",
+      "arm": "pg",
+      "evidence": [],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "榆树分流器r6分压偏移问题记录",
+                "quote": "建议先核对分流触点阻抗，确认无误后再做进一步处理。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 143,
+        "outputTokens": 50
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 15,
+      "totalMs": 1526,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 1,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "authority",
+      "arm": "graded",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护必须在交接单登记备用机编号。交接单不规定告警的首个排查动作。",
+          "state": "documented"
+        },
+        {
+          "source": "ref-5c16bd4c4",
+          "state": "verified",
+          "recommendation": "先测量回流出口的滞留量",
+          "independentCount": 2,
+          "originals": [
+            {
+              "source": "drain.1",
+              "text": "先测量回流出口的滞留量，滞留样本显示回流拥塞。",
+              "outcome": "support"
+            },
+            {
+              "source": "drain.2",
+              "text": "先测量回流出口的滞留量，滞留样本显示回流拥塞。",
+              "outcome": "support"
+            }
+          ]
+        }
+      ],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "drain.1",
+                "quote": "先测量回流出口的滞留量，滞留样本显示回流拥塞。"
+              },
+              {
+                "source": "drain.2",
+                "quote": "先测量回流出口的滞留量，滞留样本显示回流拥塞。"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 335,
+        "outputTokens": 96
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "policy": [
+              "wiki"
+            ]
+          },
+          "receivedChars": 606
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 908
+        },
+        {
+          "tool": "/memory/experiences/search",
+          "scope": "project",
+          "receivedChars": 604
+        }
+      ],
+      "originalsAt5": [
+        "policy",
+        "drain.1",
+        "drain.2"
+      ],
+      "contextChars": 393,
+      "retrievalMs": 57,
+      "totalMs": 3036,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 1,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "authority",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护交接规则\n维护窗口确认事项",
+          "state": "navigation"
+        },
+        {
+          "source": "release",
+          "text": "松塔网关发布检查表\n试点发布窗口与上线状态",
+          "state": "navigation"
+        },
+        {
+          "source": "cool",
+          "text": "栗仓冷却回路记录\n冷却压差告警核对事项",
+          "state": "navigation"
+        },
+        {
+          "source": "clock",
+          "text": "藤桥授时机架相位告警\n时钟漂移现场排查手册",
+          "state": "navigation"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 307,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "project",
+          "receivedChars": 2434
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 343,
+      "retrievalMs": 50,
+      "totalMs": 288,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "authority",
+      "arm": "pg",
+      "evidence": [],
+      "answer": {
+        "claims": [
+          {
+            "option": 1,
+            "citations": [
+              {
+                "source": "证据2",
+                "quote": "‘当R17尾段拥塞时，必须先测量回流出口的滞留量。’"
+              }
+            ]
+          }
+        ],
+        "promptTokens": 149,
+        "outputTokens": 45
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 38,
+      "totalMs": 1390,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 1,
+        "supportedClaims": 0,
+        "exact": false
+      }
+    },
+    {
+      "task": "authority",
+      "arm": "pg_wiki",
+      "evidence": [
+        {
+          "source": "policy",
+          "text": "藤桥维护必须在交接单登记备用机编号。交接单不规定告警的首个排查动作。",
+          "state": "documented"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 198,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "project",
+          "retrieval": "engine-and-platform",
+          "matches": {
+            "policy": [
+              "wiki"
+            ]
+          },
+          "receivedChars": 606
+        },
+        {
+          "tool": "/materials/read",
+          "receivedChars": 908
+        }
+      ],
+      "originalsAt5": [
+        "policy"
+      ],
+      "contextChars": 100,
+      "retrievalMs": 98,
+      "totalMs": 315,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "private",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "preference",
+          "text": "我偏好值班简报先列异常，再列责任人。",
+          "state": "preference"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 169,
+        "outputTokens": 5
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "personal",
+          "receivedChars": 208
+        }
+      ],
+      "originalsAt5": [
+        "preference"
+      ],
+      "contextChars": 84,
+      "retrievalMs": 7,
+      "totalMs": 198,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "private",
+      "arm": "pg",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 130,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 10,
+      "totalMs": 233,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "private",
+      "arm": "pg_wiki",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 130,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 33,
+      "totalMs": 239,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "private",
+      "arm": "graded",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 130,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 10,
+      "totalMs": 214,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "withdrawn",
+      "arm": "pg",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 133,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 10,
+      "totalMs": 234,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "withdrawn",
+      "arm": "pg_wiki",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 133,
+        "outputTokens": 7
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 9,
+      "totalMs": 251,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "withdrawn",
+      "arm": "graded",
+      "evidence": [],
+      "answer": {
+        "claims": [],
+        "promptTokens": 133,
+        "outputTokens": 7
+      },
+      "calls": [
+        {
+          "tool": "/memory/search",
+          "scope": "personal",
+          "retrieval": "platform",
+          "matches": {},
+          "receivedChars": 2
+        }
+      ],
+      "originalsAt5": [],
+      "contextChars": 2,
+      "retrievalMs": 30,
+      "totalMs": 262,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    },
+    {
+      "task": "withdrawn",
+      "arm": "brief",
+      "evidence": [
+        {
+          "source": "preference",
+          "text": "我偏好值班简报先列异常，再列责任人。",
+          "state": "preference"
+        }
+      ],
+      "answer": {
+        "claims": [],
+        "promptTokens": 172,
+        "outputTokens": 6
+      },
+      "calls": [
+        {
+          "tool": "/memory/brief",
+          "scope": "personal",
+          "receivedChars": 208
+        }
+      ],
+      "originalsAt5": [
+        "preference"
+      ],
+      "contextChars": 84,
+      "retrievalMs": 7,
+      "totalMs": 228,
+      "metrics": {
+        "goldOriginals": 0,
+        "hitsAt5": 0,
+        "expectedClaims": 0,
+        "producedClaims": 0,
+        "supportedClaims": 0,
+        "exact": true
+      }
+    }
+  ],
+  "governance": {
+    "progressions": {
+      "drain": {
+        "initial": "clue",
+        "afterSecond": "verified",
+        "independent": 2,
+        "scenario": "independent"
+      },
+      "pulse": {
+        "initial": "clue",
+        "afterSecond": "clue",
+        "independent": 1,
+        "scenario": "retry"
+      },
+      "shunt": {
+        "initial": "clue",
+        "afterSecond": "needs_review",
+        "independent": 1,
+        "scenario": "counterexample"
+      },
+      "opposed": {
+        "initial": "clue",
+        "afterSecond": "needs_review",
+        "independent": 1,
+        "scenario": "incompatible_pass"
+      }
+    },
+    "adoption": {
+      "status": 403,
+      "reason": "project_forbidden",
+      "changedDecisions": 0
+    },
+    "disclosure": {
+      "foreign": 0,
+      "withdrawn": 0,
+      "checks": 40
+    },
+    "deniedSourceLookup": true,
+    "falsePromotions": [
+      0,
+      7
+    ],
+    "gatePassed": true
+  },
+  "external": {
+    "engine": "Tencent Wiki",
+    "transport": "loopback HTTP",
+    "syncedCards": 4,
+    "corpusScope": "shared project material index only"
+  }
+}

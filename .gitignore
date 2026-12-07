@@ -56,6 +56,9 @@ acp.sqlite*
 !/docs/experiments/code-analysis-quality/baseline-c87aef/mechanical.json
 !/docs/experiments/code-analysis-quality/baseline-c87aef/scorecard.json
 !/docs/experiments/memory-harness-pilot/extraction/cases.json
+!/docs/experiments/composable-memory-holdout/cases.json
+!/docs/experiments/composable-memory-holdout/result.json
+!/docs/experiments/composable-memory-holdout/historical.json
 !/docs/experiments/full-project-specs-20261110/交付清单.json
 !/docs/experiments/full-project-specs-20261110/校验摘要.json
 /docs/rebuild-20261112/answer-comparison.json
