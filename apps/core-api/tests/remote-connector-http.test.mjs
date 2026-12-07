@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { and, eq } from 'drizzle-orm';
-import { createAuthUseCases, createMemorySliceUseCases, hashPassword } from '@team-synergy/application';
+import { createAuthUseCases, createMemorySliceUseCases, createProjectDocumentUseCases, hashPassword } from '@team-synergy/application';
 import { schema } from '@team-synergy/persistence';
 import { configuredRemoteMcpUrl } from '../dist/remote-mcp.js';
 import { remoteMcpRelease, serviceVersion } from '../dist/remote-mcp-release.js';
@@ -64,6 +64,110 @@ async function fixture(t) {
 
   return { app, db, owner, member, team, project, other, feature, otherFeature, grant, mcp };
 }
+
+test('memory read turns bind receipts to the authenticated session or grant and preserve legacy reads', async t => {
+  const { app, db, owner, project, grant, mcp } = await fixture(t);
+  const actor = { principalCode: owner.code, projectCode: project.code };
+  const text = '偏好使用双色表格。';
+  await createMemorySliceUseCases(db).capture({ ...actor, sessionId: 'read-turn', eventId: 'personal',
+    sourceText: text, parts: [{ kind: 'preference', applicability: 'project', text }] });
+  const permitted = await grant(owner, { allowPersonalMemory: true });
+  const limited = await grant(owner, { allowPersonalMemory: false });
+  async function invoke(connection, name, args) {
+    const reply = await mcp(connection.token, 'tools/call', { name, arguments: args });
+    assert.equal(reply.status, 200);
+    assert.ok(reply.body.result, JSON.stringify(reply.body));
+    return reply.body.result;
+  }
+  const legacy = await invoke(permitted, 'read_memory_brief', { scope: 'personal' });
+  assert.ok(legacy.structuredContent.data.some(row => row.text === text));
+  assert.equal(legacy.structuredContent.receipt, undefined);
+
+  const initial = await invoke(permitted, 'read_memory_brief', { scope: 'personal', turn: { goal: 'format' } });
+  assert.equal(initial.isError, false, JSON.stringify(initial));
+  assert.ok(initial.structuredContent.evidence.some(row => row.data.text === text));
+  const turn = { goal: 'format', receipt: initial.structuredContent.receipt };
+  const denied = await invoke(limited, 'read_memory_brief', { scope: 'personal', turn });
+  assert.equal(denied.structuredContent.error.code, 'connector_personal_memory_forbidden');
+  const foreign = await invoke(limited, 'finish_memory_read', { reason: 'sufficient', turn });
+  assert.equal(foreign.isError, true);
+  assert.ok(!JSON.stringify(foreign).includes(text));
+
+  const sessionStep = (headers, payload) => app.inject({ method: 'POST',
+    url: `/projects/${project.code}/memory/read-turn`, headers, payload });
+  const start = { goal: 'format', action: { kind: 'brief', scope: 'personal' } };
+  const session = await sessionStep(permitted.headers, start);
+  assert.equal(session.statusCode, 200, session.body);
+  const own = session.json().data;
+  assert.ok(own.evidence.some(row => row.data.text === text));
+  const end = { goal: 'format', receipt: own.receipt, action: { kind: 'finish', reason: 'sufficient' } };
+  const crossed = await sessionStep({ ...limited.headers, 'x-tsp-memory-binding': permitted.connection.code }, end);
+  assert.equal(crossed.statusCode, 403, crossed.body);
+  assert.ok(!crossed.body.includes(text));
+  const crossChannel = await sessionStep(permitted.headers, { ...end, receipt: turn.receipt });
+  assert.equal(crossChannel.statusCode, 403, crossChannel.body);
+  assert.ok(!crossChannel.body.includes(text));
+  assert.equal((await sessionStep(permitted.headers, end)).json().data.status, 'finished');
+
+  await db.update(schema.remoteMcpGrants).set({ allow_personal_memory: false })
+    .where(eq(schema.remoteMcpGrants.code, permitted.connection.code));
+  const downgraded = await invoke(permitted, 'finish_memory_read', { reason: 'sufficient', turn });
+  assert.equal(downgraded.structuredContent.error.code, 'memory_read_turn_invalid');
+  assert.ok(!JSON.stringify(downgraded).includes(text));
+  const revoke = await app.inject({ method: 'DELETE', url: `${connectionPath}/${permitted.connection.code}`, headers: permitted.headers });
+  assert.equal(revoke.statusCode, 200);
+  const revoked = await mcp(permitted.token, 'tools/call', { name: 'finish_memory_read', arguments: { reason: 'sufficient', turn } });
+  assert.equal(revoked.status, 401);
+  assert.ok(!JSON.stringify(revoked.body).includes(text));
+});
+
+test('remote memory read turns require an explicit scope and expand current revisions while preserving ordinary historical reads', async t => {
+  const { db, owner, project, grant, mcp } = await fixture(t);
+  const docs = createProjectDocumentUseCases(db);
+  const title = 'PoolTimeout review';
+  const content = '池😀连接探针：实际等待时间。';
+  const created = await docs.createDocument({ principalCode: owner.code, projectCode: project.code, title, content, kind: 'doc' });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const documentCode = created.data.document_code;
+  const source = (await docs.getDocument(documentCode, owner.code)).data.revisions[0].revision_code;
+  const { token } = await grant(owner);
+  async function call(name, args) {
+    const { body } = await mcp(token, 'tools/call', { name, arguments: args });
+    assert.equal(body.result?.isError, false, JSON.stringify(body));
+    return body.result.structuredContent;
+  }
+  for (const [name, args] of [['search_memory', { query: title }], ['read_memory_sources', { sources: [source] }]]) {
+    const legacy = await call(name, args);
+    assert.ok(legacy.data.some(row => row.source === source));
+    const missingScope = await mcp(token, 'tools/call', { name, arguments: { ...args, turn: { goal: 'diagnosis' } } });
+    assert.equal(missingScope.body.result.structuredContent.error.code, 'invalid_request');
+  }
+  const search = () => call('search_memory', { scope: 'project', query: title, turn: { goal: 'diagnosis' } });
+  const found = await search();
+  assert.ok(found.evidence.some(row => row.source === source));
+  const page = await call('read_project_material', { sourceCitation: source, offset: 0, limit: 3,
+    turn: { goal: 'diagnosis', receipt: found.receipt } });
+  assert.equal(page.evidence[0].data.text, content.slice(0, 3));
+  assert.equal(page.evidence[0].data.range.unit, 'utf16');
+  assert.equal(page.evidence[0].data.range.nextOffset, 3);
+  const done = await call('finish_memory_read', { reason: 'sufficient', turn: { goal: 'diagnosis', receipt: page.receipt } });
+  assert.equal(done.status, 'finished');
+
+  const beforeEdit = await search();
+  const verified = await call('read_memory_sources', { sources: [source], scope: 'project',
+    turn: { goal: 'diagnosis', receipt: beforeEdit.receipt } });
+  assert.ok(verified.evidence.some(row => row.source === source));
+  const revised = await docs.reviseDocument({ principalCode: owner.code, documentCode, baseRevision: 1,
+    title, content: '已改为根据当日新探针核验。', changeSummary: 'Replace old evidence' });
+  assert.equal(revised.ok, true, JSON.stringify(revised));
+  const historic = await call('read_project_material', { sourceCitation: source });
+  assert.equal(historic.body, content);
+  assert.equal(historic.current, false);
+  const stale = await call('read_project_material', { sourceCitation: source,
+    turn: { goal: 'diagnosis', receipt: verified.receipt } });
+  assert.deepEqual(stale.evidence, []);
+  assert.ok(!JSON.stringify(stale).includes(content));
+});
 
 async function claimFixtureTask({ owner, member, project, feature, grant, mcp }, acceptance) {
   async function connect(actor) {

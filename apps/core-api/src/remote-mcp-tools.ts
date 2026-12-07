@@ -8,7 +8,8 @@ import {
   findProjectByCode, findUserByCode, isProjectManager, resolveProjectAccess,
 } from '@team-synergy/application';
 import {
-  ArtifactKindSchema, CodeGraphQuerySchema, MemoryBriefInput, MemoryDocumentReadInput, MemorySearchQuery, MemorySourcesInput,
+  ArtifactKindSchema, CodeGraphQuerySchema, MemoryBriefInput, MemoryDocumentReadInput, MemoryReadTurnOptions, MemorySearchQuery, MemorySourcesInput,
+  type MemoryReadTurnActionType,
   ProfileSchema, ProjectMaterialGlobInput, ProjectMaterialGrepInput, ProjectMaterialListInput,
   ProjectMaterialReadInput, PublicCodeSchema, TaskCancelExecutionCommandSchema, TaskFinishReviewCommandSchema,
   TaskSourceSchema, TaskStartReviewCommandSchema, TaskStatusSchema,
@@ -18,6 +19,7 @@ import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
 import type { ExecuteWorkspaceAction } from './agent-workspace-actions.js';
+import { runMemoryReadTurn } from './memory-read-turn.js';
 import { fingerprintRemoteMcpTools, remoteMcpRelease } from './remote-mcp-release.js';
 import { RemoteMcpToolModuleSchema, SearchRemoteMcpToolsInput, searchRemoteMcpTools, type RemoteMcpToolModule } from './remote-mcp-tool-catalog.js';
 
@@ -201,6 +203,13 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
     return request({ method: 'POST', url: '/projects/' + projectCode + '/memory/' + path, projectCode, payload }).then(dataOf);
   }
 
+  function readTurn(actor: ProjectActor, turn: z.output<typeof MemoryReadTurnOptions>, action: MemoryReadTurnActionType) {
+    if ('scope' in action && action.scope === 'personal' && !grant.allowPersonalMemory) {
+      throw new DomainError('connector_personal_memory_forbidden', '当前连接未授权读取个人记忆');
+    }
+    return runMemoryReadTurn(db, actor, `mcp:${grant.connectionCode}`, grant.allowPersonalMemory, { ...turn, action });
+  }
+
   async function assertProjectObject(projectCode: string, kind: 'task' | 'feature', objectCode: string) {
     const features = schema.features;
     const projectsTable = schema.projects;
@@ -331,14 +340,33 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       async (args, actor) => dataOf(await documents.glob({ ...actor, ...args }))),
     projectCapability('materials', 'grep_project_materials', '在项目资料正文检索关键字，得到版本、引用及命中行。默认字面匹配，多词择一需指定 regex。', ProjectMaterialGrepInput,
       async (args, actor) => dataOf(await documents.grep({ ...actor, ...args }))),
-    projectCapability('materials', 'read_project_material', '用来源 sourceCitation、虚拟路径或对象类型和编码读取原文。引用时使用实际修订及行号，注意历史版本。', ProjectMaterialReadInput,
-      async (args, actor) => dataOf(await documents.read({ ...actor, ...args }))),
-    projectCapability('memory', 'search_memory', '按当前问题主动检索项目讨论、决定和文档引用，默认项目。只有连接授权后才可指定 personal 检索本人的偏好。', MemorySearchQuery,
-      async (args, actor) => memory(actor.projectCode, args.scope ?? 'project', 'search', { ...args, scope: args.scope ?? 'project' })),
-    projectCapability('memory', 'read_memory_brief', '查当前项目近期讨论、已确认决定及资料引用的简报。需要概况或关键词检索未命中时使用，按状态引用来源。个人偏好需单独授权。', MemoryBriefInput,
-      async (args, actor) => memory(actor.projectCode, args.scope, 'brief', args)),
-    projectCapability('memory', 'read_memory_sources', '按 search_memory 返回的来源编码查来源，scope 应与原检索一致，默认项目。区分已讨论、确认和资料记载。', MemorySourcesInput,
-      async (args, actor) => memory(actor.projectCode, args.scope ?? 'project', 'sources', { ...args, scope: args.scope ?? 'project' })),
+    projectCapability('materials', 'read_project_material', '用来源 sourceCitation、虚拟路径或对象类型和编码读取原文。带 turn 时按 sourceCitation 和字符分页展开当前资料。', ProjectMaterialReadInput.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
+      async ({ turn, ...args }, actor) => {
+        if (!turn) return dataOf(await documents.read({ ...actor, ...args }));
+        if (!args.sourceCitation || args.startLine !== undefined || args.endLine !== undefined) {
+          throw new DomainError('invalid_request', '轮次中请提供来源修订编码，按字符位置分页。');
+        }
+        return readTurn(actor, turn, { kind: 'material', source: args.sourceCitation, offset: args.offset, limit: args.limit });
+      }),
+    projectCapability('memory', 'search_memory', '按问题检索项目讨论、决定和资料。默认项目，个人偏好需连接授权。带 turn 时须明确 scope；首次传 goal，后续传 receipt。', MemorySearchQuery.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
+      async ({ turn, ...args }, actor) => {
+        if (turn && !args.scope) throw new DomainError('invalid_request', '轮次中请明确检索范围 scope。');
+        const scope = args.scope ?? 'project';
+        return turn ? readTurn(actor, turn, { ...args, kind: 'search', scope }) : memory(actor.projectCode, scope, 'search', { ...args, scope });
+      }),
+    projectCapability('memory', 'read_memory_brief', '查近期讨论、已确认决定与资料引用。个人偏好需单独授权，传 turn 可开始或延续读取轮次。', MemoryBriefInput.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
+      async ({ turn, ...args }, actor) => turn ? readTurn(actor, turn, { kind: 'brief', scope: args.scope }) : memory(actor.projectCode, args.scope, 'brief', args)),
+    projectCapability('memory', 'read_memory_sources', '按来源编码查原件，默认项目。带 turn 时须明确与检索一致的 scope，每步核验一个来源。', MemorySourcesInput.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
+      async ({ turn, ...args }, actor) => {
+        if (turn && !args.scope) throw new DomainError('invalid_request', '轮次中请明确回读来源范围 scope。');
+        const scope = args.scope ?? 'project';
+        if (!turn) return memory(actor.projectCode, scope, 'sources', { ...args, scope });
+        if (args.sources.length !== 1 || !args.sources[0]) throw new DomainError('invalid_request', '轮次中每步核验一个明确来源。');
+        return readTurn(actor, turn, { kind: 'source', source: args.sources[0], scope });
+      }),
+    projectCapability('memory', 'finish_memory_read', '证据充分或需要向用户澄清时结束读取轮次。', z.strictObject({
+      turn: MemoryReadTurnOptions.required({ receipt: true }), reason: z.enum(['sufficient', 'clarify']),
+    }), async ({ turn, reason }, actor) => readTurn(actor, turn, { kind: 'finish', reason })),
     projectCapability('memory', 'read_memory_document', '阅读记忆引用的项目文档修订，可按位置或关键词分页。', MemoryDocumentReadInput,
       async (args, actor) => memory(actor.projectCode, 'project', 'documents/read', args)),
     projectCapability('code', 'read_code_catalog', '查当前项目的仓库、已发布分析和代码视图。项目角色决定可用的分析结果。', empty,

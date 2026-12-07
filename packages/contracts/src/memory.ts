@@ -80,6 +80,28 @@ export const MemorySearchQuery = z.object({
 }, '起始时间不能晚于结束时间');
 export type MemorySearchQueryInput = z.infer<typeof MemorySearchQuery>;
 
+export const MemoryReadTurnOptions = z.object({
+  goal: z.enum(['diagnosis', 'release', 'format', 'context', 'general']),
+  receipt: z.string().min(16).max(160).optional(),
+  gap: z.string().trim().min(1).max(256).refine(text => !text.includes('\0')).optional(),
+}).strict();
+
+export const MemoryReadTurnAction = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('search'), ...MemorySearchQuery.shape, scope: MemoryScope }).strict(),
+  z.object({ kind: z.literal('brief'), scope: MemoryScope }).strict(),
+  z.object({ kind: z.literal('source'), scope: MemoryScope, source: PublicCodeSchema }).strict(),
+  z.object({ kind: z.literal('material'), source: PublicCodeSchema,
+    offset: z.number().int().nonnegative().max(100000000).optional(),
+    limit: z.number().int().min(2).max(16000).optional() }).strict(),
+  z.object({ kind: z.literal('finish'), reason: z.enum(['sufficient', 'clarify']) }).strict(),
+]);
+export const MemoryReadTurnInput = MemoryReadTurnOptions.extend({ action: MemoryReadTurnAction })
+  .refine(({ action }) => action.kind !== 'search' || !action.dateFrom || !action.dateTo ||
+    Date.parse(action.dateFrom) <= Date.parse(action.dateTo), '起始时间不能晚于结束时间')
+  .refine(({ receipt, action }) => action.kind !== 'finish' || Boolean(receipt), '结束轮次需要上一轮回执');
+export type MemoryReadTurnInputType = z.infer<typeof MemoryReadTurnInput>;
+export type MemoryReadTurnActionType = z.infer<typeof MemoryReadTurnAction>;
+
 export interface ProjectMemoryDigestView {
   source: string;
   projectCode: string;

@@ -13,6 +13,7 @@ import { enqueueMemoryCapture, readMemoryCapture, retryMemoryCapture } from '../
 import { ensurePersonalMemoryResource } from '../memory-personal-runtime.js';
 import { MemoryCenterQuery } from '@team-synergy/contracts';
 import { memoryModelStatus } from '../memory-observability.js';
+import { runMemoryReadTurn } from '../memory-read-turn.js';
 
 type Request = FastifyRequest<{ Params: { projectCode: string } }>;
 type Actor = { principalCode: string; projectCode: string };
@@ -70,6 +71,13 @@ export function registerMemoryRoutes(app: FastifyInstance, db: Db, { engines, ca
     };
   }));
   if (!readEnabled) return;
+
+  app.post(base + '/read-turn', { bodyLimit: 8192, logLevel: 'silent' }, (request: Request, reply) => handle(request, reply, async actor => {
+    if ((request.authKind !== 'bearer' && request.authKind !== 'cookie') || !request.authDeviceCode || !request.authSessionCode) {
+      throw new DomainError('project_forbidden', '读取轮次需要已验证的设备或浏览器会话。');
+    }
+    return runMemoryReadTurn(db, actor, `${request.authKind}:${request.authDeviceCode}:${request.authSessionCode}`, true, request.body);
+  }));
 
   const search = (request: Request, reply: FastifyReply) => handle(request, reply, async actor => {
     const params = request.query as Record<string, unknown>;

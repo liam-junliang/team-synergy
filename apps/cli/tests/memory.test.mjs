@@ -330,9 +330,9 @@ test('MCP resolves callers from the device and keeps personal queries scoped', a
   const contracts = {
     get_connection_context: [[], []],
     list_projects: [['query', 'limit'], []],
-    search_memory: [['query', 'scope', 'context_receipt', 'projectCode', 'alternates', 'dateFrom', 'dateTo', 'budgetChars'], ['query']],
-    read_memory_brief: [['scope', 'context_receipt', 'projectCode'], ['scope']],
-    read_memory_source: [['source', 'context_receipt', 'projectCode'], ['source']],
+    search_memory: [['query', 'scope', 'context_receipt', 'projectCode', 'alternates', 'dateFrom', 'dateTo', 'budgetChars', 'turn'], ['query']],
+    read_memory_brief: [['scope', 'context_receipt', 'projectCode', 'turn'], ['scope']],
+    read_memory_source: [['source', 'scope', 'context_receipt', 'projectCode', 'turn'], ['source']],
     read_memory_document: [['source', 'offset', 'limit', 'query', 'occurrence', 'projectCode'], ['source']],
     list_personal_memories: [['status', 'projectCode'], []],
     read_personal_memory: [['source', 'projectCode'], ['source']],

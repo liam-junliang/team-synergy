@@ -1865,6 +1865,32 @@ export const projectMemoryDigests = pgTable('project_memory_digests', {
   check('ck_project_memory_digests_bounds', sql`char_length(${t.summary_text}) <= 4000`),
 ]);
 
+/** Short-lived capability state. Never store source bodies or raw receipts. */
+export const memoryReadTurns = pgTable('memory_read_turns', {
+  id: identityId(),
+  project_id: bigint('project_id', { mode: 'bigint' }).notNull().references(() => projects.id),
+  principal_id: bigint('principal_id', { mode: 'bigint' }).notNull().references(() => users.id),
+  authorization_hash: varchar('authorization_hash', { length: 64 }).notNull(),
+  receipt_hash: varchar('receipt_hash', { length: 64 }).notNull(),
+  previous_receipt_hash: varchar('previous_receipt_hash', { length: 64 }),
+  goal: text('goal', { enum: ['diagnosis', 'release', 'format', 'context', 'general'] }).notNull(),
+  status: text('status', { enum: ['continue', 'finished', 'clarify', 'budget_exhausted'] }).notNull(),
+  remaining_calls: integer('remaining_calls').notNull(),
+  remaining_chars: integer('remaining_chars').notNull(),
+  metadata: jsonb('metadata').$type<{
+    queryHashes: string[]; evidenceHashes: string[]; gaps: string[]; expanded: string[]; actions: string[];
+  }>().notNull(),
+  expires_at: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, t => [
+  uniqueIndex('uq_memory_read_turns_receipt').on(t.receipt_hash),
+  index('idx_memory_read_turns_previous_receipt').on(t.previous_receipt_hash),
+  index('idx_memory_read_turns_expiry').on(t.expires_at, t.id),
+  check('ck_memory_read_turns_goal', sql`${t.goal} IN ('diagnosis', 'release', 'format', 'context', 'general')`),
+  check('ck_memory_read_turns_status', sql`${t.status} IN ('continue', 'finished', 'clarify', 'budget_exhausted')`),
+  check('ck_memory_read_turns_budget', sql`${t.remaining_calls} BETWEEN 0 AND 8 AND ${t.remaining_chars} BETWEEN 0 AND 8000`),
+  check('ck_memory_read_turns_metadata', sql`jsonb_typeof(${t.metadata}) = 'object' AND octet_length(${t.metadata}::text) <= 32000`),
+]);
+
 const pluginBytes = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => 'bytea' });
 
 export const agentPlugins = pgTable('agent_plugins', {

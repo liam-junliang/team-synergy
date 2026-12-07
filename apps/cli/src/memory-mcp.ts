@@ -1,5 +1,6 @@
 import { DomainError } from '@team-synergy/domain';
-import { MemoryDocumentReadInput, PublicCodeSchema } from '@team-synergy/contracts';
+import { MemoryDocumentReadInput, MemoryReadTurnInput, MemoryReadTurnOptions, PublicCodeSchema,
+  type MemoryReadTurnActionType } from '@team-synergy/contracts';
 import { z } from 'zod';
 import { personalMemoryContext, projectRetrievalPolicy, readMemoryBrief, readMemoryDocument, searchMemory, valueOf, type MemoryContext } from './memory.js';
 import { listPersonalMemory, readPersonalMemory } from './memory-personal.js';
@@ -24,7 +25,7 @@ const resources = [
 ] as const;
 const search = {
   name: 'search_memory',
-  description: '给定编号、错误码、路径或特定主题时先搜索，公共业务选 project，个人问题只发到 personal。可选传 1 至 4 个 alternates 同义或中英文改写词参与多路融合检索。一般近期项目背景用 read_memory_brief；已有足够依据时不要同题再读简报。后续传最新 context_receipt 自动核对变化。缺原文或需逐字引用才用 read_memory_source。新聊天或压缩后无宿主管理时省略回执。偏好不授予执行权限。',
+  description: '给定编号、错误码、路径或特定主题时先搜索，公共业务选 project，个人问题只发到 personal。可选传 1 至 4 个 alternates 同义或中英文改写词参与多路融合检索。一般近期项目背景用 read_memory_brief；已有足够依据时不要同题再读简报。未开启 turn 时可沿用最新 context_receipt 自动核对变化。缺原文或需逐字引用才用 read_memory_source。新聊天或压缩后无宿主管理时省略回执。偏好不授予执行权限。',
   inputSchema: { type: 'object', properties: {
     query: { type: 'string', minLength: 1, maxLength: 256 },
     alternates: { type: 'array', maxItems: 4, items: { type: 'string', minLength: 1, maxLength: 128 } },
@@ -38,16 +39,51 @@ const search = {
 };
 const brief = {
   name: 'read_memory_brief',
-  description: '一般近期背景或决定先读简报，project=项目讨论与决定，personal=本人记录。已有足够依据就作答，不要同题同时搜索；明确编号或特定主题优先 search_memory。后续传最新 context_receipt 自动核对状态与原文变化。新聊天或压缩后无宿主管理时省略回执。恢复的历史来源须按原state与修订理解，不代表当前共识。',
+  description: '一般近期背景或决定先读简报，project=项目讨论与决定，personal=本人记录。已有足够依据就作答，不要同题同时搜索；明确编号或特定主题优先 search_memory。未开启 turn 时可沿用最新 context_receipt 自动核对状态与原文变化。新聊天或压缩后无宿主管理时省略回执。恢复的历史来源须按原state与修订理解，不代表当前共识。',
   inputSchema: { type: 'object', properties: { scope: { type: 'string', enum: ['project', 'personal'] }, context_receipt: receiptSchema }, required: ['scope'], additionalProperties: false },
   annotations: { readOnlyHint: true },
 };
 const sourceTool = {
   name: 'read_memory_source',
-  description: '按 source 核对当前可见来源；已有读取已核对版本与权限，不重复取证。project_material 返回短目录卡，需正文时把 locator 交给 read_project_material；旧 project_document 用 read_memory_document 分页。后续传最新 context_receipt。',
+  description: '按 source 核对当前可见来源；已有读取已核对版本与权限，不重复取证。project_material 返回短目录卡，需正文时把 locator 交给 read_project_material；旧 project_document 用 read_memory_document 分页。未开启 turn 时可沿用最新 context_receipt。',
   inputSchema: { type: 'object', properties: { source: { type: 'string', minLength: 1, maxLength: 64 }, context_receipt: receiptSchema }, required: ['source'], additionalProperties: false },
   annotations: { readOnlyHint: true },
 };
+const { $schema: _turnDialect, ...turnOptionsSchema } = z.toJSONSchema(MemoryReadTurnOptions, { io: 'input' });
+const turnSchema = { ...turnOptionsSchema,
+  description: '可选服务端读取轮次。首次传 goal，继续时带回同一问题的最新 receipt。gap 描述尚缺的证据。不能与 context_receipt 同传。' };
+const finishTurn = {
+  name: 'finish_memory_read',
+  description: '结束已开启的记忆读取轮次。依据足够时用 sufficient；无法取得必要依据时用 clarify，可在 turn.gap 说明缺口。传回该轮次的最新 receipt。',
+  inputSchema: { type: 'object', properties: {
+    reason: { type: 'string', enum: ['sufficient', 'clarify'] },
+    turn: { ...turnSchema, required: ['goal', 'receipt'] },
+  }, required: ['reason', 'turn'], additionalProperties: false },
+  annotations: { readOnlyHint: false, destructiveHint: false },
+};
+const turnKinds: ReadonlyMap<string, MemoryReadTurnActionType['kind']> = new Map([
+  [search.name, 'search'], [brief.name, 'brief'], [sourceTool.name, 'source'],
+  ['read_project_material', 'material'], [finishTurn.name, 'finish'],
+]);
+
+function parseReadTurn(kind: MemoryReadTurnActionType['kind'], { turn, ...fields }: Record<string, unknown>) {
+  const options = MemoryReadTurnOptions.safeParse(turn);
+  if (!options.success || (kind === 'finish' && options.data.receipt === undefined)) {
+    throw new AgentToolInputError('turn 需要有效的 goal，结束轮次还需要 receipt。');
+  }
+  if (Object.hasOwn(fields, 'context_receipt') || Object.hasOwn(fields, 'kind')) {
+    throw new AgentToolInputError('读取轮次只使用 turn.receipt，动作由工具名称确定。');
+  }
+  let action: Record<string, unknown> = { ...fields, kind };
+  if (kind === 'material') {
+    const { sourceCitation, ...range } = fields;
+    if (Object.hasOwn(range, 'source')) throw new AgentToolInputError('读取资料轮次需传 sourceCitation。');
+    action = { ...range, kind, source: sourceCitation };
+  }
+  const input = MemoryReadTurnInput.safeParse({ ...options.data, action });
+  if (!input.success) throw new AgentToolInputError(`读取轮次的 ${kind} 参数无效。`);
+  return input.data;
+}
 const documentTool = {
   name: 'read_memory_document',
   description: '兼容旧原生项目文档的分页原文读取，每次最多8000字符。新 project_material 及需求/架构/测试资料统一用 read_project_material。沿用 range.nextOffset；query与offset二选一。文档记载不代表已确认或已落实，来源过期应重查。',
@@ -85,12 +121,16 @@ function record(value: unknown): value is Record<string, unknown> {
 
 export function listAgentTools(options: AgentToolOptions = {}) {
   const fixed = options.lockProject && options.projectCode;
-  return [...connectionTools, ...platformSkillDefinitions, ...[search, brief, sourceTool, documentTool, personalListTool, personalReadTool,
+  return [...connectionTools, ...platformSkillDefinitions, ...[search, brief, sourceTool, finishTurn, documentTool, personalListTool, personalReadTool,
     ...agentCapabilityDefinitions(options)].map(tool => ({ ...tool,
-    description: tool.description + (fixed ? ' 此连接只查询已固定的项目；无需重复传项目编码。' : [personalListTool.name, personalReadTool.name].includes(tool.name)
+    description: tool.description + (tool.name === 'read_project_material' ? ' 启用 turn 时只支持精确修订 sourceCitation 和 UTF-16 字符 offset/limit。'
+      : tool.name === search.name || tool.name === sourceTool.name ? ' 启用 turn 时必须明确 scope。' : '')
+      + (fixed ? ' 此连接只查询已固定的项目；无需重复传项目编码。' : [personalListTool.name, personalReadTool.name].includes(tool.name)
       ? ' 可选 projectCode 限定项目；无需为账号通用偏好查找或绑定项目。'
       : ' 可显式传 projectCode；省略时采用启动 --project 或有效工作区绑定，未选择项目时先 list_projects。'),
     inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties,
+      ...(turnKinds.has(tool.name) && tool.name !== finishTurn.name ? { turn: turnSchema } : {}),
+      ...(tool.name === sourceTool.name ? { scope: { type: 'string', enum: ['project', 'personal'], description: '仅开启 turn 时提供。' } } : {}),
       projectCode: { ...z.toJSONSchema(PublicCodeSchema), description: fixed ? '省略或使用此连接固定的项目编号。' : '本次调用的准确项目编号；不改变连接的默认项目或本机绑定。' } } },
   }))];
 }
@@ -162,6 +202,15 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
         args = rest;
       }
       const boundContext = () => connection.projectContext(projectCode);
+      const turnKind = turnKinds.get(name);
+      if (turnKind && (name === finishTurn.name || (record(args) && Object.hasOwn(args, 'turn')))) {
+        if (!record(args)) throw new AgentToolInputError('需要提供有效的读取轮次参数。');
+        const input = parseReadTurn(turnKind, args);
+        const context = boundContext();
+        const data = valueOf(await context.client.request('POST', context.route + '/read-turn', input));
+        boundContext();
+        return content(data);
+      }
       if (hasAgentCapability(name, options)) {
         const data = await executeAgentCapability(boundContext(), name, args, options);
         boundContext();

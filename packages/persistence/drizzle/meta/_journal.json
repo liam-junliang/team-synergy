@@ -505,6 +505,13 @@
       "when": 1795046880000,
       "tag": "0072_pg_first_memory",
       "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1795046940000,
+      "tag": "0073_memory_read_turns",
+      "breakpoints": true
     }
   ]
 }

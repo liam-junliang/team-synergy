@@ -10,6 +10,7 @@
 const STATUS_BY_CODE: Readonly<Record<string, number>> = {
   memory_service_unavailable: 503,
   memory_forbidden: 403,
+  memory_read_turn_invalid: 403,
   memory_not_found: 404,
   memory_already_withdrawn: 409,
   memory_capture_not_found: 404,
