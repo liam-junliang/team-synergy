@@ -327,12 +327,13 @@ test('MCP resolves callers from the device and keeps personal queries scoped', a
   const replies = r.out.trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(replies.map(r => r.id), [1, 2, 3, 4]);
   const tools = replies[1].result.tools;
+  const turnFields = ['turn', 'goal', 'receipt', 'gap', 'needs'];
   const contracts = {
     get_connection_context: [[], []],
     list_projects: [['query', 'limit'], []],
-    search_memory: [['query', 'scope', 'context_receipt', 'projectCode', 'alternates', 'dateFrom', 'dateTo', 'budgetChars', 'turn', 'goal', 'receipt', 'gap'], ['query']],
-    read_memory_brief: [['scope', 'context_receipt', 'projectCode', 'turn', 'goal', 'receipt', 'gap'], ['scope']],
-    read_memory_source: [['source', 'scope', 'context_receipt', 'projectCode', 'turn', 'goal', 'receipt', 'gap'], ['source']],
+    search_memory: [['query', 'scope', 'context_receipt', 'projectCode', 'alternates', 'dateFrom', 'dateTo', 'budgetChars', ...turnFields], ['query']],
+    read_memory_brief: [['scope', 'context_receipt', 'projectCode', ...turnFields], ['scope']],
+    read_memory_source: [['source', 'scope', 'context_receipt', 'projectCode', ...turnFields], ['source']],
     read_memory_document: [['source', 'offset', 'limit', 'query', 'occurrence', 'projectCode'], ['source']],
     list_personal_memories: [['status', 'projectCode'], []],
     read_personal_memory: [['source', 'projectCode'], ['source']],
