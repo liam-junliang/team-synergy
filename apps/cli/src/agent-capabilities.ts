@@ -1,14 +1,27 @@
 import { z } from 'zod';
 import { DomainError } from '@team-synergy/domain';
 import { CodeGraphQuerySchema, CodeHostedAnalysisRequestSchema, PersonalMemoryEditInput, PersonalMemoryWithdrawInput, isIntakeSourcePath,
+  ExperienceOutcomeInput, ExperienceProposeInput, ExperienceSearchInput, MemoryReadTurnToolOptions, normalizeMemoryReadTurnToolInput,
   ProjectMaterialListInput, ProjectMaterialGlobInput, ProjectMaterialGrepInput, ProjectMaterialReadInput,
   PublicCodeSchema } from '@team-synergy/contracts';
 import { valueOf, type MemoryContext } from './memory.js';
 import { editPersonalMemory, readPersonalMemory, withdrawPersonalMemory } from './memory-personal.js';
 import { queryLocalCodeRun } from './code-understanding.js';
+import type { RunToolMemoryTurn } from './memory-task.js';
+import { experienceWriteScopes, type ExperienceWriteOptions } from './agent-experience-options.js';
 
 export class AgentToolInputError extends Error {}
-export interface AgentToolOptions { personalManagement?: boolean; projectCode?: string; readOnly?: boolean; lockProject?: boolean }
+export interface AgentToolOptions extends ExperienceWriteOptions { personalManagement?: boolean; projectCode?: string; readOnly?: boolean; lockProject?: boolean; requireMemoryTurn?: boolean }
+
+export function agentRequiresMemoryTurn(options: AgentToolOptions) {
+  return options.requireMemoryTurn ?? (process.env.TSP_MEMORY_REQUIRE_TURN === '1');
+}
+
+export function assertRequiredMemoryTurn(input: object, options: AgentToolOptions) {
+  if (agentRequiresMemoryTurn(options) && (!Object.hasOwn(input, 'goal') || Object.hasOwn(input, 'turn'))) {
+    throw new AgentToolInputError('严格轮次需要顶层 goal。');
+  }
+}
 export const documentPlacementGuide = '文档库用于长期复用的项目背景、需求、设计、规范、指南和测试策略；测试资料按用途仅收录 guide/environment。交付源码包或构建包用 tsp task submit 引用原件；单次测试的结果和日志归入 tsp test execution record，缺陷截图和录屏用 tsp defect report。查执行证据用 tsp task status 或 tsp test execution show，原始测试资料用 tsp test asset show/download；文档可引用原记录。';
 
 const localCodeInput = z.object({ run: PublicCodeSchema,
@@ -29,19 +42,31 @@ const editInput = PersonalMemoryEditInput.extend({ source: PublicCodeSchema });
 const withdrawInput = PersonalMemoryWithdrawInput.extend({ source: PublicCodeSchema });
 
 function capability<T>(name: string, description: string, schema: z.ZodType<T>,
-  execute: (context: MemoryContext, args: T) => Promise<unknown>, management = false,
+  execute: (context: MemoryContext, args: T, options: AgentToolOptions, runTurn?: RunToolMemoryTurn) => Promise<unknown>, management = false,
   mutation?: { destructiveHint: boolean; idempotentHint: boolean }) {
   return { name, description, schema, management,
     definition: { name, description, inputSchema: z.toJSONSchema(schema, { io: 'input' }),
       annotations: { readOnlyHint: !management && !mutation, ...(management ? { destructiveHint: true, idempotentHint: false } : mutation ?? {}) } },
-    async call(context: MemoryContext, input: unknown) {
+    async call(context: MemoryContext, input: unknown, options: AgentToolOptions, runTurn?: RunToolMemoryTurn) {
       const parsed = schema.safeParse(input);
       if (!parsed.success) throw new AgentToolInputError('Invalid arguments for ' + name + ': ' + parsed.error.message);
-      return execute(context, parsed.data);
+      return execute(context, parsed.data, options, runTurn);
     } };
 }
 const material = (context: MemoryContext, verb: string, args: unknown) =>
   context.client.request('POST', '/projects/' + encodeURIComponent(context.projectCode) + '/materials/' + verb, args).then(valueOf);
+const experience = (context: MemoryContext, action: 'propose' | 'outcome' | 'search', args: unknown) =>
+  context.client.request('POST', context.route + '/experiences/' + action, args).then(valueOf);
+function experienceWriteCapability<T extends { scope: 'personal' | 'project' }>(name: string, description: string, schema: z.ZodType<T>, action: 'propose' | 'outcome') {
+  return { ...capability(name, description, schema, (context, args, options, runTurn) => {
+    if (!experienceWriteScopes(options).includes(args.scope)) throw new AgentToolInputError('当前工具连接未开启该范围的经验写入。');
+    assertRequiredMemoryTurn(args, options);
+    const normalized = normalizeMemoryReadTurnToolInput(args);
+    if (!normalized.ok) throw new AgentToolInputError(normalized.error);
+    if (normalized.turn && runTurn) return runTurn(normalized.turn, (verified, turn) => experience(verified, action, { ...normalized.args, turn }));
+    return experience(context, action, { ...normalized.args, ...(normalized.turn ? { turn: normalized.turn } : {}) });
+  }, false, { destructiveHint: false, idempotentHint: true }), experienceWrite: true };
+}
 const codeBase = (context: MemoryContext) => '/projects/' + encodeURIComponent(context.projectCode) + '/code-understanding';
 const skillIndex = z.object({ run: PublicCodeSchema.optional(), offset: z.int().min(0).max(6291456).optional(), limit: z.int().min(1).max(50).optional() }).strict();
 const skillRead = skillIndex.extend({ skill: PublicCodeSchema, revision: z.int().positive(), path: z.string().min(1).max(240).optional(), limit: z.int().min(1).max(8000).optional() });
@@ -94,6 +119,12 @@ async function managePersonal(context: MemoryContext, source: string, args: unkn
 }
 
 const catalog = [
+  capability('recall_experiences', '按已知系统、版本、症状和范围核对适用的经验。查看状态和原始证据；线索和待复核条目需要重新验证。', ExperienceSearchInput,
+    (context, args) => experience(context, 'search', args)),
+  experienceWriteCapability('propose_experience', '提出带明确适用条件和来源的经验线索。要附上实际观察，重试复用 eventId。',
+    ExperienceProposeInput.safeExtend(MemoryReadTurnToolOptions.shape), 'propose'),
+  experienceWriteCapability('record_experience_outcome', '为指定经验和当前修订记录独立的支持或反证。引用可核验的原始观察，重试复用 eventId。',
+    ExperienceOutcomeInput.safeExtend(MemoryReadTurnToolOptions.shape), 'outcome'),
   capability('list_project_skills', '列出当前项目已采用的技能、固定修订与摘要。执行既有任务时传 run 读取其固定版本；选中后用 read_project_skill 按需读入口或参考文件。', skillIndex, skillReader),
   capability('read_project_skill', '按 list_project_skills 返回的 skill_code 和 revision 获取 SKILL.md，或按 path 分页读取包内单个文本文件。传同一 run 读取该次执行的固定版本。返回原始来源与文件指纹。', skillRead, skillReader),
   capability('list_project_materials', '列出项目、需求、架构与测试资料的目录、引用和版本。query 在虚拟路径、标题和摘要上匹配连续的字面子串，不是分词或多关键词语义搜索；用简短关键字，正文内容请 grep_project_materials。资料记载不代表已确认或已落实。' + documentPlacementGuide, ProjectMaterialListInput,
@@ -123,19 +154,29 @@ const catalog = [
 
 function canUseCapability(tool: (typeof catalog)[number], options: AgentToolOptions) {
   return (!options.readOnly || tool.definition.annotations.readOnlyHint === true) &&
-    (!tool.management || options.personalManagement === true);
+    (!tool.management || options.personalManagement === true) &&
+    (!('experienceWrite' in tool) || experienceWriteScopes(options).length > 0);
 }
 
-export function agentCapabilityDefinitions(options: AgentToolOptions = {}) {
-  return catalog.filter(tool => canUseCapability(tool, options)).map(tool => tool.definition);
+export function agentCapabilityDefinitions(options: AgentToolOptions = {}, managedTask = false) {
+  return catalog.filter(tool => canUseCapability(tool, options)).map(tool => {
+    if (!('experienceWrite' in tool)) return tool.definition;
+    const { inputSchema } = tool.definition;
+    const { turn, receipt, ...flat } = inputSchema.properties ?? {};
+    const strict = agentRequiresMemoryTurn(options);
+    return { ...tool.definition, description: tool.description + (managedTask ? ' 传本轮 goal，宿主续接回执。' : ' 可传 goal 和 receipt 计入同一轮次。'),
+      inputSchema: { ...inputSchema, properties: { ...flat,
+      ...(!strict ? { turn } : {}), ...(!managedTask ? { receipt } : {}), scope: { type: 'string', enum: experienceWriteScopes(options) },
+    }, ...(strict ? { required: [...(inputSchema.required ?? []), 'goal'] } : {}) } };
+  });
 }
 export function hasAgentCapability(name: string, options: AgentToolOptions = {}) {
   return catalog.some(tool => tool.name === name && canUseCapability(tool, options));
 }
-export async function executeAgentCapability(context: MemoryContext, name: string, args: unknown, options: AgentToolOptions = {}) {
+export async function executeAgentCapability(context: MemoryContext, name: string, args: unknown, options: AgentToolOptions = {}, runTurn?: RunToolMemoryTurn) {
   const tool = catalog.find(tool => tool.name === name && canUseCapability(tool, options));
   if (!tool) throw new AgentToolInputError('Unknown or disabled tool: ' + name);
-  const result = await tool.call(context, args);
+  const result = await tool.call(context, args, options, runTurn);
   // The API/queries impose their own pagination; never silently truncate JSON or turn omitted evidence into a complete answer.
   if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 128_000) {
     throw new DomainError('agent_output_too_large', '结果超过128KB，请缩小范围或分页读取。');

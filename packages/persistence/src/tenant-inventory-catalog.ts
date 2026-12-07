@@ -10,6 +10,7 @@ export const TENANT_INVENTORY_CATALOG = [
   { category: 'connector_authorization', route: 'private_connection_owner_and_any_pinned_project_must_be_verified', tables: 'remote_mcp_grants' },
   { category: 'connector_ephemeral', route: 'consent_or_grant_context_only_never_backfill_credentials', tables: 'remote_mcp_oauth_requests remote_mcp_oauth_refresh_tokens' },
   { category: 'memory_ephemeral', route: 'short_lived_authorization_scope_never_backfill_receipts', tables: 'memory_read_turns' },
+  { category: 'project_descendants', route: 'all_structural_parents_must_agree_before_backfill', tables: 'memory_experiences memory_experience_revisions memory_experience_evidence memory_experience_events' },
   { category: 'command_receipts', route: 'no_structured_customer_reference_manual_evidence_review', tables: 'command_receipts' },
   { category: 'mixed_audit', route: 'resource_identity_and_delivery_events_require_separate_review', tables: 'audit_events' },
 ] as const;

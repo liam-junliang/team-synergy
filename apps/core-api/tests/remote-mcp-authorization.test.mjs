@@ -86,7 +86,7 @@ test('connection grants use web cookies and CSRF, show the token once, and canno
   assert.equal(saved.token_hash, hashToken(token));
   assert.equal(saved.expires_at.getTime() - saved.created_at.getTime(), 7 * 24 * 60 * 60 * 1000);
   assert.equal(saved.expires_at.toISOString(), connection.expiresAt);
-  assert.deepEqual(await resolveRemoteMcpGrant(db, token), { connectionCode: connection.code, principalCode: actor.code, projectCode: project.code, allowPersonalMemory: false, allowPersonalPlugins: false, allowTaskWrite: false, allowWorkspaceWrite: false });
+  assert.deepEqual(await resolveRemoteMcpGrant(db, token), { connectionCode: connection.code, principalCode: actor.code, projectCode: project.code, allowPersonalMemory: false, allowPersonalPlugins: false, allowPersonalExperienceWrite: false, allowProjectExperienceWrite: false, allowTaskWrite: false, allowWorkspaceWrite: false });
 
   const list = await app.inject({ method: 'GET', url: endpoint, headers });
   assert.equal(list.headers['cache-control'], 'no-store');
@@ -107,7 +107,7 @@ test('grant issuance and revocation stay with the grant owner, even for a projec
   const issued = await app.inject({ method: 'POST', url: endpoint, headers, payload });
   assert.equal(issued.statusCode, 201);
   const { connection, token } = issued.json().data;
-  assert.deepEqual(await resolveRemoteMcpGrant(db, token), { connectionCode: connection.code, principalCode: actor.code, projectCode: project.code, allowPersonalMemory: true, allowPersonalPlugins: false, allowTaskWrite: false, allowWorkspaceWrite: false });
+  assert.deepEqual(await resolveRemoteMcpGrant(db, token), { connectionCode: connection.code, principalCode: actor.code, projectCode: project.code, allowPersonalMemory: true, allowPersonalPlugins: false, allowPersonalExperienceWrite: false, allowProjectExperienceWrite: false, allowTaskWrite: false, allowWorkspaceWrite: false });
 
   const url = endpoint + '/' + connection.code;
   const list = await app.inject({ method: 'GET', url: endpoint, headers: outsiderHeaders });
@@ -187,12 +187,12 @@ test('task write permission is opt-in and reflects the current project role', as
   assert.equal(connection.allowTaskWrite, true);
   assert.equal(connection.allowPersonalMemory, false);
   assert.deepEqual(await resolveRemoteMcpGrant(db, token), {
-    connectionCode: connection.code, principalCode: actor.code, projectCode: project.code, allowPersonalMemory: false, allowPersonalPlugins: false, allowTaskWrite: true, allowWorkspaceWrite: false,
+    connectionCode: connection.code, principalCode: actor.code, projectCode: project.code, allowPersonalMemory: false, allowPersonalPlugins: false, allowPersonalExperienceWrite: false, allowProjectExperienceWrite: false, allowTaskWrite: true, allowWorkspaceWrite: false,
   });
 
   await db.update(schema.members).set({ role: 'viewer' }).where(membership);
   assert.deepEqual(await resolveRemoteMcpGrant(db, token), {
-    connectionCode: connection.code, principalCode: actor.code, projectCode: project.code, allowPersonalMemory: false, allowPersonalPlugins: false, allowTaskWrite: false, allowWorkspaceWrite: false,
+    connectionCode: connection.code, principalCode: actor.code, projectCode: project.code, allowPersonalMemory: false, allowPersonalPlugins: false, allowPersonalExperienceWrite: false, allowProjectExperienceWrite: false, allowTaskWrite: false, allowWorkspaceWrite: false,
   });
   const list = await app.inject({ method: 'GET', url: endpoint, headers });
   assert.equal(list.json().data[0].allowTaskWrite, true);
@@ -208,7 +208,7 @@ test('account-scoped manual credentials survive project changes and are still re
   assert.equal(issued.statusCode, 201, issued.body);
   const { connection, token } = issued.json().data;
   assert.equal(connection.projectCode, null);
-  const granted = { connectionCode: connection.code, principalCode: actor.code, projectCode: null, allowPersonalMemory: false, allowPersonalPlugins: false, allowTaskWrite: true, allowWorkspaceWrite: false };
+  const granted = { connectionCode: connection.code, principalCode: actor.code, projectCode: null, allowPersonalMemory: false, allowPersonalPlugins: false, allowPersonalExperienceWrite: false, allowProjectExperienceWrite: false, allowTaskWrite: true, allowWorkspaceWrite: false };
   assert.deepEqual(await resolveRemoteMcpGrant(db, token), granted);
 
   await db.update(schema.projects).set({ status: 'archived' }).where(eq(schema.projects.id, project.id));

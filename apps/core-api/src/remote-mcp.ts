@@ -3,11 +3,12 @@ import { hostHeaderValidation } from '@modelcontextprotocol/fastify';
 import { toWebRequest } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { DomainError } from '@team-synergy/domain';
+import { memoryTurnGuidance, strictMemoryTurnGuidance } from '@team-synergy/contracts';
 import type { Db } from '@team-synergy/persistence';
 import type { FastifyInstance } from 'fastify';
 import { connectorReadPrincipal } from './auth.js';
 import { workspaceActionExecutor } from './agent-workspace-actions.js';
-import { registerRemoteMcpGrantRoutes, resolveRemoteMcpGrant, type RemoteMcpGrant } from './remote-mcp-authorization.js';
+import { experienceWriteAuthorization, registerRemoteMcpGrantRoutes, resolveRemoteMcpGrant, type RemoteMcpGrant } from './remote-mcp-authorization.js';
 import { remoteMcpResourceMetadataUrl } from './remote-mcp-oauth.js';
 import { fingerprintRemoteMcpTools, serviceVersion } from './remote-mcp-release.js';
 import { remoteMcpTools, type RemoteMcpRequest } from './remote-mcp-tools.js';
@@ -61,11 +62,14 @@ const instructions = 'For first use or workflow guidance, call read_connector_sk
   'On a new connection, use get_connection_context to check the current toolset revision. When checking a previously observed revision, send it as knownToolsetRevision. If it changed, refresh tools/list on this connection before using cached tool definitions. ' +
   'Reuse tool choices and evidence already retrieved. Cite sources and distinguish discussed, confirmed, and implemented. Check permissions and task state before changes.';
 
-export function registerRemoteMcp(app: FastifyInstance, db: Db, resourceUrl: string): void {
+export function registerRemoteMcp(app: FastifyInstance, db: Db, resourceUrl: string, captureEnabled = false): void {
   const resource = new URL(resourceUrl);
   const metadata = remoteMcpResourceMetadataUrl(resourceUrl);
   const executeWorkspace = workspaceActionExecutor(app, db);
-  const toolsForGrant = (grant: RemoteMcpGrant) => remoteMcpTools(db, grant, memoryReader(app, grant), resource.origin, executeWorkspace);
+  const requireTurn = process.env.TSP_MEMORY_REQUIRE_TURN === '1';
+  const serverInstructions = instructions + ' ' + (requireTurn ? strictMemoryTurnGuidance : memoryTurnGuidance);
+  const toolsForGrant = (grant: RemoteMcpGrant, token?: string) => remoteMcpTools(db, grant, memoryReader(app, grant), resource.origin,
+    executeWorkspace, captureEnabled, token ? experienceWriteAuthorization(grant, token, resourceUrl) : undefined, requireTurn);
   registerRemoteMcpGrantRoutes(app, db, grant => fingerprintRemoteMcpTools(toolsForGrant(grant), grant.allowPersonalMemory));
   app.route({ method: [...methods], url: path, logLevel: 'silent', bodyLimit: 128 * 1024,
     onRequest: hostHeaderValidation([resource.hostname]),
@@ -84,9 +88,9 @@ export function registerRemoteMcp(app: FastifyInstance, db: Db, resourceUrl: str
       const handler = createMcpHandler(() => {
         // The HTTP transport creates a server per request and has no durable notification stream.
         const server = new McpServer({ name: 'team-synergy', version: serviceVersion }, {
-          instructions, capabilities: { tools: { listChanged: false } },
+          instructions: serverInstructions, capabilities: { tools: { listChanged: false } },
         });
-        for (const tool of toolsForGrant(grant)) {
+        for (const tool of toolsForGrant(grant, bearer?.[1])) {
           server.registerTool(tool.name, { description: tool.description, inputSchema: tool.schema, annotations: tool.annotations },
             async (args: unknown) => {
               try {

@@ -23,6 +23,8 @@ function McpConsentRequest({ request, user }: { request?: string; user: AuthUser
   const [allowTaskWrite, setAllowTaskWrite] = useState(false);
   const [allowWorkspaceWrite, setAllowWorkspaceWrite] = useState(false);
   const [allowPersonalMemory, setAllowPersonalMemory] = useState(false);
+  const [allowPersonalExperienceWrite, setAllowPersonalExperienceWrite] = useState(false);
+  const [allowProjectExperienceWrite, setAllowProjectExperienceWrite] = useState(false);
   const [allowPersonalPlugins, setAllowPersonalPlugins] = useState(false);
   const preview = useQuery({ queryKey: ['mcp-authorization-request', user.code, request], queryFn: ({ signal }) => getMcpAuthorizationRequest(request ?? '', signal), enabled: !!request, retry: false });
   const requestData = preview.data;
@@ -66,15 +68,19 @@ function McpConsentRequest({ request, user }: { request?: string; user: AuthUser
         {requestData.requestedPersonalPlugins && <p className="text-sm leading-6 text-slate-600">
           {t('客户端申请读取个人插件清单。请按需选择授权。')}
         </p>}
+        {requestData.requestedPersonalExperienceWrite && <p className="text-sm text-slate-600">{t('客户端申请写入个人经验。')}</p>}
+        {requestData.requestedProjectExperienceWrite && <p className="text-sm text-slate-600">{t('客户端申请写入项目共享经验。')}</p>}
         <form className="space-y-4" onSubmit={event => {
           event.preventDefault();
           if (decision.isPending || decision.isSuccess) return;
-          decision.mutate({ decision: 'allow', allowTaskWrite, allowWorkspaceWrite, allowPersonalMemory, allowPersonalPlugins });
+          decision.mutate({ decision: 'allow', allowTaskWrite, allowWorkspaceWrite, allowPersonalMemory, allowPersonalPlugins, allowPersonalExperienceWrite, allowProjectExperienceWrite });
         }}>
           <McpPermissionFields allowTaskWrite={allowTaskWrite} allowWorkspaceWrite={allowWorkspaceWrite} allowPersonalMemory={allowPersonalMemory} allowPersonalPlugins={allowPersonalPlugins}
+            allowPersonalExperienceWrite={allowPersonalExperienceWrite} allowProjectExperienceWrite={allowProjectExperienceWrite}
+            onPersonalExperienceWriteChange={setAllowPersonalExperienceWrite} onProjectExperienceWriteChange={setAllowProjectExperienceWrite}
             disabled={decision.isPending || decision.isSuccess} onTaskWriteChange={setAllowTaskWrite}
             onWorkspaceWriteChange={setAllowWorkspaceWrite} onPersonalMemoryChange={setAllowPersonalMemory} onPersonalPluginsChange={setAllowPersonalPlugins} />
-          <p className="text-sm leading-6 text-slate-600">{t('记忆仅供读取。此连接不会启用会话采集。你可在 Agent 接入页撤销连接。')}</p>
+          <p className="text-sm leading-6 text-slate-600">{t('你可在 Agent 接入页撤销连接。')}</p>
           {decision.isError && <p role="alert" className="text-sm text-rose-700">{t(errorCode === 'mcp_oauth_request_unavailable'
             ? unavailable : '未能完成连接授权，请从 Agent 重新发起连接。')}</p>}
           <div className="flex flex-wrap justify-end gap-3">

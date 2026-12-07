@@ -9,7 +9,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import swagger from '@fastify/swagger';
 import { ProfileSchema, TaskStatusSchema, type SkillPackage } from '@team-synergy/contracts';
 import { canTransition } from '@team-synergy/domain';
-import { createHostedCodeAnalysisUseCases, createSystemAgentUseCases, ensurePlatformSkillReleases, ensureSystemAdmin, platformSkillReleaseRegistry } from '@team-synergy/application';
+import { createHostedCodeAnalysisUseCases, createMemoryExperienceUseCases, createSystemAgentUseCases, ensurePlatformSkillReleases, ensureSystemAdmin, platformSkillReleaseRegistry } from '@team-synergy/application';
 import { closeDb, openDb, databaseReady, resolveMigrationsFolder, type Db } from '@team-synergy/persistence';
 import { registerTaskRoutes } from './routes/tasks.js';
 import { registerDefectRoutes } from './routes/defects.js';
@@ -150,7 +150,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   registerAuthMiddleware(app, db, remoteMcpUrl ? isPublicConnectorRoute : undefined);
   if (remoteMcpUrl) {
     registerRemoteMcpOAuthRoutes(app, db, { resourceUrl: remoteMcpUrl });
-    registerRemoteMcp(app, db, remoteMcpUrl);
+    registerRemoteMcp(app, db, remoteMcpUrl, memoryEnabled);
   }
   registerAuthRoutes(app, db);
   registerAuditRoutes(app, db);
@@ -258,6 +258,12 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
         intervalMs: 500,
         run: () => processNextMemoryCapture(db),
         onError: () => app.log.warn('Memory capture worker unavailable'),
+      });
+      const experiences = createMemoryExperienceUseCases(db);
+      registerBackgroundLoop(app, {
+        intervalMs: 5000,
+        run: () => experiences.reconcileNext(),
+        onError: () => app.log.warn('Memory experience reconciliation unavailable'),
       });
     }
     if (memoryEngines && ownsDb) {

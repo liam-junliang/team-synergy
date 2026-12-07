@@ -3,13 +3,15 @@ import { useQuery } from '@tanstack/react-query';
 import { t, formatDateTime } from './i18n';
 import { useLocale } from './useLocale';
 import { PersonalMemoryWorkbench } from './PersonalMemoryWorkbench';
+import { ExperienceWorkbench } from './ExperienceWorkbench';
 import { ProjectMemorySummary } from './ProjectMemoryPanel';
 import { getMemoryCenter, memoryCenterKey, type MemoryCenterView } from './memoryCenterApi';
 import { agentWorkspacePath, requirementWorkspacePath } from './workspaceRouting';
 
-export type MemoryCenterTab = 'overview' | 'projects' | 'personal' | 'processing';
+export type MemoryCenterTab = 'overview' | 'projects' | 'personal' | 'experiences' | 'processing';
 const tabs: Array<{ id: MemoryCenterTab; label: string }> = [
-  { id: 'overview', label: '总览' }, { id: 'projects', label: '项目记忆' }, { id: 'personal', label: '个人记忆' }, { id: 'processing', label: '采集与处理' },
+  { id: 'overview', label: '总览' }, { id: 'projects', label: '项目记忆' }, { id: 'personal', label: '个人记忆' },
+  { id: 'experiences', label: '经验' }, { id: 'processing', label: '采集与处理' },
 ];
 const captureLabels = { pending: '等待整理', processing: '正在整理', completed: '处理完成', skipped: '未形成长期记忆',
   needs_clarification: '需要澄清', failed: '处理失败' } as const;
@@ -87,6 +89,7 @@ export function MemoryCenterWorkbench({ ownerCode, initialProject }: { ownerCode
     enabled: Boolean(project) && tab === 'projects', retry: false, refetchInterval: 10000 });
   const value = query.data?.ownerCode === ownerCode ? query.data : undefined;
   const selected = detail.data?.ownerCode === ownerCode && detail.data.selectedProject?.materials.projectCode === project ? detail.data.selectedProject : undefined;
+  const selectProject = value && <label className="flex flex-wrap items-center gap-3 text-sm text-slate-700"><span>{t('查看有权项目')}</span><select aria-label={t('查看有权项目')} value={project} onChange={event => setProject(event.target.value)} className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2"><option value="">{t('选择项目')}</option>{value.projects.map(item => <option key={item.code} value={item.code}>{item.name}</option>)}</select></label>;
   return <main className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-6 lg:p-8"><div className="mx-auto max-w-6xl space-y-4">
     <header className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-xs font-semibold text-cyan-700">{t('个人与项目空间')}</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">{t('记忆中心')}</h1>
       <p className="mt-1 text-sm leading-6 text-slate-500">{t('项目共享来源按权限可见，个人记忆与采集事件仅本人可见。')}</p></div>
@@ -94,8 +97,12 @@ export function MemoryCenterWorkbench({ ownerCode, initialProject }: { ownerCode
     <MemoryCenterTabs selected={tab} onSelect={setTab} disabled={privateBusy} />
     {tab === 'personal' ? <PersonalMemoryWorkbench ownerCode={ownerCode} initialProject={initialProject} embedded onBusyChange={setPrivateBusy} /> : query.isPending ? <p role="status" className={card}>{t('正在读取记忆中心…')}</p> : query.error || !value ?
       <div role="alert" className={card}><p className="text-sm text-rose-800">{t('记忆中心暂时无法读取，请重试。')}</p><button className="ui-context-action mt-3" onClick={() => void query.refetch()}>{t('重试')}</button></div> :
-      tab === 'overview' ? <MemoryCenterOverview value={value} onSelect={setTab} /> : tab === 'projects' ? <div className="space-y-4">
-        <label className="flex flex-wrap items-center gap-3 text-sm text-slate-700"><span>{t('查看有权项目')}</span><select aria-label={t('查看有权项目')} value={project} onChange={event => setProject(event.target.value)} className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2"><option value="">{t('选择项目')}</option>{value.projects.map(item => <option key={item.code} value={item.code}>{item.name}</option>)}</select></label>
+      tab === 'overview' ? <MemoryCenterOverview value={value} onSelect={setTab} /> : tab === 'experiences' ? <div className="space-y-4">
+        {selectProject}
+        {value.projects.some(item => item.code === project) ? <ExperienceWorkbench key={`${ownerCode}:${project}`} ownerCode={ownerCode} projectCode={project} writeEnabled={value.serviceEnabled} />
+          : <p className={card}>{t('选择一个有权项目查看经验。')}</p>}
+      </div> : tab === 'projects' ? <div className="space-y-4">
+        {selectProject}
         {!project ? <p className={card}>{t(value.projects.length ? '选择一个有权项目查看资料索引与共享来源。' : '当前没有可读取的项目。')}</p> : detail.isPending ? <p role="status" className={card}>{t('正在读取项目记忆…')}</p> : detail.error || !selected ? <p role="alert" className={card}>{t('所选项目不可读取，请核对当前权限。')}</p> : <>
           <ProjectMemorySummary value={selected.materials} expanded={projectExpanded} pending={detail.isFetching} onToggle={() => setProjectExpanded(expanded => !expanded)} onRefresh={() => void detail.refetch()} />
           <section aria-label={t('项目共享来源')} className={card}><h2 className="text-sm font-semibold text-slate-900">{t('项目共享来源')}</h2><p className="mt-2 text-xs leading-5 text-slate-500">{t('讨论记录不是团队决定，确认方案也不证明已实施。已落实事实须核对原始任务、测试或发布证据。')}</p>

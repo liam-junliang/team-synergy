@@ -3,11 +3,12 @@ import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { Command } from 'commander';
 import { DomainError } from '@team-synergy/domain';
-import { PublicCodeSchema } from '@team-synergy/contracts';
+import { memoryTurnGuidance, PublicCodeSchema } from '@team-synergy/contracts';
 import { createApiClient, type ApiResult } from './api-client.js';
 import { localDeviceFingerprint, readAuthConfig } from './auth-store.js';
 import { normalizeApiUrl } from './device-identity.js';
 import { identifyBoundProject } from './project-binding.js';
+import { experienceWriteFlags } from './agent-experience-options.js';
 
 export function valueOf<T>(result: ApiResult<T>): T {
   if (result.ok) return result.data;
@@ -75,7 +76,7 @@ export const projectRetrievalPolicy = [
   '严格保留来源的条件、例外与身份含义，不能添加未记载的禁止、保证或责任人。关键项目结论附实际返回的 sourceCitation/source，并标明标题和修订；objectCode 是管理编码，不是不可变出处。未读取正文时只按实际目录摘要或检索片段表达，不声称读过全文。',
   '项目问题的记忆 scope 明确选 project；个人偏好与项目共识分开。讨论、确认与实际落实分别说明，代码和运行结论需对应执行证据；个人偏好或旧授权不能授予本轮提交、推送、合并或分析权限。',
   '调用 search_memory 检索主题或概念时，若目标可能有同义表述、缩写或中英文对应词，可在 alternates 中提供 1 至 4 个改写词以提升零向量多路融合召回。',
-  '同一问题需要多步取证时，可用 turn.goal 开启服务端读取轮次，按剩余预算和证据缺口选择下一步。沿用同一项目和目的的最新 turn.receipt；依据充分时调用 finish_memory_read 传 sufficient，找不到必要依据时传 clarify 并说明缺口。context_receipt 用于原有读取方式，两种回执分别使用。',
+  memoryTurnGuidance,
 ] as const;
 
 function memoryGuidance(harness?: string) {
@@ -216,10 +217,12 @@ export function registerMemoryCommands(program: Command, print: (result: { ok: t
     .description('按不可变文档来源分页读取当前有效原文').action(async (source, opts) => {
       print({ ok: true, data: await readMemoryDocument(memoryContext(), { source, offset: opts.offset, limit: opts.limit, query: opts.query, occurrence: opts.occurrence }) });
     });
-  memory.command('mcp').description('启动项目记忆、资料和代码检索 MCP stdio 服务')
+  experienceWriteFlags(memory.command('mcp')).description('启动项目记忆、资料和代码检索 MCP stdio 服务')
     .option('--project <code>', '默认项目编号，不要求工作区绑定')
+    .option('--require-memory-turn', '记忆取证需要传顶层轮次参数')
+    .option('--memory-task-id <id>', '当前 MCP 进程仅服务一道题，由宿主续接回执')
     .option('--allow-personal-management', '额外开放本人记忆编辑/撤回；不扩大平台权限').action(async opts => {
-    try { await (await import('./memory-mcp.js')).serveMemoryMcp({ personalManagement: !!opts.allowPersonalManagement, projectCode: opts.project }); }
+    try { await (await import('./memory-mcp.js')).serveMemoryMcp({ ...opts, personalManagement: !!opts.allowPersonalManagement, projectCode: opts.project }); }
     catch (error) {
       process.stderr.write((error instanceof DomainError ? error.code + ' ' + error.message : 'memory_mcp_failed') + '\n');
       process.exitCode = 1;

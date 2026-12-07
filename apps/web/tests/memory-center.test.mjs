@@ -29,7 +29,7 @@ test('empty capture and model panels distinguish server receipt, unknown integra
   assert.match(renderToStaticMarkup(createElement(ui.MemoryModelPanel, { value: defaults })), /默认值/);
 });
 
-test('overview counts an index once and provides working navigation to all four views', () => {
+test('overview counts an index once and the tabs include the experiences view', () => {
   const targets = [];
   const tree = ui.MemoryCenterOverview({ value: view(), onSelect: tab => targets.push(tab) });
   const html = renderToStaticMarkup(tree);
@@ -38,7 +38,8 @@ test('overview counts an index once and provides working navigation to all four 
   assert.deepEqual(targets, ['projects', 'projects', 'personal', 'processing', 'processing']);
   const tabs = ui.MemoryCenterTabs({ selected: 'personal', onSelect: tab => targets.push(tab), disabled: true });
   const buttons = elements(tabs).filter(node => node.type === 'button');
-  assert.equal(buttons.length, 4); assert.equal(buttons.filter(node => node.props.disabled).length, 3);
+  assert.equal(buttons.length, 5); assert.equal(buttons.filter(node => node.props.disabled).length, 4);
+  assert.ok(buttons.some(node => node.props.children === '经验'));
 });
 
 test('actual workbench switches tabs to processing metadata while account cache isolation prevents another user exposure', () => {
@@ -76,6 +77,31 @@ test('actual workbench switches tabs to processing metadata while account cache 
     assert.doesNotMatch(foreign, /可见项目|officeace|>31<\/p>|DONE-123|RECEIPT-456/); assert.match(foreign, /正在读取记忆中心/);
     assert.notDeepEqual(api.memoryCenterKey('ALICE'), api.memoryCenterKey('BOB'));
     assert.notDeepEqual(personalApi.personalMemoryListKey('ALICE', 'all'), personalApi.personalMemoryListKey('BOB', 'all'));
+  } finally { client.clear(); }
+});
+
+test('switching projects remounts the experience workspace with a different edit boundary', () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  const value = view();
+  value.projects.push({ ...value.projects[0], code: 'PROJECT-B', name: '另一个项目' });
+  client.setQueryData(api.memoryCenterKey('ALICE'), value);
+  const keys = [];
+  let stage = 0;
+  function Probe() {
+    const tree = ui.MemoryCenterWorkbench({ ownerCode: 'ALICE' });
+    const nodes = elements(tree);
+    const nav = nodes.find(node => node.type === ui.MemoryCenterTabs);
+    if (stage === 0) { stage++; nav.props.onSelect('experiences'); return tree; }
+    const project = nodes.find(node => node.type === 'select' && node.props['aria-label'] === '查看有权项目');
+    if (stage === 1) { stage++; project.props.onChange({ target: { value: 'PROJECT-A' } }); return tree; }
+    const workspace = nodes.find(node => node.props.ownerCode === 'ALICE' && node.props.projectCode === project.props.value);
+    keys.push(workspace.key);
+    if (stage === 2) { stage++; project.props.onChange({ target: { value: 'PROJECT-B' } }); }
+    return tree;
+  }
+  try {
+    renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe)));
+    assert.deepEqual(keys, ['ALICE:PROJECT-A', 'ALICE:PROJECT-B']);
   } finally { client.clear(); }
 });
 

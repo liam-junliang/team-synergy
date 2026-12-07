@@ -2,24 +2,26 @@ import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
 import {
-  createCodeUnderstandingUseCases, createMemberUseCases, createPluginUseCases, createProjectMaterialQueryUseCases,
+  createCodeUnderstandingUseCases, createMemberUseCases, createMemoryExperienceUseCases, createPluginUseCases, createProjectMaterialQueryUseCases,
   createProjectUseCases, createProjectUseCasesProject, createPublicCode, createTaskService, createTaskWebDelivery,
   createTaskWebExecution, createTestingUseCases, createVerificationUseCases,
   findProjectByCode, findUserByCode, isProjectManager, resolveProjectAccess,
 } from '@team-synergy/application';
 import {
-  ArtifactKindSchema, CodeGraphQuerySchema, MemoryBriefInput, MemoryDocumentReadInput, MemoryReadTurnOptions, MemorySearchQuery, MemorySourcesInput,
-  type MemoryReadTurnActionType,
+  ArtifactKindSchema, CodeGraphQuerySchema, MemoryBriefInput, MemoryDocumentReadInput, MemoryReadTurnOptions, MemoryReadTurnToolOptions, MemorySearchQuery, MemorySourcesInput,
+  type ExperienceView, type MemoryReadTurnActionType,
+  ExperienceOutcomeInput, ExperienceProposeInput, ExperienceSearchInput,
   ProfileSchema, ProjectMaterialGlobInput, ProjectMaterialGrepInput, ProjectMaterialListInput,
   ProjectMaterialReadInput, PublicCodeSchema, TaskCancelExecutionCommandSchema, TaskFinishReviewCommandSchema,
   TaskSourceSchema, TaskStartReviewCommandSchema, TaskStatusSchema,
-  agentWorkspaceActions, agentWorkspaceInputSchema, agentWorkspaceRoleAllows, pluginHosts, pluginScopes,
+  agentWorkspaceActions, agentWorkspaceInputSchema, agentWorkspaceRoleAllows, normalizeMemoryReadTurnToolInput, pluginHosts, pluginScopes,
 } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
-import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
+import type { CheckExperienceWrite, RemoteMcpGrant } from './remote-mcp-authorization.js';
 import type { ExecuteWorkspaceAction } from './agent-workspace-actions.js';
 import { runMemoryReadTurn } from './memory-read-turn.js';
+import { runExperienceWrite } from './memory-experience-turn.js';
 import { fingerprintRemoteMcpTools, remoteMcpRelease } from './remote-mcp-release.js';
 import { RemoteMcpToolModuleSchema, SearchRemoteMcpToolsInput, searchRemoteMcpTools, type RemoteMcpToolModule } from './remote-mcp-tool-catalog.js';
 
@@ -135,7 +137,7 @@ function capability<S extends z.ZodType>(
 }
 
 export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcpRequest, webOrigin: string,
-  executeWorkspace?: ExecuteWorkspaceAction) {
+  executeWorkspace?: ExecuteWorkspaceAction, captureEnabled = false, checkExperienceWrite?: CheckExperienceWrite, requireTurn = false) {
   const accountScoped = grant.projectCode === null;
   const projectSelector = PublicCodeSchema.describe('目标项目编码，使用 list_projects 返回的 projectCode。');
   const webUrl = (projectCode: string, path: string) => new URL('/projects/' + projectCode + path, webOrigin).href;
@@ -154,6 +156,9 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
   const projectRegistry = createProjectUseCasesProject(db);
   const plugins = createPluginUseCases(db);
   const documents = createProjectMaterialQueryUseCases(db);
+  const materialReadInput = requireTurn ? z.strictObject({ sourceCitation: PublicCodeSchema,
+    offset: ProjectMaterialReadInput.shape.offset, limit: ProjectMaterialReadInput.shape.limit }) : ProjectMaterialReadInput;
+  const experiences = createMemoryExperienceUseCases(db);
   const code = createCodeUnderstandingUseCases(db);
   const testing = createTestingUseCases(db);
 
@@ -179,6 +184,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
     module: RemoteMcpToolModule, name: string, description: string, schema: S,
     action: (args: z.output<S>, actor: ProjectActor, allowTaskWrite: boolean) => Promise<unknown>,
     write?: { idempotentHint: boolean; destructiveHint?: boolean },
+    authorizeWrite?: (args: z.output<S>, projectRole: string) => boolean,
   ) {
     const scoped = schema.safeExtend({ projectCode: accountScoped ? projectSelector : projectSelector.optional() });
     return capability(module, name, description, scoped, async (input) => {
@@ -188,7 +194,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       const principal = await currentPrincipal();
       const { project, role } = await projectAccess(target, principal);
       const allowTaskWrite = grant.allowTaskWrite && role !== 'viewer';
-      if (write && !allowTaskWrite) {
+      if (write && !(authorizeWrite ? authorizeWrite(params as z.output<S>, role) : allowTaskWrite)) {
         throw new DomainError('project_forbidden', '当前项目权限不足，无法执行协作操作');
       }
       // The project parameter authorizes this call and never enters a downstream operation payload.
@@ -201,6 +207,22 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       throw new DomainError('connector_personal_memory_forbidden', '当前连接未授权读取个人记忆');
     }
     return request({ method: 'POST', url: '/projects/' + projectCode + '/memory/' + path, projectCode, payload }).then(dataOf);
+  }
+
+  function turnCapability<S extends z.ZodObject>(
+    module: RemoteMcpToolModule, name: string, description: string, schema: S,
+    action: (args: z.output<S>, actor: ProjectActor, turn: z.output<typeof MemoryReadTurnOptions> | undefined) => Promise<unknown>,
+    write?: { idempotentHint: boolean }, authorizeWrite?: (args: z.output<S>, projectRole: string) => boolean,
+  ) {
+    const input = !requireTurn ? schema.safeExtend(MemoryReadTurnToolOptions.shape)
+      : name === 'finish_memory_read' ? schema.safeExtend(MemoryReadTurnOptions.required({ receipt: true }).shape)
+      : schema.safeExtend(MemoryReadTurnOptions.shape);
+    const help = requireTurn ? description + ' 顶层 goal 必填，续步沿用最新 receipt。' : description;
+    return projectCapability(module, name, help, input, async (raw, actor) => {
+      const parsed = normalizeMemoryReadTurnToolInput(raw);
+      if (!parsed.ok) throw new DomainError('invalid_request', parsed.error);
+      return action(parsed.args as z.output<S>, actor, parsed.turn);
+    }, write, authorizeWrite ? (raw, role) => authorizeWrite(raw as z.output<S>, role) : undefined);
   }
 
   function readTurn(actor: ProjectActor, turn: z.output<typeof MemoryReadTurnOptions>, action: MemoryReadTurnActionType) {
@@ -265,6 +287,8 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
         userCode: principal.code, account: principal.account, displayName: principal.display_name,
         connectionScope: accountScoped ? 'account' : 'project',
         allowPersonalMemory: grant.allowPersonalMemory, allowTaskWrite: grant.allowTaskWrite,
+        allowPersonalExperienceWrite: grant.allowPersonalMemory && grant.allowPersonalExperienceWrite === true,
+        allowProjectExperienceWrite: grant.allowProjectExperienceWrite === true,
         allowPersonalPlugins: accountScoped && grant.allowPersonalPlugins === true,
         allowWorkspaceWrite: grant.allowWorkspaceWrite === true,
         connector: { ...remoteMcpRelease(), toolsetRevision, toolsetChanged },
@@ -276,6 +300,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       const { project, role } = await projectAccess(target, principal);
       return { ...identity, projectCode: project.code, projectName: project.name, projectSelection: accountScoped ? 'explicit' : 'connector',
         role, allowTaskWrite: grant.allowTaskWrite && role !== 'viewer', allowWorkspaceWrite: grant.allowWorkspaceWrite === true && role !== 'viewer',
+        allowProjectExperienceWrite: grant.allowProjectExperienceWrite === true && role !== 'viewer',
         canAssign: grant.allowTaskWrite && isProjectManager(role), projectUrl: webUrl(project.code, '/overview') };
     }),
     capability('projects', 'list_projects', '查找此连接可访问的项目，返回各项目的 projectCode 和协作权限。选定项目后，调用本连接的 search_tools 查找后续工作所需工具。',
@@ -340,35 +365,45 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       async (args, actor) => dataOf(await documents.glob({ ...actor, ...args }))),
     projectCapability('materials', 'grep_project_materials', '在项目资料正文检索关键字，得到版本、引用及命中行。默认字面匹配，多词择一需指定 regex。', ProjectMaterialGrepInput,
       async (args, actor) => dataOf(await documents.grep({ ...actor, ...args }))),
-    projectCapability('materials', 'read_project_material', '用来源 sourceCitation、虚拟路径或对象类型和编码读取原文。带 turn 时按 sourceCitation 和字符分页展开当前资料。', ProjectMaterialReadInput.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
-      async ({ turn, ...args }, actor) => {
+    turnCapability('materials', 'read_project_material', requireTurn
+      ? '按精确修订 sourceCitation 读取当前原文，用 offset、limit 按 UTF-16 字符分页。'
+      : '用来源、虚拟路径或对象读取原文。轮次中用 sourceCitation 和字符分页读取当前修订，传 goal 和最新 receipt。', materialReadInput,
+      async (args, actor, turn) => {
         if (!turn) return dataOf(await documents.read({ ...actor, ...args }));
-        if (!args.sourceCitation || args.startLine !== undefined || args.endLine !== undefined) {
+        if (!args.sourceCitation || ('startLine' in args && args.startLine !== undefined) || ('endLine' in args && args.endLine !== undefined)) {
           throw new DomainError('invalid_request', '轮次中请提供来源修订编码，按字符位置分页。');
         }
         return readTurn(actor, turn, { kind: 'material', source: args.sourceCitation, offset: args.offset, limit: args.limit });
       }),
-    projectCapability('memory', 'search_memory', '按问题检索项目讨论、决定和资料。默认项目，个人偏好需连接授权。带 turn 时须明确 scope；首次传 goal，后续传 receipt。', MemorySearchQuery.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
-      async ({ turn, ...args }, actor) => {
-        if (turn && !args.scope) throw new DomainError('invalid_request', '轮次中请明确检索范围 scope。');
+    turnCapability('memory', 'search_memory', '检索项目讨论、决定和资料。开始轮次时传 goal 和 scope，继续时再传 receipt。查本人格式偏好用 scope=personal。',
+      requireTurn ? MemorySearchQuery.safeExtend({ scope: MemoryBriefInput.shape.scope }) : MemorySearchQuery,
+      async (args, actor, turn) => {
+        if (turn && !args.scope) throw new DomainError('invalid_request', '轮次检索须传 scope。查项目用 project，查本人偏好用 personal。');
         const scope = args.scope ?? 'project';
         return turn ? readTurn(actor, turn, { ...args, kind: 'search', scope }) : memory(actor.projectCode, scope, 'search', { ...args, scope });
       }),
-    projectCapability('memory', 'read_memory_brief', '查近期讨论、已确认决定与资料引用。个人偏好需单独授权，传 turn 可开始或延续读取轮次。', MemoryBriefInput.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
-      async ({ turn, ...args }, actor) => turn ? readTurn(actor, turn, { kind: 'brief', scope: args.scope }) : memory(actor.projectCode, args.scope, 'brief', args)),
-    projectCapability('memory', 'read_memory_sources', '按来源编码查原件，默认项目。带 turn 时须明确与检索一致的 scope，每步核验一个来源。', MemorySourcesInput.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
-      async ({ turn, ...args }, actor) => {
-        if (turn && !args.scope) throw new DomainError('invalid_request', '轮次中请明确回读来源范围 scope。');
+    turnCapability('memory', 'read_memory_brief', '查项目近况用 scope=project。查本人格式偏好用 scope=personal 和 goal=format。继续轮次时带上 goal 和最新 receipt。', MemoryBriefInput,
+      async (args, actor, turn) => turn ? readTurn(actor, turn, { kind: 'brief', scope: args.scope }) : memory(actor.projectCode, args.scope, 'brief', args)),
+    turnCapability('memory', 'read_memory_sources', '按来源编码查原件。轮次中传 goal、与检索一致的 scope、最新 receipt，每步核验一个来源，项目资料会直接展开正文首页。',
+      requireTurn ? MemorySourcesInput.safeExtend({ scope: MemoryBriefInput.shape.scope, sources: z.array(PublicCodeSchema).length(1) }) : MemorySourcesInput,
+      async (args, actor, turn) => {
+        if (turn && !args.scope) throw new DomainError('invalid_request', '来源回读须传与检索一致的 scope，取值为 project 或 personal。');
         const scope = args.scope ?? 'project';
         if (!turn) return memory(actor.projectCode, scope, 'sources', { ...args, scope });
         if (args.sources.length !== 1 || !args.sources[0]) throw new DomainError('invalid_request', '轮次中每步核验一个明确来源。');
         return readTurn(actor, turn, { kind: 'source', source: args.sources[0], scope });
       }),
-    projectCapability('memory', 'finish_memory_read', '证据充分或需要向用户澄清时结束读取轮次。', z.strictObject({
-      turn: MemoryReadTurnOptions.required({ receipt: true }), reason: z.enum(['sufficient', 'clarify']),
-    }), async ({ turn, reason }, actor) => readTurn(actor, turn, { kind: 'finish', reason })),
-    projectCapability('memory', 'read_memory_document', '阅读记忆引用的项目文档修订，可按位置或关键词分页。', MemoryDocumentReadInput,
-      async (args, actor) => memory(actor.projectCode, 'project', 'documents/read', args)),
+    turnCapability('memory', 'finish_memory_read', '用原 goal 和最新 receipt 结束读取轮次。证据充分用 sufficient，需澄清用 clarify。', z.strictObject({
+      reason: z.enum(['sufficient', 'clarify']),
+    }), async ({ reason }, actor, turn) => {
+      if (!turn?.receipt) throw new DomainError('invalid_request', '结束轮次请传同一轮的 goal 和最新 receipt。');
+      return readTurn(actor, turn, { kind: 'finish', reason });
+    }),
+    ...(requireTurn ? [] : [projectCapability('memory', 'read_memory_document', '阅读记忆引用的项目文档修订，可按位置或关键词分页。', MemoryDocumentReadInput,
+      async (args, actor) => memory(actor.projectCode, 'project', 'documents/read', args))]),
+    turnCapability('memory', 'recall_experiences', '按系统、版本和现象查询适用经验。查本人经验用 scope=personal。继续轮次时传 goal 和最新 receipt。', ExperienceSearchInput.safeExtend({
+      scope: grant.allowPersonalMemory ? z.enum(['personal', 'project']) : z.literal('project'),
+    }), async (args, actor, turn) => turn ? readTurn(actor, turn, { kind: 'experiences', ...args }) : experiences.search({ ...args, ...actor })),
     projectCapability('code', 'read_code_catalog', '查当前项目的仓库、已发布分析和代码视图。项目角色决定可用的分析结果。', empty,
       async (_, actor) => dataOf(await code.context(actor))),
     projectCapability('code', 'query_code_graph', '在固定版本的 UA 或 CodeGraph 查询符号、依赖和源代码证据。先用 read_code_catalog 定位范围。', CodeGraphQuerySchema,
@@ -497,19 +532,46 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
         return { code, counts, task_code, projectCode: actor.projectCode, url: webUrl(actor.projectCode, '/testing?tab=executions&item=' + code) };
       }, { idempotentHint: false }),
   ] : [];
+  const personalExperience = grant.allowPersonalExperienceWrite === true && grant.allowPersonalMemory;
+  const projectExperience = grant.allowProjectExperienceWrite === true;
+  const writeScope = personalExperience && projectExperience ? z.enum(['personal', 'project']) : z.literal(personalExperience ? 'personal' : 'project');
+  const mayWriteExperience = (args: { scope: 'personal' | 'project' }, role: string) =>
+    args.scope === 'personal' ? personalExperience : projectExperience && role !== 'viewer';
+  function writeExperience(actor: ProjectActor, scope: 'personal' | 'project', operation: 'propose' | 'outcome',
+    turn: z.output<typeof MemoryReadTurnOptions> | undefined, execute: (tx: Db) => Promise<ExperienceView>) {
+    if (!checkExperienceWrite) throw new DomainError('connector_experience_write_forbidden', '经验写入需要有效的连接授权。');
+    return db.transaction(async tx => {
+      await checkExperienceWrite(tx, actor, scope);
+      return runExperienceWrite(tx as unknown as Db, actor, `mcp:${grant.connectionCode}`, grant.allowPersonalMemory, turn, operation, scope, execute);
+    });
+  }
+  const experienceWrites = captureEnabled && (personalExperience || projectExperience) ? [
+    turnCapability('memory', 'propose_experience', '记录有原始证据和适用条件的候选经验。重试用原 eventId，纳入读取轮次时传 goal 和最新 receipt。',
+      ExperienceProposeInput.safeExtend({ scope: writeScope }),
+      (args, actor, turn) => writeExperience(actor, args.scope, 'propose', turn,
+        tx => createMemoryExperienceUseCases(tx).propose({ ...args, ...actor })),
+      { idempotentHint: true }, mayWriteExperience),
+    turnCapability('memory', 'record_experience_outcome', '附原始证据和所见修订号记录支持或反证。纳入读取轮次时传 goal 和最新 receipt。',
+      ExperienceOutcomeInput.safeExtend({ scope: writeScope }),
+      (args, actor, turn) => writeExperience(actor, args.scope, 'outcome', turn,
+        tx => createMemoryExperienceUseCases(tx).record({ ...args, ...actor })),
+      { idempotentHint: true }, mayWriteExperience),
+  ] : [];
   const search = capability('projects', 'search_tools',
     '选用 TeamSynergy 工具时先调用这一入口。空参数看模块简介，可按 module 和中英文 query 查找工具；提供 projectCode 可按该项目当前角色筛选。返回工具名后直接调用相应工具。',
     SearchRemoteMcpToolsInput, async (input): Promise<ReturnType<typeof searchRemoteMcpTools>> => {
       let visibleWrites = write;
+      let visibleExperienceWrites = experienceWrites;
       let visibleWorkspace = workspace;
       const target = input.projectCode ?? grant.projectCode;
       if (target) {
         const { role } = await projectAccess(target, await currentPrincipal());
         visibleWrites = role === 'viewer' ? [] : write.filter(tool => !managerTaskTools.has(tool.name) || isProjectManager(role));
+        if (role === 'viewer' && !personalExperience) visibleExperienceWrites = [];
         visibleWorkspace = workspace.filter(({ action }) => action.scope === 'account' || agentWorkspaceRoleAllows(action, role));
       }
-      return searchRemoteMcpTools([search, ...read, ...visibleWrites, ...visibleWorkspace.map(({ tool }) => tool)], input);
+      return searchRemoteMcpTools([search, ...read, ...visibleWrites, ...visibleExperienceWrites, ...visibleWorkspace.map(({ tool }) => tool)], input);
     });
-  const tools = [search, ...read, ...write, ...workspace.map(({ tool }) => tool)];
+  const tools = [search, ...read, ...write, ...experienceWrites, ...workspace.map(({ tool }) => tool)];
   return tools;
 }

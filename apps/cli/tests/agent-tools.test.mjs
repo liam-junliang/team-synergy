@@ -30,7 +30,7 @@ async function fixture(t) {
       }
       res.end(JSON.stringify({ ok: true, data: personal })); return;
     }
-    const data = override ?? (oversized ? { body: 'x'.repeat(129000) } : {
+    const data = typeof override === 'function' ? override(body) : override ?? (oversized ? { body: 'x'.repeat(129000) } : {
       sourceCitation: source, current: true, state: 'documented', version: { revision: 2, revisionCode: source },
       body: url.pathname.endsWith('/read') ? '方案已确认，实际落实需看运行证据。' : undefined,
       ...(url.pathname.includes('/materials/') ? { input: body } : { query: Object.fromEntries(url.searchParams) }),
@@ -59,9 +59,9 @@ function workspaceClient(t, api, projectCode) {
     const closing = once(child, 'close'); child.stdin.end(input); const [code] = await closing;
     return { code, out, err, json: () => JSON.parse(out) };
   }
-  async function mcp(frames, flags = []) {
+  async function mcp(frames, flags = [], env = {}) {
     const result = await command(['mcp', ...flags], [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }, ...frames]
-      .map(frame => JSON.stringify({ jsonrpc: '2.0', ...frame })).join('\n') + '\n');
+      .map(frame => JSON.stringify({ jsonrpc: '2.0', ...frame })).join('\n') + '\n', env);
     assert.equal(result.code, 0, result.err); return result.out.trim().split('\n').map(x => JSON.parse(x));
   }
   const tool = (name, args, flags = []) => command(['tools', 'call', name, '--input', JSON.stringify(args), ...flags]);
@@ -88,6 +88,7 @@ test('CLI retains the stdio schemas and adds the shared HTTP workspace tools', a
   for (const name of turns) {
     const tool = cliTools.find(tool => tool.name === name);
     assert.deepEqual(tool.inputSchema.properties.turn.required, name === 'finish_memory_read' ? ['goal', 'receipt'] : ['goal']);
+    for (const field of ['goal', 'receipt', 'gap']) assert.ok(tool.inputSchema.properties[field], `${name}.${field}`);
   }
   const managed = (await f.command(['tools', 'list', '--allow-personal-management'])).json().data;
   assert.deepEqual(managed.filter(tool => !workspaceNames.has(tool.name)),
@@ -115,6 +116,7 @@ test('standalone tool calls and stdio forward the same server-owned turn protoco
   for (const [index, [name, args, action]] of steps.entries()) {
     const gap = index === steps.length - 1 ? '缺少上线记录' : undefined;
     const turn = { goal, ...(receipt ? { receipt } : {}), ...(gap ? { gap } : {}) };
+    const input = { ...args, ...(index % 2 === 0 ? turn : { turn }) };
     const expected = { receipt: `opaque-server-token-${index}`, status: gap ? 'clarify' : 'continue',
       evidence: gap ? [] : [{ source, kind: 'documented', data: { text: '项目原文' } }],
       remaining: { calls: steps.length - index - 1, chars: 800, expiresAt: '2026-12-07T00:10:00Z' },
@@ -122,11 +124,11 @@ test('standalone tool calls and stdio forward the same server-owned turn protoco
     f.override(expected);
     let result;
     if (index % 2 === 0) {
-      const command = await f.tool(name, { ...args, turn });
+      const command = await f.tool(name, input);
       assert.equal(command.code, 0, command.out + command.err);
       result = command.json().data;
     } else {
-      const [, frame] = await f.mcp([{ id: 2, method: 'tools/call', params: { name, arguments: { ...args, turn } } }]);
+      const [, frame] = await f.mcp([{ id: 2, method: 'tools/call', params: { name, arguments: input } }]);
       assert.ok(frame.result && !frame.result.isError, JSON.stringify(frame));
       result = frame.result;
     }
@@ -145,14 +147,186 @@ test('standalone tool calls and stdio forward the same server-owned turn protoco
     ['read_project_material', { path: 'project/example.md', turn: { goal, receipt } }],
     ['read_project_material', { sourceCitation: source, startLine: 2, turn: { goal, receipt } }],
     ['finish_memory_read', { reason: 'sufficient', turn: { goal } }],
+    ['finish_memory_read', { reason: 'sufficient', goal }],
+    ['search_memory', { ...first, receipt }],
+    ['search_memory', { ...first, goal, turn: { goal, receipt } }],
   ];
   const frames = await f.mcp(invalid.map(([name, args], i) => ({ id: i + 2, method: 'tools/call', params: { name, arguments: args } })));
   assert.ok(frames.slice(1).every(frame => frame.error?.code === -32602));
+  assert.match(frames.at(-1).error.message, /不能同时使用/);
   assert.equal(f.requests.length, count, 'invalid calls are rejected before contacting the server');
   const cli = await f.tool('finish_memory_read', { reason: 'sufficient', turn: { goal } });
   assert.notEqual(cli.code, 0);
   assert.match(cli.out + cli.err, /agent_invalid_input/);
   assert.equal(f.requests.length, count);
+});
+
+test('legacy source reads honor an explicit scope and keep an omitted scope compatible', async t => {
+  const f = await fixture(t);
+  const row = { source, scope: 'personal', state: 'preference', text: '格式先写验证' };
+  f.override([row]);
+  const personal = await f.tool('read_memory_source', { source, scope: 'personal' });
+  assert.equal(personal.code, 0, personal.out + personal.err);
+  assert.deepEqual(JSON.parse(personal.json().data.content[0].text), [row]);
+  const unscoped = await f.tool('read_memory_source', { source });
+  assert.equal(unscoped.code, 0, unscoped.out + unscoped.err);
+  assert.deepEqual(JSON.parse(unscoped.json().data.content[0].text), [row]);
+  const [, foreign] = await f.mcp([{ id: 2, method: 'tools/call', params: { name: 'read_memory_source', arguments: { source, scope: 'project' } } }]);
+  assert.equal(foreign.result.isError, true);
+  assert.match(foreign.result.content[0].text, /memory_invalid_sources/);
+  assert.doesNotMatch(JSON.stringify(foreign), /格式先写验证/);
+  assert.deepEqual(f.requests.map(request => request.body), [{ sources: [source], scope: 'personal' }, { sources: [source] }, { sources: [source], scope: 'project' }]);
+});
+
+test('strict agent connections publish only the scoped turn protocol and reject legacy tool and resource paths', async t => {
+  const f = await fixture(t);
+  const env = { TSP_MEMORY_REQUIRE_TURN: '1' };
+  const hidden = ['read_memory_document', 'list_personal_memories', 'read_personal_memory'];
+  const writes = ['propose_experience', 'record_experience_outcome'];
+  const read = ['search_memory', 'read_memory_brief', 'read_memory_source', 'read_project_material', 'recall_experiences', 'finish_memory_read'];
+  const flag = '--allow-project-experience-write';
+  const goal = 'diagnosis', receipt = 'strict-fixture-receipt';
+  const proposal = { scope: 'project', eventId: 'strict', conditions: { system: 'runner', version: '1', symptom: 'timeout' },
+    recommendation: 'retry', observation: 'timed out', evidence: [{ kind: 'memory', quote: 'timed out', source }] };
+  const frames = await f.mcp([
+    { id: 2, method: 'tools/list' },
+    { id: 3, method: 'resources/list' },
+    { id: 4, method: 'resources/read', params: { uri: 'tsp-memory://personal/preferences' } },
+    ...hidden.map((name, index) => ({ id: index + 5, method: 'tools/call', params: { name, arguments: {} } })),
+    { id: 8, method: 'tools/call', params: { name: 'search_memory', arguments: { query: 'retry', scope: 'project' } } },
+    { id: 9, method: 'tools/call', params: { name: 'read_memory_brief', arguments: { scope: 'personal', turn: { goal } } } },
+    { id: 10, method: 'tools/call', params: { name: 'finish_memory_read', arguments: { goal, reason: 'sufficient' } } },
+    { id: 11, method: 'tools/call', params: { name: 'propose_experience', arguments: proposal } },
+  ], [flag], env);
+  const [initialize, list, resources, blocked] = frames;
+  assert.match(initialize.result.instructions, /启用了必填轮次/);
+  assert.doesNotMatch(initialize.result.instructions, /list_personal_memories|read_personal_memory/);
+  assert.equal(initialize.result.capabilities.resources, undefined);
+  assert.deepEqual(resources.result.resources, []);
+  assert.equal(blocked.error.code, -32002);
+  assert.ok(frames.slice(4).every(frame => frame.error?.code === -32602));
+  assert.equal(f.requests.length, 0);
+  const cliTools = (await f.command(['tools', 'list', flag], '', env)).json().data;
+  const tools = list.result.tools;
+  assert.deepEqual(cliTools.filter(tool => tools.some(item => item.name === tool.name)), tools);
+  assert.ok(hidden.every(name => !tools.some(tool => tool.name === name)));
+  for (const name of [...read, ...writes]) {
+    const schema = tools.find(tool => tool.name === name).inputSchema;
+    assert.ok(schema.required.includes('goal'), name);
+    assert.ok(!schema.properties.turn && !schema.properties.context_receipt, name);
+  }
+  assert.ok(tools.find(tool => tool.name === 'finish_memory_read').inputSchema.required.includes('receipt'));
+  assert.ok(tools.find(tool => tool.name === 'read_project_material').inputSchema.required.includes('sourceCitation'));
+  assert.ok(tools.some(tool => tool.name === 'grep_project_materials'));
+  f.override({ receipt, status: 'continue', evidence: [] });
+  const done = await f.command(['tools', 'call', 'read_memory_brief', '--input', JSON.stringify({ goal, scope: 'personal' })], '', env);
+  assert.equal(done.code, 0, done.out + done.err);
+  const written = await f.command(['tools', 'call', 'propose_experience', flag, '--input', JSON.stringify({ ...proposal, goal, receipt })], '', env);
+  assert.equal(written.code, 0, written.out + written.err);
+  const [, finish] = await f.mcp([{ id: 2, method: 'tools/call', params: { name: 'finish_memory_read', arguments: { goal, receipt, reason: 'sufficient' } } }], ['--require-memory-turn']);
+  assert.ok(finish.result && !finish.result.isError);
+  assert.deepEqual(f.requests.map(item => item.body), [
+    { goal, action: { kind: 'brief', scope: 'personal' } },
+    { ...proposal, turn: { goal, receipt } },
+    { goal, receipt, action: { kind: 'finish', reason: 'sufficient' } },
+  ]);
+});
+
+test('a task-bound stdio process owns one receipt chain and closes it without exporting a reusable task token', async t => {
+  const f = await fixture(t);
+  const goal = 'diagnosis';
+  const selectedTask = 'task-fixture-1';
+  const tokenAt = index => `task-server-receipt-${index}`;
+  f.override(body => ({ receipt: tokenAt(f.requests.length), status: body.action?.kind === 'finish'
+    ? body.action.reason === 'clarify' ? 'clarify' : 'finished' : 'continue', evidence: [] }));
+  const call = (id, name, args) => ({ id, method: 'tools/call', params: { name, arguments: args } });
+  const proposal = { scope: 'project', eventId: 'task-experience', conditions: { system: 'runner', version: '1', symptom: 'timeout' },
+    recommendation: 'retry', observation: 'timed out', evidence: [{ kind: 'memory', quote: 'timed out', source }] };
+  const [, list, notStarted, first, changedGoal, changedProject, wrongReceipt, expanded, wrote, ended, reopened] = await f.mcp([
+    { id: 2, method: 'tools/list' },
+    call(3, 'finish_memory_read', { goal, reason: 'sufficient' }),
+    call(4, 'search_memory', { goal, scope: 'project', query: 'timeout' }),
+    call(5, 'read_memory_brief', { goal: 'context', scope: 'project' }),
+    call(6, 'read_memory_brief', { goal, scope: 'project', projectCode: source }),
+    call(7, 'read_memory_brief', { goal, scope: 'project', receipt: 'an-unrelated-receipt' }),
+    call(8, 'read_memory_source', { goal, scope: 'project', source }),
+    call(9, 'propose_experience', { ...proposal, goal }),
+    call(10, 'finish_memory_read', { goal, reason: 'sufficient' }),
+    call(11, 'read_memory_brief', { goal, scope: 'personal' }),
+  ], ['--require-memory-turn', '--memory-task-id', selectedTask, '--allow-project-experience-write']);
+  const finish = list.result.tools.find(item => item.name === 'finish_memory_read').inputSchema;
+  assert.deepEqual(finish.required.sort(), ['goal', 'reason']);
+  assert.ok(!Object.hasOwn(finish.properties, 'receipt'));
+  for (const [frame, code] of [[notStarted, 'memory_task_not_started'], [changedGoal, 'memory_task_context_mismatch'],
+    [changedProject, 'memory_task_context_mismatch'], [wrongReceipt, 'memory_task_receipt_mismatch'], [reopened, 'memory_task_closed']]) {
+    assert.equal(frame.result?.isError, true, JSON.stringify(frame));
+    assert.match(frame.result.content[0].text, new RegExp(code));
+  }
+  for (const frame of [first, expanded, wrote, ended]) {
+    const result = JSON.parse(frame.result.content[0].text);
+    assert.equal(result.receiptManagedByHost, true);
+    assert.ok(!Object.hasOwn(result, 'receipt'));
+  }
+  assert.deepEqual(f.requests.map(request => request.body), [
+    { goal, action: { kind: 'search', scope: 'project', query: 'timeout' } },
+    { goal, receipt: tokenAt(1), action: { kind: 'source', scope: 'project', source } },
+    { ...proposal, turn: { goal, receipt: tokenAt(2) } },
+    { goal, receipt: tokenAt(3), action: { kind: 'finish', reason: 'sufficient' } },
+  ]);
+
+  const [, other] = await f.mcp([call(2, 'read_memory_brief', { goal, scope: 'personal' })], [],
+    { TSP_MEMORY_REQUIRE_TURN: '1', TSP_MEMORY_TASK_ID: selectedTask });
+  assert.ok(other.result && !other.result.isError);
+  assert.deepEqual(f.requests[4].body, { goal, action: { kind: 'brief', scope: 'personal' } });
+  assert.equal(f.requests[5].body.receipt, tokenAt(5));
+  assert.deepEqual(f.requests[5].body.action, { kind: 'finish', reason: 'clarify' });
+  assert.equal(f.requests.length, 6);
+  assert.doesNotMatch(JSON.stringify(f.requests), new RegExp(selectedTask));
+});
+
+test('experience writes require the corresponding CLI or stdio opt-in, including inside a read turn', async t => {
+  const f = await fixture(t);
+  const personal = '--allow-personal-experience-write', shared = '--allow-project-experience-write';
+  const proposer = 'propose_experience', outcome = 'record_experience_outcome', recall = 'recall_experiences';
+  const turn = { goal: 'diagnosis', receipt: 'read-turn-fixture-receipt' };
+  const conditions = { system: 'agent', version: '1.2', symptom: 'retry timeout' };
+  const evidence = [{ kind: 'memory', source, quote: 'retry timed out' }];
+  const proposal = { scope: 'project', eventId: 'proposal-1', conditions, recommendation: 'check elapsed time', observation: 'retry timed out', evidence };
+  const result = { scope: 'personal', eventId: 'result-1', experience: run, expectedRevision: 1, outcome: 'support', observation: 'retry timed out again', evidence, turn };
+  const defaultTools = (await f.command(['tools', 'list'])).json().data;
+  assert.ok(defaultTools.some(tool => tool.name === recall && tool.annotations.readOnlyHint));
+  assert.ok(defaultTools.every(tool => ![proposer, outcome].includes(tool.name)));
+  const scoped = (await f.command(['tools', 'list', shared])).json().data;
+  const [, listing] = await f.mcp([{ id: 2, method: 'tools/list' }], [personal]);
+  for (const name of [proposer, outcome]) {
+    assert.deepEqual(scoped.find(tool => tool.name === name).inputSchema.properties.scope.enum, ['project']);
+    assert.deepEqual(listing.result.tools.find(tool => tool.name === name).inputSchema.properties.scope.enum, ['personal']);
+  }
+  assert.notEqual((await f.tool(proposer, proposal)).code, 0);
+  assert.notEqual((await f.tool(proposer, { ...proposal, allowProjectExperienceWrite: true })).code, 0);
+  assert.notEqual((await f.tool(proposer, { ...proposal, allowPersonalExperienceWrite: true }, [shared])).code, 0);
+  assert.notEqual((await f.tool(proposer, proposal, [personal])).code, 0);
+  const mixed = await f.tool(proposer, { ...proposal, goal: turn.goal, turn }, [shared]);
+  assert.notEqual(mixed.code, 0);
+  assert.match(mixed.out + mixed.err, /不能同时使用/);
+  assert.notEqual((await f.command(['mcp', '--read-only', shared])).code, 0);
+  const [, blocked] = await f.mcp([{ id: 2, method: 'tools/call', params: { name: outcome, arguments: result } }], [shared]);
+  assert.equal(blocked.error?.code, -32602);
+  assert.deepEqual(f.requests, []);
+  const proposed = await f.tool(proposer, proposal, [shared]);
+  assert.equal(proposed.code, 0, proposed.err + proposed.out);
+  const { turn: _nested, ...resultFields } = result;
+  const [, recorded] = await f.mcp([{ id: 2, method: 'tools/call', params: { name: outcome, arguments: { ...resultFields, ...turn } } }], [personal]);
+  assert.ok(recorded.result && !recorded.result.isError, JSON.stringify(recorded));
+  const search = { scope: 'project', conditions, query: 'retry' };
+  assert.equal((await f.tool(recall, search)).code, 0);
+  assert.equal((await f.tool(recall, { ...search, turn })).code, 0);
+  assert.deepEqual(f.requests.map(({ method, path, body }) => [method, path, body]), [
+    ['POST', `/projects/${project}/memory/experiences/propose`, proposal],
+    ['POST', `/projects/${project}/memory/experiences/outcome`, result],
+    ['POST', `/projects/${project}/memory/experiences/search`, search],
+    ['POST', `/projects/${project}/memory/read-turn`, { ...turn, action: { kind: 'experiences', ...search } }],
+  ]);
 });
 
 test('hosted analysis CLI tools and MCP use the same project API and keep mutations separate from personal governance', async t => {
@@ -251,6 +425,25 @@ test('CLI and stdio resume a PostgreSQL read turn across independent processes',
   assert.equal(legacy.code, 0, legacy.out + legacy.err);
   assert.ok(JSON.parse(legacy.json().data.content[1].text).context_receipt);
   assert.deepEqual(await db.select().from(schema.memoryReadTurns), rows);
+
+  const call = (id, name, args) => ({ id, method: 'tools/call', params: { name, arguments: args } });
+  const [, lookup, expand, close] = await f.mcp([
+    call(2, 'search_memory', { goal, scope: 'project', query: title }),
+    call(3, 'read_memory_source', { goal, scope: 'project', source: revision.code }),
+    call(4, 'finish_memory_read', { goal, reason: 'sufficient' }),
+  ], ['--require-memory-turn', '--memory-task-id', 'one-diagnosis']);
+  const output = [lookup, expand, close].map(response => {
+    assert.ok(response.result && !response.result.isError, JSON.stringify(response));
+    return JSON.parse(response.result.content[0].text);
+  });
+  assert.ok(output.every(result => result.receiptManagedByHost && result.receipt === undefined));
+  assert.ok(output[0].evidence.some(item => item.source === revision.code && item.kind === 'navigation'));
+  assert.ok(output[1].evidence.some(item => item.kind === 'documented' && item.data.text === body));
+  assert.ok(output[1].expanded.includes(revision.code));
+  assert.equal(output[2].status, 'finished');
+  const allTurns = await db.select().from(schema.memoryReadTurns);
+  assert.equal(allTurns.length, rows.length + 1);
+  assert.ok(allTurns.every(turn => turn.status === 'finished'));
 });
 
 test('CLI and stdio MCP read the same skill directory and Unicode pages from the real project API', {

@@ -14,7 +14,7 @@ test('customer inventory catalog reviews every schema table exactly once', () =>
   const names = TENANT_INVENTORY_CATALOG.flatMap(group => group.tables.split(' '));
   assert.equal(new Set(names).size, names.length);
   assert.deepEqual(names.sort(), Object.values(schema).map(table => getTableConfig(table).name).sort());
-  assert.equal(names.length, 102);
+  assert.equal(names.length, 106);
 });
 
 test('Web task workflow inventory preserves counts and detects mismatched task relations', { skip: !baseUrl }, async () => {
@@ -82,7 +82,7 @@ test('inventory is pending, complete as a metadata read and never exposes privat
     const before = await q('select (select count(*) from audit_events)::int as audits,(select count(*) from command_receipts)::int as receipts');
     const report = await planTenantMapping(db);
     assert.equal(report.status,'pending'); assert.equal(report.read_complete,true); assert.equal(report.ready_for_backfill,false); assert.equal(report.ownership_complete,false); assert.equal(report.tenant_id,null);
-    assert.equal(report.inventory.length,102);
+    assert.equal(report.inventory.length,106);
     assert.equal(report.teams.length,3); // Historical migration also retains its empty default team.
     assert.equal(report.projects.length,2);
     assert.equal(report.projects.find(p=>p.project_code===original.code).external_members,1);
@@ -243,6 +243,10 @@ test('Connector inventory counts private grants and OAuth state without exportin
       [owner.id, privateFields.clientName, privateFields.accountBearerHash]);
     await query('INSERT INTO remote_mcp_oauth_requests(id,client_id,resource_uri,redirect_uri,state,challenge,browser_session_code,principal_id,project_id,requested_task_write,requested_personal_memory,code_hash,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,false,$10,now())',
       [secret, privateFields.clientId, remoteResource, privateFields.callback, privateFields.state, privateFields.challenge, privateFields.browserSessionCode, owner.id, project.id, privateFields.codeHash]);
+    assert.deepEqual(await query('SELECT allow_personal_experience_write,allow_project_experience_write FROM remote_mcp_grants WHERE id=$1', [grant.id]),
+      { allow_personal_experience_write: false, allow_project_experience_write: false });
+    assert.deepEqual(await query('SELECT requested_personal_experience_write,requested_project_experience_write,allow_personal_experience_write,allow_project_experience_write FROM remote_mcp_oauth_requests WHERE id=$1', [secret]),
+      { requested_personal_experience_write: false, requested_project_experience_write: false, allow_personal_experience_write: false, allow_project_experience_write: false });
     await query('INSERT INTO remote_mcp_oauth_refresh_tokens(token_hash,grant_id) VALUES ($1,$2)', [privateFields.refreshHash, grant.id]);
     await query("INSERT INTO audit_events(timestamp,principal_id,action,entity_type,entity_id,payload,base_snapshot) VALUES ($1,$2,'remote_mcp.connection_created','remote_mcp_connection',$3,$4,0)",
       [time, owner.id, grant.id, secret]);

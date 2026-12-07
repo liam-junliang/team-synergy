@@ -381,6 +381,21 @@ test('one-click OpenCode connection is interactive, idempotent and preserves unr
   assert.ok(f.requests.every(request => request.method === 'GET'));
 });
 
+test('one-click OpenCode connection persists the strict memory option for the host process', async t => {
+  const f = await fixture(t, { bound: projectA });
+  const home = path.join(f.account, 'opencode-strict-fixture');
+  mkdirSync(home);
+  const command = await f.command(['agent', 'connect', '--harness', 'opencode', '--host-home', home, '--project', projectA, '--require-memory-turn']);
+  assert.equal(command.code, 0, command.out || command.err);
+  const config = JSON.parse(readFileSync(path.join(home, 'opencode.json'), 'utf8'));
+  const flags = config.mcp.team_synergy_local.command;
+  assert.deepEqual(flags.slice(-5), ['mcp', '--project', projectA, '--lock-project', '--require-memory-turn']);
+  const client = await f.mcp(flags.slice(3));
+  const tools = (await client.rpc('tools/list')).result.tools;
+  assert.ok(!tools.some(tool => tool.name === 'list_personal_memories'));
+  assert.ok(tools.find(tool => tool.name === 'search_memory').inputSchema.required.includes('goal'));
+});
+
 test('one-click capture rejects a conflicting binding or unsupported Claude Code before changing any settings', async t => {
   const f = await fixture(t, { bound: projectB });
   const args = ['agent', 'connect', '--project', projectA, '--capture', '--harness'];

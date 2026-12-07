@@ -7,13 +7,14 @@ import { fileURLToPath } from 'node:url';
 import { PublicCodeSchema } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { createAgentConnection } from './agent-connection.js';
+import { experienceWriteScopes, type ExperienceWriteOptions } from './agent-experience-options.js';
 import { authDirectory } from './auth-store.js';
 import { doctorHarness, harnessRuntimePath, harnessRuntimeVersion, installHarness, readHarnessConfig, sameHarnessWorkspace, writeHarnessConfig,
   type CaptureHarness } from './memory-harness-install.js';
 import { memoryContext } from './memory.js';
 
 type ConnectHarness = CaptureHarness | 'claudecode';
-type Options = { harness: string; project: string; capture?: boolean; readOnly?: boolean; hostHome?: string; runtime?: string };
+type Options = ExperienceWriteOptions & { harness: string; project: string; capture?: boolean; readOnly?: boolean; hostHome?: string; runtime?: string; requireMemoryTurn?: boolean };
 type Stdio = { command: string; args: string[]; env: Record<string, string> };
 type ConfigRecord = Record<string, unknown>;
 type Change = { matches: boolean; apply: () => void };
@@ -159,6 +160,8 @@ export async function connectAgent(options: Options) {
   if (options.readOnly && options.capture) {
     throw new DomainError('agent_options_conflict', '仅查看模式不能同时注册采集');
   }
+  const experienceScopes = experienceWriteScopes(options);
+  if (options.readOnly && experienceScopes.length) throw new DomainError('agent_options_conflict', '仅查看模式不能开放经验写入');
   if (harness === 'claudecode' && options.capture) {
     throw new DomainError('agent_capture_unsupported', 'Claude Code 当前支持 MCP，其原生采集尚未通过宿主验证');
   }
@@ -183,7 +186,9 @@ export async function connectAgent(options: Options) {
   if (harness === 'claudecode' && options.hostHome) throw new DomainError('agent_config_invalid', 'Claude Code 本地项目连接由宿主 CLI 管理');
   const memberHome = path.resolve(authDirectory());
   const source: Stdio = { command: process.execPath, args: [fileURLToPath(new URL('./index.js', import.meta.url)),
-    'mcp', '--project', projectCode, '--lock-project', ...(options.readOnly ? ['--read-only'] : [])], env: { AGENTCTL_HOME: memberHome } };
+    'mcp', '--project', projectCode, '--lock-project', ...(options.readOnly ? ['--read-only'] : []),
+    ...(options.requireMemoryTurn ? ['--require-memory-turn'] : []),
+    ...experienceScopes.map(scope => `--allow-${scope}-experience-write`)], env: { AGENTCTL_HOME: memberHome } };
   const runtime = harness !== 'opencode' || options.capture ? harnessRuntimePath(harness, options.runtime) : undefined;
   const home = path.resolve(options.hostHome ?? (harness === 'codex' ? process.env.CODEX_HOME ?? path.join(homedir(), '.codex')
     : harness === 'dsh' ? process.env.DSH_HOME ?? path.join(homedir(), '.dsh')

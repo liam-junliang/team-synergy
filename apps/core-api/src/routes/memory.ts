@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { createMemoryCenterUseCases, createMemorySliceUseCases, createProjectMemoryDigestUseCases } from '@team-synergy/application';
+import { createMemoryCenterUseCases, createMemoryExperienceUseCases, createMemorySliceUseCases, createProjectMemoryDigestUseCases } from '@team-synergy/application';
+import { ExperienceListInput, ExperienceManageInput, ExperienceOutcomeInput, ExperienceProposeInput, ExperienceReadInput, ExperienceSearchInput, MemoryReadTurnOptions } from '@team-synergy/contracts';
 import { MemoryBindingQuery, MemoryBriefInput, MemoryCaptureInput, MemoryDocumentReadInput, MemorySearchQuery, MemorySourcesInput, PublicCodeSchema } from '@team-synergy/contracts';
 import { z } from 'zod';
 import { DomainError } from '@team-synergy/domain';
@@ -13,7 +14,8 @@ import { enqueueMemoryCapture, readMemoryCapture, retryMemoryCapture } from '../
 import { ensurePersonalMemoryResource } from '../memory-personal-runtime.js';
 import { MemoryCenterQuery } from '@team-synergy/contracts';
 import { memoryModelStatus } from '../memory-observability.js';
-import { runMemoryReadTurn } from '../memory-read-turn.js';
+import { readMemorySources, runMemoryReadTurn } from '../memory-read-turn.js';
+import { runExperienceWrite } from '../memory-experience-turn.js';
 
 type Request = FastifyRequest<{ Params: { projectCode: string } }>;
 type Actor = { principalCode: string; projectCode: string };
@@ -71,6 +73,29 @@ export function registerMemoryRoutes(app: FastifyInstance, db: Db, { engines, ca
     };
   }));
   if (!readEnabled) return;
+
+  const experiences = createMemoryExperienceUseCases(db);
+  function experienceRoute<S extends z.ZodObject>(path: string, schema: S, execute: (input: Actor & z.output<S>, binding: string) => Promise<unknown>) {
+    app.post(base + '/experiences/' + path, { bodyLimit: 64 * 1024, logLevel: 'silent' }, (request: Request, reply) => handle(request, reply, async actor => {
+      if ((request.authKind !== 'bearer' && request.authKind !== 'cookie') || !request.authDeviceCode || !request.authSessionCode) throw new DomainError('memory_forbidden', '经验管理需要已登录的账号。');
+      const input = schema.safeParse(request.body);
+      if (!input.success) throw new DomainError('invalid_request', '经验参数无效。');
+      return execute({ ...input.data, ...actor }, `${request.authKind}:${request.authDeviceCode}:${request.authSessionCode}`);
+    }));
+  }
+  experienceRoute('search', ExperienceSearchInput, experiences.search);
+  experienceRoute('read', ExperienceReadInput, experiences.read);
+  experienceRoute('history', ExperienceReadInput, experiences.history);
+  experienceRoute('list', ExperienceListInput, experiences.list);
+  if (captureEnabled) {
+    experienceRoute('propose', ExperienceProposeInput.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
+      ({ principalCode, projectCode, turn, ...input }, binding) => runExperienceWrite(db, { principalCode, projectCode }, binding, true, turn, 'propose', input.scope,
+        tx => createMemoryExperienceUseCases(tx).propose({ ...input, principalCode, projectCode })));
+    experienceRoute('outcome', ExperienceOutcomeInput.safeExtend({ turn: MemoryReadTurnOptions.optional() }),
+      ({ principalCode, projectCode, turn, ...input }, binding) => runExperienceWrite(db, { principalCode, projectCode }, binding, true, turn, 'outcome', input.scope,
+        tx => createMemoryExperienceUseCases(tx).record({ ...input, principalCode, projectCode })));
+    experienceRoute('manage', ExperienceManageInput, experiences.manage);
+  }
 
   app.post(base + '/read-turn', { bodyLimit: 8192, logLevel: 'silent' }, (request: Request, reply) => handle(request, reply, async actor => {
     if ((request.authKind !== 'bearer' && request.authKind !== 'cookie') || !request.authDeviceCode || !request.authSessionCode) {
@@ -141,7 +166,7 @@ export function registerMemoryRoutes(app: FastifyInstance, db: Db, { engines, ca
   app.post(base + '/sources', { bodyLimit: 4096 }, (request: Request, reply) => handle(request,reply,async actor=>{
     const input=MemorySourcesInput.safeParse(request.body);
     if (!input.success) throw new DomainError('invalid_request','请提供有效来源编码');
-    return memory.readSources({...actor,...input.data});
+    return readMemorySources(db, { ...actor, ...input.data });
   }));
   app.post(base + '/documents/read', { bodyLimit: 4096 }, (request: Request, reply) => handle(request, reply, async actor => {
     const input = MemoryDocumentReadInput.safeParse(request.body);

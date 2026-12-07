@@ -5,6 +5,8 @@ import { and, eq } from 'drizzle-orm';
 import { createAuthUseCases, createMemorySliceUseCases, createProjectDocumentUseCases, hashPassword } from '@team-synergy/application';
 import { schema } from '@team-synergy/persistence';
 import { configuredRemoteMcpUrl } from '../dist/remote-mcp.js';
+import { experienceWriteAuthorization, resolveRemoteMcpGrant } from '../dist/remote-mcp-authorization.js';
+import { remoteMcpTools } from '../dist/remote-mcp-tools.js';
 import { remoteMcpRelease, serviceVersion } from '../dist/remote-mcp-release.js';
 import { buildServer } from '../dist/server.js';
 import { closeTestDb, insertFeature, insertProject, insertProjectMember, insertTeam, insertUser, openTestDb } from './test-db.mjs';
@@ -14,14 +16,20 @@ const resource = `${origin}/api/mcp`;
 const connectionPath = '/account/mcp-connections';
 const password = 'ConnectorFixturePassword123!';
 
-async function fixture(t) {
+async function fixture(t, { captureEnabled, requireTurn = false } = {}) {
   const db = await openTestDb();
   t.after(() => closeTestDb(db));
   const old = process.env.TSP_REMOTE_MCP_URL;
+  const oldCapture = process.env.TSP_MEMORY_ENABLED;
+  const oldRequireTurn = process.env.TSP_MEMORY_REQUIRE_TURN;
+  if (captureEnabled !== undefined) process.env.TSP_MEMORY_ENABLED = captureEnabled ? '1' : '0';
+  process.env.TSP_MEMORY_REQUIRE_TURN = requireTurn ? '1' : '0';
   process.env.TSP_REMOTE_MCP_URL = resource;
   const savedOrigin = process.env.TSP_WEB_ORIGIN;
   process.env.TSP_WEB_ORIGIN = origin;
   t.after(() => {
+    if (oldCapture === undefined) delete process.env.TSP_MEMORY_ENABLED; else process.env.TSP_MEMORY_ENABLED = oldCapture;
+    if (oldRequireTurn === undefined) delete process.env.TSP_MEMORY_REQUIRE_TURN; else process.env.TSP_MEMORY_REQUIRE_TURN = oldRequireTurn;
     if (old === undefined) delete process.env.TSP_REMOTE_MCP_URL; else process.env.TSP_REMOTE_MCP_URL = old;
     if (savedOrigin === undefined) delete process.env.TSP_WEB_ORIGIN; else process.env.TSP_WEB_ORIGIN = savedOrigin;
   });
@@ -121,6 +129,34 @@ test('memory read turns bind receipts to the authenticated session or grant and 
   assert.ok(!JSON.stringify(revoked.body).includes(text));
 });
 
+test('strict remote MCP advertises required flat arguments and enforces them at the protocol boundary', async t => {
+  const { owner, grant, mcp } = await fixture(t, { captureEnabled: true, requireTurn: true });
+  const { token } = await grant(owner, { allowProjectExperienceWrite: true, allowPersonalMemory: true });
+  const tools = (await mcp(token, 'tools/list', {})).body.result.tools;
+  const names = ['search_memory', 'read_memory_brief', 'read_memory_sources', 'read_project_material',
+    'recall_experiences', 'propose_experience', 'record_experience_outcome', 'finish_memory_read'];
+  for (const name of names) {
+    const schema = tools.find(tool => tool.name === name).inputSchema;
+    assert.ok(schema.required.includes('goal'), name);
+    assert.equal(schema.properties.turn, undefined, name);
+    if (name === 'finish_memory_read') assert.ok(schema.required.includes('receipt'));
+  }
+  assert.ok(!tools.some(tool => tool.name === 'read_memory_document'));
+  const call = async (name, args) => (await mcp(token, 'tools/call', { name, arguments: args })).body;
+  for (const args of [{ scope: 'project' }, { scope: 'project', turn: { goal: 'context' } }]) {
+    const missing = await call('read_memory_brief', args);
+    assert.ok(missing.error || missing.result?.isError);
+    assert.match(JSON.stringify(missing), /goal/);
+  }
+  const unfinished = await call('finish_memory_read', { goal: 'context', reason: 'clarify' });
+  assert.ok(unfinished.error || unfinished.result?.isError);
+  assert.match(JSON.stringify(unfinished), /receipt/);
+  const started = await call('read_memory_brief', { scope: 'project', goal: 'context' });
+  assert.equal(started.result.isError, false, JSON.stringify(started));
+  const finished = await call('finish_memory_read', { goal: 'context', receipt: started.result.structuredContent.receipt, reason: 'clarify' });
+  assert.equal(finished.result.structuredContent.status, 'clarify');
+});
+
 test('remote memory read turns require an explicit scope and expand current revisions while preserving ordinary historical reads', async t => {
   const { db, owner, project, grant, mcp } = await fixture(t);
   const docs = createProjectDocumentUseCases(db);
@@ -142,15 +178,21 @@ test('remote memory read turns require an explicit scope and expand current revi
     const missingScope = await mcp(token, 'tools/call', { name, arguments: { ...args, turn: { goal: 'diagnosis' } } });
     assert.equal(missingScope.body.result.structuredContent.error.code, 'invalid_request');
   }
-  const search = () => call('search_memory', { scope: 'project', query: title, turn: { goal: 'diagnosis' } });
+  const search = () => call('search_memory', { scope: 'project', query: title, goal: 'diagnosis' });
   const found = await search();
   assert.ok(found.evidence.some(row => row.source === source));
+  for (const invalid of [{ receipt: found.receipt }, { goal: 'diagnosis', turn: { goal: 'diagnosis' } }]) {
+    const rejected = await mcp(token, 'tools/call', { name: 'search_memory', arguments: { scope: 'project', query: title, ...invalid } });
+    const error = rejected.body.result.structuredContent.error;
+    assert.equal(error.code, 'invalid_request');
+    assert.match(error.message, invalid.turn ? /turn/ : /goal/);
+  }
   const page = await call('read_project_material', { sourceCitation: source, offset: 0, limit: 3,
     turn: { goal: 'diagnosis', receipt: found.receipt } });
   assert.equal(page.evidence[0].data.text, content.slice(0, 3));
   assert.equal(page.evidence[0].data.range.unit, 'utf16');
   assert.equal(page.evidence[0].data.range.nextOffset, 3);
-  const done = await call('finish_memory_read', { reason: 'sufficient', turn: { goal: 'diagnosis', receipt: page.receipt } });
+  const done = await call('finish_memory_read', { reason: 'sufficient', goal: 'diagnosis', receipt: page.receipt });
   assert.equal(done.status, 'finished');
 
   const beforeEdit = await search();
@@ -167,6 +209,154 @@ test('remote memory read turns require an explicit scope and expand current revi
     turn: { goal: 'diagnosis', receipt: verified.receipt } });
   assert.deepEqual(stale.evidence, []);
   assert.ok(!JSON.stringify(stale).includes(content));
+});
+
+test('experience writes require explicit scope grants, current project rights and the capture service', async t => {
+  const { db, app, owner, member, project, grant, mcp } = await fixture(t, { captureEnabled: true });
+  const broad = await grant(owner, { allowWorkspaceWrite: true, allowTaskWrite: true, allowPersonalMemory: true });
+  const personal = await grant(owner, { allowPersonalMemory: true, allowPersonalExperienceWrite: true });
+  const shared = await grant(member, { allowProjectExperienceWrite: true });
+  const path = '/projects/' + project.code + '/memory/experiences/';
+  const conditions = { system: 'queue-worker', version: '3.1', symptom: 'cold start timeout' };
+  const quote = 'queue-worker 3.1: cold start timeout. Check queue startup timing once. QA observed a timeout after a cold start.';
+  const memory = createMemorySliceUseCases(db);
+  await memory.capture({ principalCode: owner.code, projectCode: project.code, sessionId: 'experience', eventId: 'probe',
+    sourceText: quote, parts: [{ kind: 'discussion', text: quote }] });
+  const evidence = await memory.search({ principalCode: owner.code, projectCode: project.code, scope: 'project', query: quote });
+  const source = evidence.find(row => row.text === quote).source;
+  const proposal = { eventId: 'observation-a', conditions, recommendation: 'Check queue startup timing',
+    observation: quote, evidence: [{ kind: 'memory', source, quote }] };
+  const methods = async client => (await mcp(client.token, 'tools/list', {})).body.result.tools.map(tool => tool.name);
+  const invoke = async (client, name, args) => (await mcp(client.token, 'tools/call', { name, arguments: args })).body;
+  const post = (headers, operation, payload) => app.inject({ method: 'POST', url: path + operation, headers, payload });
+  assert.ok(!(await methods(broad)).includes('propose_experience'));
+  assert.ok((await methods(broad)).includes('recall_experiences'));
+  for (const client of [personal, shared]) {
+    const visible = await methods(client);
+    for (const name of ['propose_experience', 'record_experience_outcome']) assert.ok(visible.includes(name));
+    assert.ok(!visible.includes('manage_experience'));
+  }
+  const privateWrite = await invoke(personal, 'propose_experience', { scope: 'personal', ...proposal });
+  assert.equal(privateWrite.result?.isError, false, JSON.stringify(privateWrite));
+  const own = privateWrite.result.structuredContent;
+  const privateSource = await invoke(personal, 'read_memory_sources', { sources: [own.source], scope: 'personal' });
+  assert.equal(privateSource.result.structuredContent.data[0].experience, own.experience);
+  const limitedSources = await invoke(shared, 'read_memory_sources', { sources: [own.source], scope: 'project' });
+  assert.deepEqual(limitedSources.result.structuredContent.data, []);
+  const wrong = await invoke(personal, 'propose_experience', { scope: 'project', ...proposal });
+  assert.ok(wrong.error || wrong.result.isError);
+  const hidden = await invoke(shared, 'recall_experiences', { scope: 'personal', conditions });
+  assert.ok(hidden.error || hidden.result.isError);
+  const personalRead = await post(personal.headers, 'read', { scope: 'personal', experience: own.experience });
+  assert.equal(personalRead.json().data.source, own.source);
+  const otherUser = await post(shared.headers, 'read', { scope: 'personal', experience: own.experience });
+  assert.ok(!otherUser.body.includes(own.source));
+  const directToken = await post({ authorization: 'Bearer ' + personal.token }, 'list', { scope: 'personal' });
+  assert.equal(directToken.statusCode, 401);
+
+  const created = await invoke(shared, 'propose_experience', { scope: 'project', ...proposal });
+  assert.equal(created.result?.isError, false, JSON.stringify(created));
+  const item = created.result.structuredContent;
+  const target = { scope: 'project', experience: item.experience };
+  const found = await invoke(shared, 'recall_experiences', { scope: 'project', conditions, goal: 'diagnosis' });
+  assert.equal(found.result?.isError, false, JSON.stringify(found));
+  const turn = { goal: 'diagnosis', receipt: found.result.structuredContent.receipt };
+  const outcome = await invoke(shared, 'record_experience_outcome', { ...target, expectedRevision: item.revision,
+    eventId: 'repeated-probe', outcome: 'support', observation: quote, evidence: proposal.evidence, ...turn });
+  assert.equal(outcome.result?.isError, false, JSON.stringify(outcome));
+  assert.ok(outcome.result.structuredContent.evidence.some(row => row.data.experience === item.experience));
+  assert.ok(outcome.result.structuredContent.remaining.calls < found.result.structuredContent.remaining.calls);
+  const sourceTurn = await invoke(shared, 'read_memory_sources', { scope: 'project', sources: [item.source],
+    turn: { goal: 'diagnosis', receipt: outcome.result.structuredContent.receipt } });
+  assert.ok(sourceTurn.result.structuredContent.evidence.some(row => row.source === item.source && row.data.experience === item.experience));
+  const manage = { ...target, eventId: 'moderate', expectedRevision: item.revision, operation: 'withdraw', reason: 'Owner retired the workaround.' };
+  assert.ok((await post(shared.headers, 'manage', manage)).statusCode >= 400);
+  assert.ok((await post(personal.headers, 'list', { scope: 'project' })).json().data.some(row => row.source === item.source));
+  const correction = await post(personal.headers, 'manage', { ...manage, eventId: 'correct', operation: 'correct',
+    reason: 'Clarify when to run the probe.', recommendation: 'Check queue startup timing once.' });
+  assert.equal(correction.statusCode, 200, correction.body);
+  const current = correction.json().data;
+  const currentOnly = await invoke(shared, 'read_memory_sources', { scope: 'project', sources: [item.experience, item.source, current.source] });
+  assert.deepEqual(currentOnly.result.structuredContent.data.map(row => row.source), [current.source]);
+  const staleTurn = await invoke(shared, 'read_memory_sources', { scope: 'project', sources: [item.source],
+    turn: { goal: 'diagnosis', receipt: sourceTurn.result.structuredContent.receipt } });
+  assert.deepEqual(staleTurn.result.structuredContent.evidence, []);
+  const withdrawn = await post(personal.headers, 'manage', { ...manage, expectedRevision: current.revision });
+  assert.equal(withdrawn.statusCode, 200, withdrawn.body);
+  assert.equal(withdrawn.json().data.state, 'withdrawn');
+  assert.ok((await post(personal.headers, 'history', target)).json().data.some(row => row.source === item.source));
+  await db.update(schema.members).set({ role: 'viewer' }).where(and(eq(schema.members.project_id, project.id), eq(schema.members.principal_id, member.id)));
+  assert.ok(!(await methods(shared)).includes('record_experience_outcome'));
+  const lost = await invoke(shared, 'propose_experience', { scope: 'project', ...proposal, eventId: 'later' });
+  assert.ok(lost.error || lost.result.isError);
+  const viewerPrivate = await grant(member, { allowPersonalMemory: true, allowPersonalExperienceWrite: true });
+  const viewerNote = await invoke(viewerPrivate, 'propose_experience', { scope: 'personal', ...proposal, eventId: 'viewer-private' });
+  assert.equal(viewerNote.result?.isError, false, JSON.stringify(viewerNote));
+  assert.notEqual(viewerNote.result.structuredContent.experience, own.experience);
+  const snapshot = await resolveRemoteMcpGrant(db, viewerPrivate.token, resource);
+  const cached = remoteMcpTools(db, snapshot, () => { throw new Error('Unexpected HTTP bridge'); }, origin, undefined, true,
+    experienceWriteAuthorization(snapshot, viewerPrivate.token, resource)).find(tool => tool.name === 'propose_experience');
+  assert.ok(cached);
+  const retire = await app.inject({ method: 'DELETE', url: connectionPath + '/' + viewerPrivate.connection.code, headers: viewerPrivate.headers });
+  assert.equal(retire.statusCode, 200);
+  await assert.rejects(cached.execute({ scope: 'personal', ...proposal, eventId: 'stale-catalogue' }),
+    { code: 'connector_experience_write_forbidden' });
+  assert.deepEqual(await db.select({ key: schema.memoryExperienceEvents.event_key }).from(schema.memoryExperienceEvents)
+    .where(eq(schema.memoryExperienceEvents.event_key, 'stale-catalogue')), []);
+  await db.update(schema.remoteMcpGrants).set({ allow_personal_experience_write: false }).where(eq(schema.remoteMcpGrants.code, personal.connection.code));
+  assert.ok(!(await methods(personal)).includes('propose_experience'));
+  const downgraded = await invoke(personal, 'propose_experience', { scope: 'personal', ...proposal, eventId: 'after-downgrade' });
+  assert.ok(downgraded.error || downgraded.result.isError);
+  const revoked = await app.inject({ method: 'DELETE', url: connectionPath + '/' + personal.connection.code, headers: personal.headers });
+  assert.equal(revoked.statusCode, 200);
+  assert.equal((await mcp(personal.token, 'tools/list', {})).status, 401);
+});
+
+test('a connection with personal reads and shared writes cannot publish a private recommendation using an unrelated public citation', async t => {
+  const { db, owner, member, project, grant, mcp } = await fixture(t, { captureEnabled: true });
+  const writer = await grant(owner, { allowPersonalMemory: true, allowProjectExperienceWrite: true });
+  const reader = await grant(member, { allowPersonalMemory: false });
+  const actor = { principalCode: owner.code, projectCode: project.code };
+  const conditions = { system: 'queue-worker', version: '3.1', symptom: 'cold start timeout' };
+  const privateText = 'Consult my confidential bluebird notes before restarting.';
+  const publicText = 'queue-worker 3.1: cold start timeout. The release log records the timeout.';
+  const memory = createMemorySliceUseCases(db);
+  for (const [kind, text] of [['preference', privateText], ['discussion', publicText]]) {
+    await memory.capture({ ...actor, sessionId: 'evidence-isolation', eventId: kind, sourceText: text,
+      parts: [{ kind, text, ...(kind === 'preference' ? { applicability: 'project' } : {}) }] });
+  }
+  const invoke = async (connection, name, args) => (await mcp(connection.token, 'tools/call', { name, arguments: args })).body.result;
+  const privateRows = await invoke(writer, 'read_memory_brief', { scope: 'personal' });
+  assert.ok(privateRows.structuredContent.data.some(row => row.text === privateText));
+  const publicRows = await invoke(reader, 'search_memory', { scope: 'project', query: publicText });
+  const source = publicRows.structuredContent.data.find(row => row.text === publicText).source;
+  for (const [field, attempt] of [
+    ['recommendation', { conditions, recommendation: privateText }],
+    ['symptom', { conditions: { ...conditions, symptom: privateText }, recommendation: publicText }],
+  ]) {
+    const refused = await invoke(writer, 'propose_experience', { eventId: 'cross-scope-' + field, scope: 'project',
+      ...attempt, observation: publicText, evidence: [{ kind: 'memory', source, quote: publicText }] });
+    assert.equal(refused.isError, true, JSON.stringify(refused));
+    assert.equal(refused.structuredContent.error.code, 'memory_experience_evidence_invalid');
+    const recalled = await invoke(reader, 'recall_experiences', { scope: 'project', conditions: attempt.conditions });
+    assert.equal(recalled.isError, false, JSON.stringify(recalled));
+    assert.deepEqual(recalled.structuredContent.data, []);
+    assert.ok(!JSON.stringify(recalled).includes(privateText));
+  }
+});
+
+test('read-only memory installations expose experience recall without HTTP or MCP mutations', async t => {
+  const { app, owner, project, grant, mcp } = await fixture(t, { captureEnabled: false });
+  const client = await grant(owner, { allowProjectExperienceWrite: true });
+  const names = (await mcp(client.token, 'tools/list', {})).body.result.tools.map(tool => tool.name);
+  assert.ok(names.includes('recall_experiences'));
+  assert.ok(!names.includes('propose_experience'));
+  const path = '/projects/' + project.code + '/memory/experiences/';
+  const read = await app.inject({ method: 'POST', url: path + 'list', headers: client.headers, payload: { scope: 'project' } });
+  assert.equal(read.statusCode, 200, read.body);
+  for (const op of ['propose', 'outcome', 'manage']) {
+    assert.equal((await app.inject({ method: 'POST', url: path + op, headers: client.headers, payload: {} })).statusCode, 404);
+  }
 });
 
 async function claimFixtureTask({ owner, member, project, feature, grant, mcp }, acceptance) {

@@ -3,15 +3,20 @@ import { t } from './i18n';
 export function McpPermissionFields({
   allowTaskWrite, allowWorkspaceWrite, allowPersonalMemory, allowPersonalPlugins, disabled,
   onTaskWriteChange, onWorkspaceWriteChange, onPersonalMemoryChange, onPersonalPluginsChange,
+  allowPersonalExperienceWrite, allowProjectExperienceWrite, onPersonalExperienceWriteChange, onProjectExperienceWriteChange,
 }: {
   allowTaskWrite: boolean;
   allowWorkspaceWrite: boolean;
   allowPersonalMemory: boolean;
+  allowPersonalExperienceWrite: boolean;
+  allowProjectExperienceWrite: boolean;
   allowPersonalPlugins: boolean;
   disabled: boolean;
   onTaskWriteChange: (allow: boolean) => void;
   onWorkspaceWriteChange: (allow: boolean) => void;
   onPersonalMemoryChange: (allow: boolean) => void;
+  onPersonalExperienceWriteChange: (allow: boolean) => void;
+  onProjectExperienceWriteChange: (allow: boolean) => void;
   onPersonalPluginsChange: (allow: boolean) => void;
 }) {
   return <>
@@ -28,8 +33,19 @@ export function McpPermissionFields({
       </label>
     </fieldset>
     <label className="flex items-start gap-2 rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
-      <input type="checkbox" className="mt-1 accent-cyan-700" checked={allowPersonalMemory} onChange={event => onPersonalMemoryChange(event.target.checked)} disabled={disabled} />
-      <span>{t('同时允许读取我的账号偏好')}</span>
+      <input type="checkbox" className="mt-1 accent-cyan-700" checked={allowPersonalMemory} onChange={event => {
+        onPersonalMemoryChange(event.target.checked);
+        if (!event.target.checked) onPersonalExperienceWriteChange(false);
+      }} disabled={disabled} />
+      <span>{t('允许读取我的账号偏好和个人经验')}</span>
+    </label>
+    <label className="flex items-start gap-2 rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+      <input type="checkbox" className="mt-1 accent-cyan-700" checked={allowPersonalExperienceWrite} onChange={event => onPersonalExperienceWriteChange(event.target.checked)} disabled={disabled || !allowPersonalMemory} />
+      <span>{t('允许写入我的个人经验（需先允许读取）')}</span>
+    </label>
+    <label className="flex items-start gap-2 rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+      <input type="checkbox" className="mt-1 accent-cyan-700" checked={allowProjectExperienceWrite} onChange={event => onProjectExperienceWriteChange(event.target.checked)} disabled={disabled} />
+      <span>{t('允许在可编辑的项目中写入共享经验')}</span>
     </label>
     <label className="flex items-start gap-2 rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
       <input type="checkbox" className="mt-1 accent-cyan-700" checked={allowPersonalPlugins} onChange={event => onPersonalPluginsChange(event.target.checked)} disabled={disabled} />

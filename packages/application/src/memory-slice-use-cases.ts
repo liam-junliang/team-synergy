@@ -3,6 +3,7 @@ import { and, asc, desc, eq, exists, gt, inArray, isNull, ne, or, sql, type SQL 
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
+import { captureObservedExperience, parseTestObservation, readCapturedExperience } from './memory-experience-capture.js';
 import { memoryCandidateDateFilter, memoryLexicalCandidateLanes, readMemoryCandidateLanes, type MemoryCandidateLane } from './memory-candidate-search.js';
 import { documentMemoryEvidence, readDocumentMemoryPage } from './memory-document-sources.js';
 import {
@@ -26,7 +27,7 @@ type Event = Actor & Partial<Pick<Binding, 'topicCode' | 'requirementCode'>> & {
   sessionId: string; eventId: string; sourceText: string; referenceText?: string;
   expectedRevision?: number; expectedHead?: string | null;
 };
-type Part = { kind: 'discussion' | 'preference' | 'adopt'; text: string; applicability?: 'account' | 'project' };
+type Part = { kind: 'discussion' | 'preference' | 'adopt' | 'test_observation'; text: string; applicability?: 'account' | 'project' };
 type Receipt = typeof schema.memoryCaptureReceipts.$inferSelect;
 type Fragment = typeof schema.memoryFragments.$inferSelect;
 const {
@@ -101,9 +102,12 @@ function validateParts(parts: readonly Part[], source: string) {
   if (!parts.length || parts.length > 12) reject('memory_invalid', '需要有来源的记忆片段');
   const seen = new Set<string>();
   for (const part of parts) {
-    if (!['discussion', 'preference', 'adopt'].includes(part.kind) || !part.text.trim()
+    if (!['discussion', 'preference', 'adopt', 'test_observation'].includes(part.kind) || !part.text.trim()
       || part.text.length > 4000 || !source.includes(part.text) || seen.has(part.text)) {
       reject('memory_invalid', '片段必须对应本次会话中的独立原文');
+    }
+    if (part.kind === 'test_observation' && (parts.length !== 1 || source.trim() !== part.text || !parseTestObservation(part.text))) {
+      reject('memory_invalid', '实测记录需要完整的原始测试引用、动作和结果');
     }
     if (part.kind === 'adopt' && !isSourceSentence(source, part.text)) reject('memory_ambiguous', '请用完整的确认语句说明是否采纳');
     seen.add(part.text);
@@ -173,6 +177,22 @@ function currentEvidence() {
     sql`not exists (select 1 from requirement_topic_entries next where next.supersedes_entry_id = ${entries.id})`)));
 }
 
+function activeTopicRevision() {
+  return or(eq(fragments.state, 'preference'), isNull(receipts.topic_id), and(
+    ne(schema.requirementTopics.status, 'archived'),
+    eq(schema.requirements.current_revision, receipts.revision_after),
+    or(
+      // A decision closes the earlier proposal, not later observations.
+      and(eq(fragments.state, 'discussed'), or(ne(schema.requirementTopics.status, 'decided'),
+        sql`${entries.id} > (select max(decision.id) from requirement_topic_entries decision
+          where decision.topic_id = ${entries.topic_id} and decision.entry_type = 'decision' and decision.withdrawn_at is null)`)),
+      and(eq(fragments.state, 'confirmed'), eq(schema.requirementTopics.status, 'decided'),
+        sql`not exists (select 1 from requirement_topic_entries newer where newer.topic_id = ${entries.topic_id}
+          and newer.entry_type = 'decision' and newer.withdrawn_at is null and newer.id > ${entries.id})`),
+    ),
+  ));
+}
+
 async function receiptResult(tx: Tx, receipt: Receipt, replayed: boolean) {
   const rows = await tx.select({ fragment: fragments, entryCode: entries.code }).from(fragments)
     .innerJoin(receipts, eq(receipts.id, fragments.receipt_id)).leftJoin(entries, eq(entries.id, fragments.entry_id))
@@ -191,7 +211,10 @@ async function prior(tx: Tx, actor: { projectId: bigint; principalId: bigint }, 
     eq(receipts.principal_id, actor.principalId), eq(receipts.session_key, cmd.sessionId), eq(receipts.event_key, cmd.eventId))).limit(1);
   if (!receipt) return null;
   if (receipt.source_hash !== sourceHash(cmd)) reject('memory_event_conflict', '同一事件已用于不同来源或绑定');
-  return receiptResult(tx, receipt, true);
+  const result = await receiptResult(tx, receipt, true);
+  const experience = /[0-9A-HJKMNP-TV-Z]{20}/u.test(cmd.sourceText)
+    ? await readCapturedExperience(tx as unknown as Db, cmd, receipt.code, actor.projectId, actor.principalId) : null;
+  return experience ? { ...result, experience } : result;
 }
 
 async function proposedCriterion(tx: Tx, binding: Awaited<ReturnType<typeof resolveBinding>>) {
@@ -310,6 +333,7 @@ export function createMemorySliceUseCases(db: Db) {
       const unit = tx as unknown as Db;
       const nowTime = new Date();
       for (const part of effectiveParts) {
+        if (part.kind === 'test_observation') continue;
         const adopted = part.kind === 'adopt' && binding ? await proposedCriterion(tx, binding) : null;
         if (adopted) assertAdoptionReference(part, adopted.text, cmd.referenceText);
         const value = adopted ? acceptanceText(adopted.text) : part.text;
@@ -356,7 +380,14 @@ export function createMemorySliceUseCases(db: Db) {
         await tx.insert(schema.memoryProjectionJobs).values({ fragment_id: fragment.id, engine: state === 'preference' ? 'openviking' : 'tencent' });
       }
       await tx.update(receipts).set({ head_after: expectedHead, revision_after: expectedRevision }).where(eq(receipts.id, receipt.id));
-      return receiptResult(tx, { ...receipt, head_after: expectedHead, revision_after: expectedRevision }, false);
+      const captured = await captureObservedExperience(unit, cmd, receipt.code, effectiveParts);
+      if (!captured && effectiveParts.every(part => part.kind === 'test_observation')) {
+        reject('memory_no_material', '实测记录缺少可核对的当前原件或已被撤回');
+      }
+      const result = await receiptResult(tx, { ...receipt, head_after: expectedHead, revision_after: expectedRevision }, false);
+      if (!captured) return result;
+      const { experience, source, revision, state } = captured;
+      return { ...result, experience: { experience, source, revision, state } };
     });
   }
 
@@ -400,6 +431,7 @@ export function createMemorySliceUseCases(db: Db) {
   }
 
   async function searchEvidence(cmd: Actor & {
+    currentOnly?: boolean;
     query: string;
     alternates?: readonly string[];
     scope?: 'project' | 'personal';
@@ -444,7 +476,7 @@ export function createMemorySliceUseCases(db: Db) {
         ...(engineMatch ? [{ match: engineMatch }] : []),
       ];
       const fragmentRows = await readMemoryCandidateLanes(lanes, lane => visibleRows(
-        tx, actor, cmd.scope, and(dateFilter, lane?.match), literal, lane?.match === engineMatch ? refs : [], 60, lane?.order,
+        tx, actor, cmd.scope, and(dateFilter, cmd.currentOnly ? activeTopicRevision() : undefined, lane?.match), literal, lane?.match === engineMatch ? refs : [], 60, lane?.order,
       ), row => row.data.source);
       const sourceSearch = { query, alternates, engineRefs: refs, ...dates, limit: 60 };
       const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, sourceSearch);
@@ -533,15 +565,15 @@ export function createMemorySliceUseCases(db: Db) {
     return (await searchEvidence(cmd)).map(row => row.data);
   }
 
-  async function readSources(cmd: Actor & { sources: readonly string[]; scope?: 'project' | 'personal' }) {
+  async function readSources(cmd: Actor & { currentOnly?: boolean; sources: readonly string[]; scope?: 'project' | 'personal' }) {
     if (!Array.isArray(cmd.sources) || !cmd.sources.length || cmd.sources.length > 40 ||
         cmd.sources.some(code => typeof code !== 'string' || !/^[0-9A-HJKMNP-TV-Z]{20}$/u.test(code))) {
       reject('memory_invalid', '请提供最多四十个有效来源编码');
     }
     return db.transaction(async tx => {
       const actor = await authorize(tx, cmd, 'read');
-      const rows = await visibleRows(tx, actor, cmd.scope, or(inArray(entries.code, [...cmd.sources]),
-        inArray(fragments.code, [...cmd.sources])), undefined, [], 40);
+      const rows = await visibleRows(tx, actor, cmd.scope, and(cmd.currentOnly ? activeTopicRevision() : undefined,
+        or(inArray(entries.code, [...cmd.sources]), inArray(fragments.code, [...cmd.sources]))), undefined, [], 40);
       const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, { sources: cmd.sources, limit: 40 });
       const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId, { sources: cmd.sources, limit: 40 });
       const digests = cmd.scope === 'personal' ? [] : await projectDigestMemoryEvidence(
@@ -593,21 +625,7 @@ export function createMemorySliceUseCases(db: Db) {
         return output;
       }
 
-      const active = or(isNull(receipts.topic_id), and(
-        ne(schema.requirementTopics.status, 'archived'),
-        eq(schema.requirements.current_revision, receipts.revision_after),
-        or(
-          // A decision closes the earlier proposal, not later observations.
-          // Keep new evidence readable while its asynchronous index is pending.
-          and(eq(fragments.state, 'discussed'), or(ne(schema.requirementTopics.status, 'decided'),
-            sql`${entries.id} > (select max(decision.id) from requirement_topic_entries decision
-              where decision.topic_id = ${entries.topic_id} and decision.entry_type = 'decision' and decision.withdrawn_at is null)`)),
-          and(eq(fragments.state, 'confirmed'), eq(schema.requirementTopics.status, 'decided'),
-            sql`not exists (select 1 from requirement_topic_entries newer where newer.topic_id = ${entries.topic_id}
-              and newer.entry_type = 'decision' and newer.withdrawn_at is null and newer.id > ${entries.id})`),
-        ),
-      ));
-      const fragmentRows = await visibleRows(tx, actor, 'project', active);
+      const fragmentRows = await visibleRows(tx, actor, 'project', activeTopicRevision());
       const documents = await documentMemoryEvidence(tx, actor.projectId);
       const materials = await projectMaterialMemoryEvidence(tx, actor.projectId);
       const digests = await projectDigestMemoryEvidence(tx, actor.projectId);

@@ -2,7 +2,7 @@
 name: team-synergy-connector
 description: 通过 TeamSynergy HTTP Connector 查找 Agent 插件，按项目查资料、记忆和代码，处理任务并提交可复核的交付证据。适用于已接入 Connector 的 Agent。
 metadata:
-  version: 1.3.0
+  version: 1.4.0
 ---
 
 # 使用 TeamSynergy Connector
@@ -25,7 +25,7 @@ metadata:
 | --- | --- | --- |
 | `projects` | [连接、项目和成员](references/projects.md) | 核对账号、选项目、查分派对象或排查权限 |
 | `materials` | [资料和文档](references/materials.md) | 看文档目录、匹配路径、搜正文、取固定修订 |
-| `memory` | [项目和个人记忆](references/memory.md) | 查近期讨论、决定、来源或个人偏好 |
+| `memory` | [项目和个人记忆](references/memory.md) | 查讨论、决定、来源和个人偏好，按适用条件读取经验或记录验证结果 |
 | `code` | [代码规格](references/code.md) | 查仓库版本、符号、依赖和源码证据 |
 | `tasks` | [任务协作](references/tasks.md) | 查契约和操作状态，创建、分派、领取、提交、取消、验收或关闭任务 |
 | `testing` | [测试执行](references/testing.md) | 核对用例修订，登记实际结果和关联证据 |
@@ -39,7 +39,7 @@ metadata:
 | `skills` | [技能与插件](references/skills.md) | 按宿主查找已发布插件，或按修订号读取项目采用的技能 |
 | `handovers` | [交接记录](references/handovers.md) | 按项目查交接记录，再从原任务和 Run 核对交接上下文 |
 
-业务写入需要「管理团队和项目」授权。账号范围可查所属团队并创建项目。任务协作、个人记忆和个人插件清单使用各自的授权。
+团队和项目管理需要「管理团队和项目」授权。账号范围可查所属团队并创建项目。任务协作、个人记忆读取、个人经验写入、项目经验写入和个人插件清单使用各自的授权。
 
 ## 取证与交付
 

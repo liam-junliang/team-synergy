@@ -1,13 +1,15 @@
 import { DomainError } from '@team-synergy/domain';
-import { MemoryDocumentReadInput, MemoryReadTurnInput, MemoryReadTurnOptions, PublicCodeSchema,
+import { MemoryDocumentReadInput, MemoryReadTurnAction, MemoryReadTurnInput, MemoryReadTurnOptions, MemoryReadTurnToolOptions, memoryTurnGuidance, normalizeMemoryReadTurnToolInput, PublicCodeSchema, strictMemoryTurnGuidance,
   type MemoryReadTurnActionType } from '@team-synergy/contracts';
 import { z } from 'zod';
 import { personalMemoryContext, projectRetrievalPolicy, readMemoryBrief, readMemoryDocument, searchMemory, valueOf, type MemoryContext } from './memory.js';
 import { listPersonalMemory, readPersonalMemory } from './memory-personal.js';
 import { MemoryContextReceipts } from './memory-context.js';
 import { createMemoryWorkingContextStore } from './memory-working-context.js';
-import { AgentToolInputError, agentCapabilityDefinitions, executeAgentCapability, hasAgentCapability, platformSkillDefinitions, hasPlatformSkillCapability, executePlatformSkillCapability, type AgentToolOptions } from './agent-capabilities.js';
+import { AgentToolInputError, agentCapabilityDefinitions, agentRequiresMemoryTurn, assertRequiredMemoryTurn, executeAgentCapability, hasAgentCapability,
+  platformSkillDefinitions, hasPlatformSkillCapability, executePlatformSkillCapability, type AgentToolOptions } from './agent-capabilities.js';
 import { createAgentConnection } from './agent-connection.js';
+import { MemoryTaskTurn, type RunToolMemoryTurn } from './memory-task.js';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const receiptSchema = { type: 'string', minLength: 1, maxLength: 64 };
@@ -45,34 +47,44 @@ const brief = {
 };
 const sourceTool = {
   name: 'read_memory_source',
-  description: '按 source 核对当前可见来源；已有读取已核对版本与权限，不重复取证。project_material 返回短目录卡，需正文时把 locator 交给 read_project_material；旧 project_document 用 read_memory_document 分页。未开启 turn 时可沿用最新 context_receipt。',
-  inputSchema: { type: 'object', properties: { source: { type: 'string', minLength: 1, maxLength: 64 }, context_receipt: receiptSchema }, required: ['source'], additionalProperties: false },
+  description: '按 source 核对当前可见来源。读取轮次中会展开项目资料原文首页，用 read_project_material 继续分页。旧客户端独立读取资料时会收到目录卡，可按 locator 展开；旧 project_document 用 read_memory_document 分页。',
+  inputSchema: { type: 'object', properties: { source: { type: 'string', minLength: 1, maxLength: 64 },
+    scope: { type: 'string', enum: ['project', 'personal'], description: '限定该来源的查询范围。轮次读取必须指定。' },
+    context_receipt: receiptSchema }, required: ['source'], additionalProperties: false },
   annotations: { readOnlyHint: true },
 };
-const { $schema: _turnDialect, ...turnOptionsSchema } = z.toJSONSchema(MemoryReadTurnOptions, { io: 'input' });
-const turnSchema = { ...turnOptionsSchema,
-  description: '可选服务端读取轮次。首次传 goal，继续时带回同一问题的最新 receipt。gap 描述尚缺的证据。不能与 context_receipt 同传。' };
+const { properties: turnFields } = z.toJSONSchema(MemoryReadTurnToolOptions, { io: 'input' });
+const { turn: _nestedTurn, ...strictTurnFields } = turnFields ?? {};
+const { $schema: _finishDialect, ...finishTurnFields } = z.toJSONSchema(MemoryReadTurnOptions.required({ receipt: true }), { io: 'input' });
 const finishTurn = {
   name: 'finish_memory_read',
-  description: '结束已开启的记忆读取轮次。依据足够时用 sufficient；无法取得必要依据时用 clarify，可在 turn.gap 说明缺口。传回该轮次的最新 receipt。',
+  description: '结束已开启的轮次。传顶层 goal、最新 receipt 和 reason。依据足够时 reason 用 sufficient，需澄清时用 clarify，可用 gap 说明缺口。也接受把 goal、receipt、gap 放进 turn。',
   inputSchema: { type: 'object', properties: {
+    ...turnFields,
     reason: { type: 'string', enum: ['sufficient', 'clarify'] },
-    turn: { ...turnSchema, required: ['goal', 'receipt'] },
-  }, required: ['reason', 'turn'], additionalProperties: false },
-  annotations: { readOnlyHint: false, destructiveHint: false },
+    turn: finishTurnFields,
+  }, required: ['reason'], oneOf: [
+    { required: ['goal', 'receipt'], not: { required: ['turn'] } },
+    { required: ['turn'], not: { anyOf: ['goal', 'receipt', 'gap'].map(key => ({ required: [key] })) } },
+  ], additionalProperties: false },
+  // Closing a read cursor only updates the session's bookkeeping, just like a paged read.
+  annotations: { readOnlyHint: true, destructiveHint: false },
 };
 const turnKinds: ReadonlyMap<string, MemoryReadTurnActionType['kind']> = new Map([
   [search.name, 'search'], [brief.name, 'brief'], [sourceTool.name, 'source'],
-  ['read_project_material', 'material'], [finishTurn.name, 'finish'],
+  ['read_project_material', 'material'], ['recall_experiences', 'experiences'], [finishTurn.name, 'finish'],
 ]);
 
-function parseReadTurn(kind: MemoryReadTurnActionType['kind'], { turn, ...fields }: Record<string, unknown>) {
-  const options = MemoryReadTurnOptions.safeParse(turn);
-  if (!options.success || (kind === 'finish' && options.data.receipt === undefined)) {
-    throw new AgentToolInputError('turn 需要有效的 goal，结束轮次还需要 receipt。');
+function parseReadTurn(kind: MemoryReadTurnActionType['kind'], args: Record<string, unknown>, managedTask: boolean) {
+  const normalized = normalizeMemoryReadTurnToolInput(args);
+  if (!normalized.ok) throw new AgentToolInputError(normalized.error);
+  const { turn, args: fields } = normalized;
+  if (kind === 'finish' && (!turn || (!managedTask && !turn.receipt))) {
+    throw new AgentToolInputError(managedTask ? '结束单题轮次需要 goal。' : '结束轮次需要 goal 和当前 receipt。');
   }
+  if (!turn) return;
   if (Object.hasOwn(fields, 'context_receipt') || Object.hasOwn(fields, 'kind')) {
-    throw new AgentToolInputError('读取轮次只使用 turn.receipt，动作由工具名称确定。');
+    throw new AgentToolInputError('读取轮次使用 receipt，不能与 context_receipt 或自定义 kind 一起传。');
   }
   let action: Record<string, unknown> = { ...fields, kind };
   if (kind === 'material') {
@@ -80,8 +92,13 @@ function parseReadTurn(kind: MemoryReadTurnActionType['kind'], { turn, ...fields
     if (Object.hasOwn(range, 'source')) throw new AgentToolInputError('读取资料轮次需传 sourceCitation。');
     action = { ...range, kind, source: sourceCitation };
   }
-  const input = MemoryReadTurnInput.safeParse({ ...options.data, action });
-  if (!input.success) throw new AgentToolInputError(`读取轮次的 ${kind} 参数无效。`);
+  if (managedTask && kind === 'finish' && !turn.receipt) {
+    const parsed = MemoryReadTurnAction.safeParse(action);
+    if (!parsed.success) throw new AgentToolInputError('结束单题轮次需要 reason 为 sufficient 或 clarify。');
+    return { ...turn, action: parsed.data };
+  }
+  const input = MemoryReadTurnInput.safeParse({ ...turn, action });
+  if (!input.success) throw new AgentToolInputError(`读取轮次的 ${kind} 参数无效。${input.error.issues.map(issue => `${issue.path.join('.') || 'arguments'} ${issue.message}`).join('。')}`);
   return input.data;
 }
 const documentTool = {
@@ -106,6 +123,34 @@ const personalReadTool = {
   inputSchema: { type: 'object', properties: { source: { type: 'string', minLength: 20, maxLength: 20 } }, required: ['source'], additionalProperties: false },
   annotations: { readOnlyHint: true },
 };
+const strictModeHidden = new Set([documentTool.name, personalListTool.name, personalReadTool.name]);
+const strictDescriptions: Record<MemoryReadTurnActionType['kind'], string> = {
+  search: '按编号、错误码或主题搜索。返回候选证据与来源。请传 scope 和本次用途 goal。',
+  brief: '读取近期项目背景或本人偏好。选择 scope=project 或 scope=personal，并传 goal。',
+  source: '展开检索返回的来源。把证据条目的 source 原样放入 source，传对应 scope、goal 和最新 receipt。',
+  material: '按精确修订 sourceCitation 展开当前项目资料正文。offset/limit 按 UTF-16 字符计。继续时复制最新 receipt。',
+  experiences: '按系统、版本和症状查适用经验。按项目或个人选择 scope，使用 goal 和本轮最新 receipt。',
+  finish: '结束已有轮次。复制最新 receipt、沿用 goal，依据充分用 reason=sufficient，仍须澄清用 reason=clarify。',
+};
+const taskDescriptions: Record<MemoryReadTurnActionType['kind'], string> = {
+  search: '按错误码、编号或主题搜索候选证据。拿到定位卡后，按需展开条目的 source；该任务的轮次回执由宿主续接。',
+  brief: '读取近期项目背景（scope=project）或本人格式和偏好（scope=personal）。沿用本题 goal。',
+  source: '展开证据原文。把搜索结果中的 source 完整复制到本工具的 source，沿用本题 goal 和该来源 scope。',
+  material: '按精确修订 sourceCitation 展开当前项目资料正文。offset/limit 按 UTF-16 字符计，沿用本题 goal。',
+  experiences: '按系统、版本和症状查适用经验，传 scope 和本题 goal。',
+  finish: '结束本题的取证。传本题 goal 和 reason，依据充分选 sufficient，需要澄清时选 clarify。',
+};
+
+function strictReadSchema(kind: MemoryReadTurnActionType['kind'], input: { properties?: Record<string, unknown>; required?: string[] }, managedTask: boolean) {
+  const { context_receipt: _oldReceipt, turn: _turn, receipt: _receipt, ...fields } = input.properties ?? {};
+  const { sourceCitation, offset, limit } = fields;
+  const properties = kind === 'material' ? { sourceCitation, offset, limit } : fields;
+  const required = kind === 'material' ? ['sourceCitation'] : [...(input.required ?? [])];
+  if (kind === 'search' || kind === 'source') required.push('scope');
+  if (kind === 'finish' && !managedTask) required.push('receipt');
+  const { receipt, ...options } = strictTurnFields;
+  return { type: 'object', properties: { ...properties, ...options, ...(!managedTask ? { receipt } : {}) }, required: [...required, 'goal'], additionalProperties: false };
+}
 
 const connectionTools = [
   { name: 'get_connection_context', description: '查看当前平台登录和默认项目；不需要工作区绑定。未登录时返回登录指引。项目未选时先 list_projects，再在项目工具参数中明确传 projectCode，不能自动选择第一个项目或在宿主安装目录写入绑定。',
@@ -119,25 +164,33 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-export function listAgentTools(options: AgentToolOptions = {}) {
+export function listAgentTools(options: AgentToolOptions = {}, managedTask = false) {
   const fixed = options.lockProject && options.projectCode;
+  const strict = agentRequiresMemoryTurn(options);
   return [...connectionTools, ...platformSkillDefinitions, ...[search, brief, sourceTool, finishTurn, documentTool, personalListTool, personalReadTool,
-    ...agentCapabilityDefinitions(options)].map(tool => ({ ...tool,
-    description: tool.description + (tool.name === 'read_project_material' ? ' 启用 turn 时只支持精确修订 sourceCitation 和 UTF-16 字符 offset/limit。'
-      : tool.name === search.name || tool.name === sourceTool.name ? ' 启用 turn 时必须明确 scope。' : '')
-      + (fixed ? ' 此连接只查询已固定的项目；无需重复传项目编码。' : [personalListTool.name, personalReadTool.name].includes(tool.name)
-      ? ' 可选 projectCode 限定项目；无需为账号通用偏好查找或绑定项目。'
-      : ' 可显式传 projectCode；省略时采用启动 --project 或有效工作区绑定，未选择项目时先 list_projects。'),
-    inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties,
-      ...(turnKinds.has(tool.name) && tool.name !== finishTurn.name ? { turn: turnSchema } : {}),
-      ...(tool.name === sourceTool.name ? { scope: { type: 'string', enum: ['project', 'personal'], description: '仅开启 turn 时提供。' } } : {}),
-      projectCode: { ...z.toJSONSchema(PublicCodeSchema), description: fixed ? '省略或使用此连接固定的项目编号。' : '本次调用的准确项目编号；不改变连接的默认项目或本机绑定。' } } },
-  }))];
+    ...agentCapabilityDefinitions(options, managedTask)].filter(tool => !strict || !strictModeHidden.has(tool.name)).map(tool => {
+    const kind = turnKinds.get(tool.name);
+    const schema = strict && kind ? strictReadSchema(kind, tool.inputSchema, managedTask) : tool.inputSchema;
+    const description = strict && kind ? (managedTask ? taskDescriptions : strictDescriptions)[kind] : tool.description
+      + (kind === 'material' ? ' 轮次读取支持精确修订 sourceCitation 和 UTF-16 字符 offset/limit。'
+        : kind === 'search' || kind === 'source' ? ' 轮次读取须明确 scope。' : '');
+    return { ...tool,
+      description: description + (fixed ? ' 此连接已固定项目，直接省略 projectCode。' : [personalListTool.name, personalReadTool.name].includes(tool.name)
+        ? ' 可选 projectCode 限定项目；无需为账号通用偏好查找或绑定项目。'
+        : ' 可显式传 projectCode；省略时采用启动 --project 或有效工作区绑定，未选择项目时先 list_projects。'),
+      inputSchema: { ...schema, properties: { ...schema.properties,
+        ...(!strict && kind && kind !== 'finish' ? turnFields : {}),
+        ...(strict && fixed && kind ? {} : { projectCode: { ...z.toJSONSchema(PublicCodeSchema), description: fixed
+          ? '省略或使用此连接固定的项目编号。' : '本次调用的准确项目编号；不改变连接的默认项目或本机绑定。' } }),
+      } },
+    };
+  })];
 }
 
 /** Both CLI and MCP call this session. Identity and working-context receipts are transport independent. */
-export function createAgentToolSession(options: AgentToolOptions = {}) {
+export function createAgentToolSession(options: AgentToolOptions = {}, task?: MemoryTaskTurn) {
   const connection = createAgentConnection(options);
+  const strict = agentRequiresMemoryTurn(options);
   const receipts = new MemoryContextReceipts();
   const workingStores = new Map<string, ReturnType<typeof createMemoryWorkingContextStore>>();
   const activeEpochs = new Map<string, string>();
@@ -149,17 +202,19 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
     if (!store) { store = createMemoryWorkingContextStore(context.owner, session); workingStores.set(context.owner, store); }
     return store;
   }
-  async function readSources(context: MemoryContext, sources: string[]) {
+  async function readSources(context: MemoryContext, sources: string[], scope?: 'project' | 'personal') {
     if (!sources.length) return [];
-    const rows = valueOf(await context.client.request<unknown[]>('POST', context.route + '/sources', { sources }));
-    if (!Array.isArray(rows) || rows.some(row => !record(row) || typeof row.source !== 'string' || !sources.includes(row.source))) {
+    const rows = valueOf(await context.client.request<unknown[]>('POST', context.route + '/sources', { sources, ...(scope ? { scope } : {}) }));
+    if (!Array.isArray(rows) || rows.some(row => !record(row) || typeof row.source !== 'string' || !sources.includes(row.source) || (scope && row.scope !== scope))) {
       throw new DomainError('memory_invalid_sources', '平台来源回读失败。');
     }
     return rows as Record<string, unknown>[];
   }
   const content = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
   const session = {
+    async close() { await task?.close(); },
     async resource(uri: string) {
+      if (strict) throw new AgentToolInputError('严格轮次请通过记忆工具读取。');
       const resource = resources.find(entry => entry.uri === uri);
       if (!resource) throw new AgentToolInputError('Resource not found');
       let context: MemoryContext;
@@ -176,6 +231,7 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
     },
     async call(name: string, args: unknown) {
       if (args === undefined) args = {};
+      if (strict && strictModeHidden.has(name)) throw new AgentToolInputError('严格轮次请通过记忆简报、搜索或资料工具读取。');
       if (name === 'get_connection_context') {
         if (!record(args) || Object.keys(args).length) throw new AgentToolInputError('Expected empty connection context arguments');
         return content(await connection.getContext());
@@ -202,17 +258,21 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
         args = rest;
       }
       const boundContext = () => connection.projectContext(projectCode);
+      const runTurn: RunToolMemoryTurn | undefined = task ? (turn, send, finishing) => task.run(boundContext, turn, send, finishing) : undefined;
       const turnKind = turnKinds.get(name);
-      if (turnKind && (name === finishTurn.name || (record(args) && Object.hasOwn(args, 'turn')))) {
-        if (!record(args)) throw new AgentToolInputError('需要提供有效的读取轮次参数。');
-        const input = parseReadTurn(turnKind, args);
-        const context = boundContext();
-        const data = valueOf(await context.client.request('POST', context.route + '/read-turn', input));
+      if (turnKind && (strict || turnKind === 'finish') && !record(args)) throw new AgentToolInputError('需要提供有效的读取轮次参数。');
+      if (turnKind && record(args)) assertRequiredMemoryTurn(args, options);
+      const input = turnKind && record(args) ? parseReadTurn(turnKind, args, Boolean(task)) : undefined;
+      if (input) {
+        const { action, ...turn } = input;
+        const send = (context: MemoryContext, current: typeof turn) =>
+          context.client.request('POST', context.route + '/read-turn', { ...current, action }).then(valueOf);
+        const data = runTurn ? await runTurn(turn, send, action.kind === 'finish') : await send(boundContext(), turn);
         boundContext();
         return content(data);
       }
       if (hasAgentCapability(name, options)) {
-        const data = await executeAgentCapability(boundContext(), name, args, options);
+        const data = await executeAgentCapability(boundContext(), name, args, options, runTurn);
         boundContext();
         return content(data);
       }
@@ -265,7 +325,7 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
       const isBrief = name === brief.name;
       const isSource = name === sourceTool.name;
       const common = ['context_receipt'];
-      const keys = isBrief ? ['scope', ...common] : isSource ? ['source', ...common] : ['query', 'alternates', 'scope', 'dateFrom', 'dateTo', 'budgetChars', ...common];
+      const keys = isBrief ? ['scope', ...common] : isSource ? ['source', 'scope', ...common] : ['query', 'alternates', 'scope', 'dateFrom', 'dateTo', 'budgetChars', ...common];
       const validSearchExtras = name !== search.name || !record(args) || (
         (args.alternates === undefined || (Array.isArray(args.alternates) && args.alternates.length <= 4 &&
           args.alternates.every(item => typeof item === 'string' && item.trim().length > 0 && item.trim().length <= 128))) &&
@@ -276,10 +336,10 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
       );
       if (!record(args) || Object.keys(args).some(key => !keys.includes(key)) || !validSearchExtras ||
           (args.context_receipt !== undefined && (typeof args.context_receipt !== 'string' || !args.context_receipt || args.context_receipt.length > 64)) ||
-          (isBrief ? (args.scope !== 'project' && args.scope !== 'personal')
+          (args.scope !== undefined && args.scope !== 'project' && args.scope !== 'personal') ||
+          (isBrief ? args.scope === undefined
           : isSource ? typeof args.source !== 'string' || !args.source || args.source.length > 64
-          : typeof args.query !== 'string' || !args.query.trim() || args.query.trim().length > 256 ||
-            (args.scope !== undefined && args.scope !== 'project' && args.scope !== 'personal'))) {
+          : typeof args.query !== 'string' || !args.query.trim() || args.query.trim().length > 256)) {
         throw new AgentToolInputError('Expected a memory read with its documented arguments');
       }
       const context = boundContext();
@@ -290,14 +350,15 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
       const resetReason = snapshot && (activeEpoch === undefined && snapshot.sources.length ? 'process_restart' : snapshot.reason);
       const base = receipts.begin(context.owner, args.context_receipt as string | undefined, snapshot?.epoch);
       if (restoring) base.sources = new Map(snapshot.sources.map(ref => [ref.source, { version: ref.version }]));
-      const data = isSource ? await readSources(context, [String(args.source)]) :
+      const sourceScope = isSource ? args.scope : undefined;
+      const data = isSource ? await readSources(context, [String(args.source)], sourceScope) :
         isBrief ? await readMemoryBrief(context, args.scope) : await searchMemory(context, String(args.query), args.scope, {
           alternates: args.alternates as string[] | undefined,
           dateFrom: args.dateFrom as string | undefined,
           dateTo: args.dateTo as string | undefined,
           budgetChars: args.budgetChars as number | undefined,
         });
-      const verified = await readSources(context, [...base.sources.keys()]);
+      const verified = await readSources(context, [...base.sources.keys()], sourceScope);
       boundContext();
       if (isSource && !data.length) throw new DomainError('memory_source_unavailable', '该来源当前不可读，请重新检索。');
       const result = receipts.finish(base, restoring ? [...data, ...verified] : data, verified, {
@@ -320,8 +381,14 @@ export function createAgentToolSession(options: AgentToolOptions = {}) {
 }
 
 // MCP stdio uses newline-delimited JSON-RPC. Stdout contains protocol frames only.
-export async function serveMemoryMcp(options: AgentToolOptions = {}) {
-  const session = createAgentToolSession(options);
+export async function serveMemoryMcp(options: AgentToolOptions & { memoryTaskId?: string } = {}) {
+  const strict = agentRequiresMemoryTurn(options);
+  const taskId = options.memoryTaskId ?? process.env.TSP_MEMORY_TASK_ID;
+  if (taskId !== undefined && (!strict || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/u.test(taskId))) {
+    throw new DomainError('memory_task_invalid', '单题任务需要简短的任务 ID 和严格轮次模式。');
+  }
+  const task = taskId === undefined ? undefined : new MemoryTaskTurn();
+  const session = createAgentToolSession(options, task);
   let initialized = false;
   const reply = (id: unknown, fields: Record<string, unknown>) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...fields }) + '\n');
   const fail = (id: unknown, code: number, message: string) => reply(id, { error: { code, message } });
@@ -338,24 +405,26 @@ export async function serveMemoryMcp(options: AgentToolOptions = {}) {
       if (typeof params.protocolVersion !== 'string') { fail(id, -32602, 'Missing protocolVersion'); return; }
       initialized = true;
       reply(id, { result: { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
-        capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'tsp-memory', version: '0.3.1' },
+        capabilities: { tools: {}, ...(!strict ? { resources: {} } : {}) }, serverInfo: { name: 'tsp-memory', version: '0.3.1' },
         instructions: [
           ...(options.readOnly ? ['该 MCP 仅提供只读检索。'] : []),
           options.lockProject && options.projectCode ? '此连接固定当前项目。用 get_connection_context 核实账号和项目，后续调用沿用此项目。'
             : '平台连接与项目选择相互独立。首次需要项目资料但默认项目不明时，用 get_connection_context 查看账号和默认项目，list_projects 按操作者意图查找准确项目；随后在工具参数中传 projectCode，或使用启动 --project。不要自动选第一个项目，不要在 DSH 等宿主的安装目录创建工作区绑定。已明确项目后不必每题重复发现；不同项目的回执不能混用。',
-          ...projectRetrievalPolicy,
+          ...(task ? projectRetrievalPolicy.filter(line => line !== memoryTurnGuidance) : projectRetrievalPolicy),
+          task ? '此连接只用于当前一道题。首次取证选择顶层 goal（diagnosis 排障、release 发布、format 本人格式、context 项目背景、general 其他）。同题各步沿用 goal。宿主续接回执。需要原文时将证据的 source 原样传入，查询本人格式用 scope="personal"。根据 evidence 和 gaps 选下一步；有结论或确需澄清时调用 finish_memory_read，传 goal 和 reason。'
+            : strict ? strictMemoryTurnGuidance : '本机工具查询我的格式或工作习惯时，优先 list_personal_memories；已知偏好条目编号时用 read_personal_memory。按问题查本人既往记录时用 search_memory 并传 scope: "personal"。',
         ].join('\n') } });
     } else if (msg.method === 'ping') reply(id, { result: {} });
     else if (!initialized) fail(id, -32002, 'Initialize the server first');
-    else if (msg.method === 'tools/list') reply(id, { result: { tools: listAgentTools(options) } });
+    else if (msg.method === 'tools/list') reply(id, { result: { tools: listAgentTools(options, Boolean(task)) } });
     else if (msg.method === 'resources/list' || msg.method === 'resources/templates/list') {
       if (params.cursor !== undefined) { fail(id, -32602, 'Invalid cursor'); return; }
-      reply(id, { result: msg.method === 'resources/list' ? { resources } : { resourceTemplates: [] } });
+      reply(id, { result: msg.method === 'resources/list' ? { resources: strict ? [] : resources } : { resourceTemplates: [] } });
     } else if (msg.method === 'resources/read') {
       if (typeof params.uri !== 'string' || Object.keys(params).some(key => key !== 'uri' && key !== '_meta')) {
         fail(id, -32602, 'Expected a resource URI'); return;
       }
-      if (!resources.some(resource => resource.uri === params.uri)) { fail(id, -32002, 'Resource not found'); return; }
+      if (strict || !resources.some(resource => resource.uri === params.uri)) { fail(id, -32002, 'Resource not found'); return; }
       try { reply(id, { result: await session.resource(params.uri) }); }
       catch (error) { fail(id, -32603, error instanceof DomainError ? error.code : 'memory_read_failed'); }
     } else if (msg.method === 'tools/call') {
@@ -380,4 +449,5 @@ export async function serveMemoryMcp(options: AgentToolOptions = {}) {
     if (pending.length > 65536) throw new DomainError('mcp_frame_too_large', 'MCP 消息超出上限');
   }
   if (pending.trim()) await frame(pending);
+  await session.close();
 }

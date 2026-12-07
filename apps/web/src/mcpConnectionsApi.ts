@@ -7,6 +7,8 @@ export interface McpConnection {
   name: string;
   projectCode: string | null;
   allowPersonalMemory: boolean;
+  allowPersonalExperienceWrite?: boolean;
+  allowProjectExperienceWrite?: boolean;
   allowPersonalPlugins?: boolean;
   allowTaskWrite: boolean;
   allowWorkspaceWrite?: boolean;
@@ -25,6 +27,8 @@ export interface McpConnection {
 export interface CreateMcpConnectionInput {
   name: string;
   allowPersonalMemory: boolean;
+  allowPersonalExperienceWrite?: boolean;
+  allowProjectExperienceWrite?: boolean;
   allowPersonalPlugins?: boolean;
   allowTaskWrite: boolean;
   allowWorkspaceWrite?: boolean;
@@ -41,6 +45,8 @@ export interface McpAuthorizationRequest {
   requestedTaskWrite: boolean;
   requestedWorkspaceWrite?: boolean;
   requestedPersonalMemory: boolean;
+  requestedPersonalExperienceWrite?: boolean;
+  requestedProjectExperienceWrite?: boolean;
   requestedPersonalPlugins?: boolean;
 }
 

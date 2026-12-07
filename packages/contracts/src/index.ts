@@ -3,6 +3,7 @@ export * from './public-code.js';
 export * from './schemas.js';
 export * from './handover.js';
 export * from './memory.js';
+export * from './memory-experiences.js';
 export * from './baseline.js';
 export * from './testing.js';
 

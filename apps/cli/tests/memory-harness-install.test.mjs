@@ -147,6 +147,139 @@ test('Codex digests stage without body, verified native turns span new sessions 
   assert.equal(offline.latestCapture.refreshErrorCode, 'memory_capture_not_found');
 });
 
+test('Codex lifecycle sends an observed test through the local outbox and live API to private experience',
+  { skip: !process.env.TSP_TEST_DATABASE_URL, timeout: 60000 }, async t => {
+    const { withIntegrityFixture } = await import('../../../scripts/orphan-fixture.mjs');
+    const { createTestingUseCases } = await import('@team-synergy/application');
+    const { buildServer } = await import('../../core-api/dist/server.js');
+    const { processNextMemoryCapture } = await import('../../core-api/dist/memory-capture-queue.js');
+    const f = await harnessFixture(t);
+    const previousEnabled = process.env.TSP_MEMORY_ENABLED;
+    t.after(() => {
+      if (previousEnabled === undefined) delete process.env.TSP_MEMORY_ENABLED;
+      else process.env.TSP_MEMORY_ENABLED = previousEnabled;
+    });
+    process.env.TSP_MEMORY_ENABLED = '1';
+    await withIntegrityFixture(process.env.TSP_TEST_DATABASE_URL, 'codexexperiencehook', async db => {
+      const q = (text, values = []) => db.$client.query(text, values).then(result => result.rows[0]);
+      const project = await q("select id,code from projects where name='Fixture A'");
+      const owner = await q("select id,code from users where account='integrity.fixture'");
+      const task = await q("select code from tasks where title='Fixture task'");
+      const peer = await q("insert into users(account,display_name,created_at) values('hook.peer','Peer',now()) returning id,code");
+      await q("insert into members(project_id,principal_id,role,display_name,created_at) values($1,$2,'viewer','Peer',now())", [project.id, peer.id]);
+      const device = async user => {
+        const token = 'codex-experience-hook-' + user.code;
+        await q("insert into devices(principal_id,device_name,credential_hash,created_at) values($1,'hook-fixture',$2,now())",
+          [user.id, createHash('sha256').update(token).digest('hex')]);
+        return token;
+      };
+      const token = await device(owner), peerToken = await device(peer);
+      const actor = { projectCode: project.code, principalCode: owner.code };
+      const conditions = { system: '结算服务', version: 'v3.2', symptom: '结算等待超时' };
+      const action = '检查连接池指标', observation = '连接等待时间恢复正常';
+      const testing = createTestingUseCases(db);
+      const definition = await testing.createCase({ ...actor, input: { title: conditions.symptom, steps: [{ action, expected: observation }] } });
+      assert.equal(definition.ok, true, JSON.stringify(definition));
+      const execution = await testing.createExecution({ ...actor, input: { title: '连接池验证', environment: conditions.system,
+        tested_version: conditions.version, task_code: task.code, results: [{ case_code: definition.data.code,
+          case_revision: definition.data.current_revision, result: 'pass', actual_result: observation }] } });
+      assert.equal(execution.ok, true, JSON.stringify(execution));
+      const original = execution.data.results[0].result_code;
+      const body = `实测记录 ${original}：${action} → ${observation}`;
+
+      const app = await buildServer({ db, logger: false });
+      try {
+        const api = await app.listen({ host: '127.0.0.1', port: 0 });
+        f.env.ACP_API_URL = api;
+        writeFileSync(path.join(f.member, 'auth.json'), JSON.stringify({ ...f.auth, api_url: api, user_code: owner.code, device_token: token }));
+        writeFileSync(path.join(f.cwd, '.agent', 'bound-project.yaml'), `project_code: ${project.code}\napi_url: ${api}\nbound_at: fixture\n`);
+        const request = async (route, payload, credential = token) => {
+          const response = await fetch(`${api}/projects/${project.code}/memory/${route}`, { signal: AbortSignal.timeout(5000),
+            method: payload === undefined ? 'GET' : 'POST', headers: { authorization: `Bearer ${credential}`,
+              ...(payload === undefined ? {} : { 'content-type': 'application/json' }) },
+            ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
+          const result = await response.json();
+          assert.equal(response.status, route === 'capture-events' ? 202 : 200, JSON.stringify(result));
+          return result.data;
+        };
+        const installed = await f.install();
+        assert.equal(installed.code, 0, JSON.stringify(installed.value));
+        const installationFile = installed.value.data.installationFile;
+        const registration = JSON.parse(readFileSync(installationFile, 'utf8'));
+        const session = 'experience-hook-session';
+        const transcript = nativeTranscript(f, session);
+        // Exercise the installed CLI lifecycle with native-format callbacks and transcript, without a model host.
+        const invoke = (name, extra) => f.run(['event', '--installation', installationFile], event(f, transcript, session, name, extra));
+        assert.deepEqual((await invoke('SessionStart')).value, {});
+        async function submit(turn) {
+          await invoke('UserPromptSubmit', { turn_id: turn, prompt: body });
+          transcript.append(turn, body);
+          const stop = { turn_id: turn, stop_hook_active: false };
+          assert.deepEqual((await invoke('Stop', stop)).value, {});
+          return stop;
+        }
+        async function acceptedJob(turn) {
+          const expected = nativeCaptureEventId('codex', session, turn);
+          const deadline = Date.now() + 10000;
+          let job;
+          while (Date.now() < deadline) {
+            job = await q('select code,status,payload_json from memory_capture_jobs where event_key=$1', [expected]);
+            if (job && localRows(registration, session).some(row => row.event_id === expected && row.state === 'accepted')) break;
+            await new Promise(resolve => setTimeout(resolve, 30));
+          }
+          assert.ok(job, 'native outbox never delivered to the real capture-events route');
+          assert.ok(localRows(registration, session).some(row => row.event_id === expected && row.state === 'accepted'));
+          assert.equal(JSON.parse(job.payload_json).sourceText, body);
+          assert.equal(job.status, 'pending');
+          return job;
+        }
+
+        const stop = await submit('first-observation');
+        const job = await acceptedJob('first-observation');
+        assert.deepEqual(await processNextMemoryCapture(db), { captureCode: job.code, status: 'completed' });
+        const receipt = await request(`captures/${job.code}`);
+        assert.equal(receipt.resultCurrent, true);
+        assert.deepEqual(receipt.result.items, []);
+        const [clue] = await request('experiences/search', { scope: 'personal', conditions });
+        assert.equal(clue.state, 'clue');
+        assert.equal(clue.independentCount, 1);
+        assert.equal(clue.evidence[0].source, original);
+        assert.equal(receipt.result.experience.experience, clue.experience);
+        assert.equal(receipt.result.experience.source, clue.source);
+        assert.deepEqual(await request('experiences/search', { scope: 'project', conditions }), []);
+        assert.deepEqual(await request('experiences/search', { scope: 'personal', conditions }, peerToken), []);
+        assert.deepEqual(await request('experiences/search', { scope: 'project', conditions }, peerToken), []);
+        assert.equal((await q('select count(*)::int as n from memory_fragments')).n, 0);
+
+        await invoke('Stop', stop);
+        const sameEvent = await request('capture-events', JSON.parse(job.payload_json));
+        assert.equal(sameEvent.captureCode, job.code);
+        assert.equal(sameEvent.result.experience.experience, clue.experience);
+        assert.equal(await processNextMemoryCapture(db), null);
+        assert.equal(localRows(registration, session).length, 1);
+        assert.equal((await q('select count(*)::int as n from memory_capture_jobs')).n, 1);
+        assert.equal((await q('select count(*)::int as n from memory_experience_revisions')).n, 1);
+
+        const withdrawn = await request('experiences/manage', { scope: 'personal', experience: clue.experience, operation: 'withdraw',
+          expectedRevision: clue.revision, eventId: 'withdraw-hook-experience', reason: '本人撤回实测经验' });
+        assert.equal(withdrawn.state, 'withdrawn');
+        assert.equal((await request(`captures/${job.code}`)).result.experience, undefined);
+        assert.equal((await request('capture-events', JSON.parse(job.payload_json))).result.experience, undefined);
+        await submit('new-observation-after-withdrawal');
+        const newJob = await acceptedJob('new-observation-after-withdrawal');
+        assert.notEqual(newJob.code, job.code);
+        assert.deepEqual(await processNextMemoryCapture(db), { captureCode: newJob.code, status: 'skipped', errorCode: 'memory_no_material' });
+        assert.equal((await request(`captures/${newJob.code}`)).result, undefined);
+        assert.deepEqual(await request('experiences/search', { scope: 'personal', conditions }), []);
+        assert.deepEqual(await request('experiences/search', { scope: 'project', conditions }), []);
+        assert.equal((await q('select count(*)::int as n from memory_experiences')).n, 1);
+        assert.equal((await q('select count(*)::int as n from memory_experience_revisions')).n, 2);
+        assert.equal((await q('select count(*)::int as n from memory_fragments')).n, 0);
+        assert.deepEqual(f.posts, [], 'the fake fixture API must never receive the native event');
+      } finally { await app.close(); }
+    });
+  });
+
 test('Codex rejects subagents, unverified Desktop versions, mirrors, automatic continuations and account changes', async t => {
   const f = await harnessFixture(t), installed = (await f.install()).value.data;
   const registration = JSON.parse(readFileSync(installed.installationFile, 'utf8'));

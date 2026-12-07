@@ -23,6 +23,10 @@ const parents = {
   code_understanding_excerpt_budgets: 'project_id:projects',
   memory_capture_jobs: 'project_id:projects principal_id:users',
   memory_capture_receipts: 'project_id:projects principal_id:users topic_id:requirement_topics requirement_id:requirements',
+  memory_experiences: 'project_id:projects owner_id:users',
+  memory_experience_revisions: 'experience_id:memory_experiences created_by:users',
+  memory_experience_evidence: 'revision_id:memory_experience_revisions',
+  memory_experience_events: 'project_id:projects principal_id:users revision_id:memory_experience_revisions',
   memory_fragments: 'receipt_id:memory_capture_receipts entry_id:requirement_topic_entries adopted_from_id:memory_fragments root_id:memory_fragments supersedes_id:memory_fragments withdrawn_by:users',
   memory_projection_jobs: 'fragment_id:memory_fragments project_document_revision_id:project_document_revisions material_index_id:project_material_index_versions',
   memory_read_turns: 'project_id:projects principal_id:users',
@@ -199,9 +203,10 @@ const projectScopes: Record<string,string> = {
 for (const table of ['project_repositories','project_workspaces','project_document_folders','project_documents','system_agent_jobs','code_hosted_analysis_jobs',
   'project_modules','project_phases','project_milestones','requirement_documents','requirement_ideas','requirement_topics','design_prototypes',
   'architecture_documents','features','requirement_baselines','context_snapshots','artifacts','context_graphs','test_cases','test_assets',
-  'test_executions','agent_plugins','intake_batches','intake_bindings','project_skill_installations','memory_capture_jobs','memory_capture_receipts','memory_read_turns','memory_revocations','project_memory_bindings','project_memory_digests','remote_mcp_grants']) projectScopes[table] = `SELECT id,project_id FROM ${table}`;
+  'test_executions','agent_plugins','intake_batches','intake_bindings','project_skill_installations','memory_capture_jobs','memory_capture_receipts','memory_read_turns','memory_revocations','memory_experiences','memory_experience_events','project_memory_bindings','project_memory_digests','remote_mcp_grants']) projectScopes[table] = `SELECT id,project_id FROM ${table}`;
 for (const [table,column,target] of [
   ['memory_fragments','receipt_id','memory_capture_receipts'],['memory_projection_jobs','fragment_id','memory_fragments'],
+  ['memory_experience_revisions','experience_id','memory_experiences'],['memory_experience_evidence','revision_id','memory_experience_revisions'],
   ['project_document_revisions','document_id','project_documents'],['requirement_document_revisions','document_id','requirement_documents'],
   ['architecture_document_revisions','document_id','architecture_documents'],['design_prototype_revisions','prototype_id','design_prototypes'],
   ['requirement_topic_entries','topic_id','requirement_topics'],['requirement_topic_ideas','topic_id','requirement_topics'],

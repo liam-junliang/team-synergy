@@ -840,6 +840,8 @@ export const remoteMcpOAuthRequests = pgTable('remote_mcp_oauth_requests', {
   requested_workspace_write: boolean('requested_workspace_write').notNull().default(false),
   requested_personal_memory: boolean('requested_personal_memory').notNull(),
   requested_personal_plugins: boolean('requested_personal_plugins').notNull().default(false),
+  requested_personal_experience_write: boolean('requested_personal_experience_write').notNull().default(false),
+  requested_project_experience_write: boolean('requested_project_experience_write').notNull().default(false),
   browser_session_code: text('browser_session_code'),
   principal_id: bigint('principal_id', { mode: 'bigint' }).references(() => users.id, { onDelete: 'cascade' }),
   project_id: bigint('project_id', { mode: 'bigint' }).references(() => projects.id, { onDelete: 'cascade' }),
@@ -847,6 +849,8 @@ export const remoteMcpOAuthRequests = pgTable('remote_mcp_oauth_requests', {
   allow_workspace_write: boolean('allow_workspace_write').notNull().default(false),
   allow_personal_memory: boolean('allow_personal_memory').notNull().default(false),
   allow_personal_plugins: boolean('allow_personal_plugins').notNull().default(false),
+  allow_personal_experience_write: boolean('allow_personal_experience_write').notNull().default(false),
+  allow_project_experience_write: boolean('allow_project_experience_write').notNull().default(false),
   code_hash: text('code_hash'),
   expires_at: timestamp('expires_at', { withTimezone: true }).notNull(),
 }, (t) => [
@@ -874,6 +878,8 @@ export const remoteMcpGrants = pgTable('remote_mcp_grants', {
   >(),
   allow_personal_memory: boolean('allow_personal_memory').notNull().default(false),
   allow_personal_plugins: boolean('allow_personal_plugins').notNull().default(false),
+  allow_personal_experience_write: boolean('allow_personal_experience_write').notNull().default(false),
+  allow_project_experience_write: boolean('allow_project_experience_write').notNull().default(false),
   allow_task_write: boolean('allow_task_write').notNull().default(false),
   allow_workspace_write: boolean('allow_workspace_write').notNull().default(false),
   created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -1889,6 +1895,76 @@ export const memoryReadTurns = pgTable('memory_read_turns', {
   check('ck_memory_read_turns_status', sql`${t.status} IN ('continue', 'finished', 'clarify', 'budget_exhausted')`),
   check('ck_memory_read_turns_budget', sql`${t.remaining_calls} BETWEEN 0 AND 8 AND ${t.remaining_chars} BETWEEN 0 AND 8000`),
   check('ck_memory_read_turns_metadata', sql`jsonb_typeof(${t.metadata}) = 'object' AND octet_length(${t.metadata}::text) <= 32000`),
+]);
+
+export const memoryExperiences = pgTable('memory_experiences', {
+  id: identityId(),
+  code: publicCode(),
+  project_id: bigint('project_id', { mode: 'bigint' }).notNull().references(() => projects.id),
+  owner_id: bigint('owner_id', { mode: 'bigint' }).notNull().references(() => users.id),
+  scope: text('scope', { enum: ['personal', 'project'] }).notNull(),
+  reconcile_after: timestamp('reconcile_after', { withTimezone: true }),
+}, t => [
+  ...codeConstraints('memory_experiences', t),
+  index('idx_memory_experiences_scope').on(t.project_id, t.scope, t.owner_id, t.id),
+  index('idx_memory_experiences_reconcile').on(t.reconcile_after, t.id).where(sql`${t.reconcile_after} IS NOT NULL`),
+  check('ck_memory_experiences_scope', sql`${t.scope} IN ('personal', 'project')`),
+]);
+
+export const memoryExperienceRevisions = pgTable('memory_experience_revisions', {
+  id: identityId(),
+  code: publicCode(),
+  experience_id: bigint('experience_id', { mode: 'bigint' }).notNull().references(() => memoryExperiences.id, { onDelete: 'cascade' }),
+  revision: integer('revision').notNull(),
+  created_by: bigint('created_by', { mode: 'bigint' }).references(() => users.id),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  state: text('state', { enum: ['clue', 'verified', 'needs_review', 'withdrawn'] }).notNull(),
+  conditions: jsonb('conditions').$type<{ system: string; version: string; symptom: string }>().notNull(),
+  condition_key: varchar('condition_key', { length: 64 }).notNull(),
+  fingerprint: varchar('fingerprint', { length: 64 }).notNull(),
+  recommendation: text('recommendation').notNull(),
+  observation: text('observation').notNull(),
+  managed: boolean('managed').notNull().default(false),
+  counterexample_pending: boolean('counterexample_pending').notNull().default(false),
+  independent_count: integer('independent_count').notNull(),
+  review_at: timestamp('review_at', { withTimezone: true }).notNull(),
+  cause: text('cause', { enum: ['propose', 'record', 'correct', 'withdraw', 'restore', 'reconcile'] }).notNull(),
+  reason: text('reason'),
+}, t => [
+  ...codeConstraints('memory_experience_revisions', t),
+  uniqueIndex('uq_memory_experience_revisions_number').on(t.experience_id, t.revision),
+  index('idx_memory_experience_revisions_fingerprint').on(t.fingerprint, t.experience_id),
+  index('idx_memory_experience_revisions_conditions').on(t.condition_key, t.experience_id),
+  check('ck_memory_experience_revisions_state', sql`${t.state} IN ('clue', 'verified', 'needs_review', 'withdrawn')`),
+  check('ck_memory_experience_revisions_cause', sql`${t.cause} IN ('propose', 'record', 'correct', 'withdraw', 'restore', 'reconcile')`),
+  check('ck_memory_experience_revisions_bounds', sql`${t.revision} > 0 AND ${t.independent_count} BETWEEN 0 AND 32 AND char_length(${t.recommendation}) <= 800 AND char_length(${t.observation}) <= 800 AND char_length(${t.reason}) <= 500`),
+]);
+
+export const memoryExperienceEvidence = pgTable('memory_experience_evidence', {
+  id: identityId(),
+  revision_id: bigint('revision_id', { mode: 'bigint' }).notNull().references(() => memoryExperienceRevisions.id, { onDelete: 'cascade' }),
+  kind: text('kind', { enum: ['memory', 'test_result'] }).notNull(),
+  source: varchar('source', { length: 20 }).notNull(),
+  quote: text('quote').notNull(),
+  outcome: text('outcome', { enum: ['support', 'contradict'] }).notNull(),
+  source_version: text('source_version').notNull(),
+}, t => [
+  uniqueIndex('uq_memory_experience_evidence_source').on(t.revision_id, t.kind, t.source, t.outcome),
+  check('ck_memory_experience_evidence_kind', sql`${t.kind} IN ('memory', 'test_result')`),
+  check('ck_memory_experience_evidence_outcome', sql`${t.outcome} IN ('support', 'contradict')`),
+  check('ck_memory_experience_evidence_bounds', sql`${t.source} ~ '^[0-9A-HJKMNP-TV-Z]{20}$' AND char_length(${t.quote}) BETWEEN 1 AND 600 AND char_length(${t.source_version}) BETWEEN 1 AND 256`),
+]);
+
+export const memoryExperienceEvents = pgTable('memory_experience_events', {
+  id: identityId(),
+  project_id: bigint('project_id', { mode: 'bigint' }).notNull().references(() => projects.id),
+  principal_id: bigint('principal_id', { mode: 'bigint' }).notNull().references(() => users.id),
+  event_key: varchar('event_key', { length: 160 }).notNull(),
+  payload_hash: varchar('payload_hash', { length: 64 }).notNull(),
+  revision_id: bigint('revision_id', { mode: 'bigint' }).notNull().references(() => memoryExperienceRevisions.id, { onDelete: 'cascade' }),
+}, t => [
+  uniqueIndex('uq_memory_experience_events_key').on(t.project_id, t.principal_id, t.event_key),
+  index('idx_memory_experience_events_revision').on(t.revision_id),
 ]);
 
 const pluginBytes = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => 'bytea' });

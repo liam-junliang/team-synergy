@@ -58,6 +58,9 @@ export { createCodeUnderstandingUseCases } from './code-understanding-use-cases.
 export { createHostedCodeAnalysisUseCases, type HostedCodeAnalysisExecution } from './code-hosted-analysis-use-cases.js';
 export { createMemorySliceUseCases } from './memory-slice-use-cases.js';
 export { createMemoryReadTurnUseCases, type MemoryReadTurnActionType } from './memory-read-turn.js';
+export { createMemoryExperienceUseCases } from './memory-experiences.js';
+export { parseTestObservation } from './memory-experience-capture.js';
+export { lockProjectByCode } from './aggregate-lock.js';
 export { createPersonalMemoryUseCases } from './personal-memory-use-cases.js';
 export { createMemoryCenterUseCases } from './memory-center-use-cases.js';
 export { createProjectMemoryDigestUseCases, verifyProjectDigestText, buildDeterministicProjectDigest, type DigestCandidateItem } from './project-memory-digest.js';

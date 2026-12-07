@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PublicCodeSchema } from './schemas.js';
+import { ExperienceSearchInput } from './memory-experiences.js';
 
 const hostKey = z.string().regex(/^[a-zA-Z0-9._:-]{1,160}$/);
 export const MemoryBindingQuery = z.object({
@@ -80,15 +81,39 @@ export const MemorySearchQuery = z.object({
 }, '起始时间不能晚于结束时间');
 export type MemorySearchQueryInput = z.infer<typeof MemorySearchQuery>;
 
+/** Guidance in both native MCP handshakes. Selection of the next source stays with the host Agent. */
+export const memoryTurnGuidance = '算术和常识直接答。问本人格式或习惯可用 read_memory_brief，传 scope: "personal"；查项目记忆传 scope: "project"。需要多步取证时，第一次调用记忆工具传顶层 goal（diagnosis 排障、release 发布、format 本人格式、context 项目背景、general 其他）。根据 evidence 和 gaps 自选下一步，原样传回顶层 goal 和最新 receipt。结束时调用 finish_memory_read，传顶层 goal、receipt、reason。';
+
+export const strictMemoryTurnGuidance = '本连接对记忆取证启用了必填轮次。普通问题可以直接作答。第一次需要记忆时，在所选工具的顶层传 goal。查本人格式使用 scope="personal" 的简报或搜索。每次继续时原样复制上一份结果中的 receipt 并沿用 goal。由你根据证据决定下一步；依据足够或确需向用户澄清时调用 finish_memory_read，传 goal、receipt 和 reason。';
+
 export const MemoryReadTurnOptions = z.object({
   goal: z.enum(['diagnosis', 'release', 'format', 'context', 'general']),
   receipt: z.string().min(16).max(160).optional(),
   gap: z.string().trim().min(1).max(256).refine(text => !text.includes('\0')).optional(),
 }).strict();
 
+export const MemoryReadTurnToolOptions = MemoryReadTurnOptions.partial().extend({
+  goal: MemoryReadTurnOptions.shape.goal.optional().describe('本轮用途，首次开始轮次时填写。'),
+  receipt: MemoryReadTurnOptions.shape.receipt.describe('继续或结束轮次时复制上一步的回执。'),
+  gap: MemoryReadTurnOptions.shape.gap.describe('尚缺的证据。'),
+  turn: MemoryReadTurnOptions.optional().describe('也可用此对象传轮次参数。每次选择顶层参数或 turn 中的一种。'),
+});
+
+/** Normalize before routing and preserve all non-turn tool arguments. */
+export function normalizeMemoryReadTurnToolInput<T extends object>(input: T) {
+  const { turn, goal, receipt, gap, ...args } = input as T & Record<'turn' | 'goal' | 'receipt' | 'gap', unknown>;
+  const flat = goal !== undefined || receipt !== undefined || gap !== undefined;
+  if (turn !== undefined && flat) return { ok: false as const, error: '请选择顶层轮次参数或 turn，不能同时使用。' };
+  if (turn === undefined && !flat) return { ok: true as const, args, turn: undefined };
+  const parsed = MemoryReadTurnOptions.safeParse(turn === undefined ? { goal, receipt, gap } : turn);
+  return parsed.success ? { ok: true as const, args, turn: parsed.data }
+    : { ok: false as const, error: '轮次需要有效的 goal，可带最新 receipt 和证据缺口 gap。' };
+}
+
 export const MemoryReadTurnAction = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('search'), ...MemorySearchQuery.shape, scope: MemoryScope }).strict(),
   z.object({ kind: z.literal('brief'), scope: MemoryScope }).strict(),
+  ExperienceSearchInput.extend({ kind: z.literal('experiences') }),
   z.object({ kind: z.literal('source'), scope: MemoryScope, source: PublicCodeSchema }).strict(),
   z.object({ kind: z.literal('material'), source: PublicCodeSchema,
     offset: z.number().int().nonnegative().max(100000000).optional(),
