@@ -88,6 +88,7 @@ export function registerAgentToolCommands(program: Command, print: Print) {
     .option('--read-only', '只开放读取工具')
     .option('--require-memory-turn', '记忆取证需要传顶层轮次参数')
     .option('--memory-task-id <id>', '当前 MCP 进程仅服务一道题，由宿主续接回执')
+    .option('--memory-task-needs <kinds>', '单题要求的证据类型，以逗号分隔：project_original、personal_preference')
     .option('--lock-project', '固定 --project，拒绝其他项目参数')
     .action(async opts => {
       try {

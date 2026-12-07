@@ -42,6 +42,12 @@ test('the experience list and detail stay scoped to the signed-in principal and 
       assert.notDeepEqual(api.experienceListKey(location), api.experienceListKey(other));
       assert.notDeepEqual(api.experienceHistoryKey(location, experience.experience), api.experienceHistoryKey(other, experience.experience));
     }
+    seed({ ...experience, evidence: [{ ...experience.evidence[0], requiresReview: true }] });
+    assert.match(render(location), /观察结果待复核/);
+    assert.doesNotMatch(render(location), /· 支持证据 ·/);
+    seed({ ...experience, state: 'clue', evidence: [{ ...experience.evidence[0], outcome: 'context' }] });
+    assert.match(render(location), /· 背景线索 ·/);
+    assert.doesNotMatch(render(location), /· 支持证据 ·/);
     seed({ ...experience, canManage: false });
     assert.doesNotMatch(render(location), /纠正经验|撤回经验|恢复经验|历史修订/);
     seed({ ...experience, state: 'clue' });

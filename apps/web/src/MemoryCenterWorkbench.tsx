@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { t, formatDateTime } from './i18n';
 import { useLocale } from './useLocale';
 import { PersonalMemoryWorkbench } from './PersonalMemoryWorkbench';
 import { ExperienceWorkbench } from './ExperienceWorkbench';
 import { ProjectMemorySummary } from './ProjectMemoryPanel';
 import { getMemoryCenter, memoryCenterKey, type MemoryCenterView } from './memoryCenterApi';
+import { setExperienceRecall, type ProjectMemoryManagementView } from './memoryManagementApi';
 import { agentWorkspacePath, requirementWorkspacePath } from './workspaceRouting';
 
 export type MemoryCenterTab = 'overview' | 'projects' | 'personal' | 'experiences' | 'processing';
@@ -75,6 +76,27 @@ export function MemoryCenterOverview({ value, onSelect }: { value: MemoryCenterV
   </div>;
 }
 
+export function ExperienceRecallPolicy({ ownerCode, policy }: { ownerCode: string; policy: ProjectMemoryManagementView }) {
+  const client = useQueryClient();
+  const mutation = useMutation({
+    mutationFn: (enabled: boolean) => setExperienceRecall(policy.projectCode, enabled),
+    onSuccess: updated => {
+      const key = memoryCenterKey(ownerCode, updated.projectCode);
+      client.setQueryData<MemoryCenterView>(key, current => current?.ownerCode === ownerCode &&
+        current.selectedProject?.materials.projectCode === updated.projectCode
+        ? { ...current, selectedProject: { ...current.selectedProject, materials: updated } } : current);
+      void client.invalidateQueries({ queryKey: key });
+    },
+  });
+  return <section className={card} aria-label={t('Agent 经验推荐')}>
+    <p className="text-sm font-medium">{t(policy.experienceRecallEnabled ? '本项目已启用 Agent 经验推荐' : '本项目已暂停 Agent 经验推荐')}</p>
+    <p className="mt-1 text-xs text-slate-600">{t('暂停后，Agent 仍可查阅项目原件。经验和修订历史保留在此处。')}</p>
+    {policy.canManage && <button type="button" className="ui-context-action mt-2" disabled={mutation.isPending}
+      onClick={() => mutation.mutate(!policy.experienceRecallEnabled)}>{t(policy.experienceRecallEnabled ? '暂停经验推荐' : '启用经验推荐')}</button>}
+    {mutation.isError && <p className="mt-2 text-sm text-rose-800" role="alert">{t('更新经验推荐设置失败，请刷新后重试。')}</p>}
+  </section>;
+}
+
 export function MemoryCenterWorkbench({ ownerCode, initialProject }: { ownerCode: string; initialProject?: string }) {
   useLocale();
   const [tab, setTab] = useState<MemoryCenterTab>(() => {
@@ -86,7 +108,7 @@ export function MemoryCenterWorkbench({ ownerCode, initialProject }: { ownerCode
   const [projectExpanded, setProjectExpanded] = useState(true);
   const query = useQuery({ queryKey: memoryCenterKey(ownerCode), queryFn: () => getMemoryCenter(), retry: false, refetchInterval: 10000 });
   const detail = useQuery({ queryKey: memoryCenterKey(ownerCode, project), queryFn: () => getMemoryCenter(project),
-    enabled: Boolean(project) && tab === 'projects', retry: false, refetchInterval: 10000 });
+    enabled: Boolean(project) && (tab === 'projects' || tab === 'experiences'), retry: false, refetchInterval: 10000 });
   const value = query.data?.ownerCode === ownerCode ? query.data : undefined;
   const selected = detail.data?.ownerCode === ownerCode && detail.data.selectedProject?.materials.projectCode === project ? detail.data.selectedProject : undefined;
   const selectProject = value && <label className="flex flex-wrap items-center gap-3 text-sm text-slate-700"><span>{t('查看有权项目')}</span><select aria-label={t('查看有权项目')} value={project} onChange={event => setProject(event.target.value)} className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2"><option value="">{t('选择项目')}</option>{value.projects.map(item => <option key={item.code} value={item.code}>{item.name}</option>)}</select></label>;
@@ -99,6 +121,7 @@ export function MemoryCenterWorkbench({ ownerCode, initialProject }: { ownerCode
       <div role="alert" className={card}><p className="text-sm text-rose-800">{t('记忆中心暂时无法读取，请重试。')}</p><button className="ui-context-action mt-3" onClick={() => void query.refetch()}>{t('重试')}</button></div> :
       tab === 'overview' ? <MemoryCenterOverview value={value} onSelect={setTab} /> : tab === 'experiences' ? <div className="space-y-4">
         {selectProject}
+        {selected && !detail.error && <ExperienceRecallPolicy key={`${ownerCode}:${project}:recall`} ownerCode={ownerCode} policy={selected.materials} />}
         {value.projects.some(item => item.code === project) ? <ExperienceWorkbench key={`${ownerCode}:${project}`} ownerCode={ownerCode} projectCode={project} writeEnabled={value.serviceEnabled} />
           : <p className={card}>{t('选择一个有权项目查看经验。')}</p>}
       </div> : tab === 'projects' ? <div className="space-y-4">

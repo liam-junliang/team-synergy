@@ -84,6 +84,7 @@ export const projects = pgTable(
     created_by: bigint('created_by', { mode: 'bigint' }),
     owner_principal_id: bigint('owner_principal_id', { mode: 'bigint' }),
     member_policy: text('member_policy', { enum: ['private', 'team_read', 'team_write'] }).notNull().default('private'),
+    experience_recall_enabled: boolean('experience_recall_enabled').notNull().default(false),
     name: text('name').notNull(),
     description: text('description'),
     overview_document_id: bigint('overview_document_id', { mode: 'bigint' }),
@@ -1885,6 +1886,8 @@ export const memoryReadTurns = pgTable('memory_read_turns', {
   remaining_chars: integer('remaining_chars').notNull(),
   metadata: jsonb('metadata').$type<{
     queryHashes: string[]; evidenceHashes: string[]; gaps: string[]; expanded: string[]; actions: string[];
+    consecutiveDuplicates?: number;
+    proof?: Partial<Record<'project_original' | 'personal_preference', string | null>>;
   }>().notNull(),
   expires_at: timestamp('expires_at', { withTimezone: true }).notNull(),
 }, t => [

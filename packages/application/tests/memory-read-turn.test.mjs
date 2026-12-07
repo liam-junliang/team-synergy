@@ -37,17 +37,19 @@ test('independent PostgreSQL clients serialize consumption of one receipt and ke
       const duplicate = await createMemoryReadTurnUseCases(otherDb).step({ ...command, input: input(search(' unsaved-host-query '), first.receipt) }, execute);
       assert.equal(duplicate.status, 'duplicate');
       assert.equal(duplicate.remaining.calls, 7);
+      assert.notEqual(duplicate.receipt, first.receipt);
       assert.equal(reads, 1);
 
+      const readNew = async () => { reads++; return [discussion('new')]; };
       const [left, right] = await Promise.all([
-        cases.step({ ...command, input: input(search('lane A'), first.receipt) }, execute),
-        createMemoryReadTurnUseCases(otherDb).step({ ...command, input: input(search('lane B'), first.receipt) }, execute),
+        cases.step({ ...command, input: input(search('lane A'), duplicate.receipt) }, readNew),
+        createMemoryReadTurnUseCases(otherDb).step({ ...command, input: input(search('lane B'), duplicate.receipt) }, readNew),
       ]);
       assert.equal(reads, 2, 'only one of the two concurrent calls can read');
       assert.equal(left.remaining.calls, 6);
       assert.equal(right.remaining.calls, 6);
-      const winner = [left, right].find(result => result.receipt !== first.receipt);
-      const loser = [left, right].find(result => result.receipt === first.receipt);
+      const winner = [left, right].find(result => result.receipt !== duplicate.receipt);
+      const loser = [left, right].find(result => result.receipt === duplicate.receipt);
       assert.ok(winner && loser);
       assert.equal(loser.status, 'duplicate');
       assert.deepEqual(loser.evidence, []);
@@ -65,6 +67,53 @@ test('independent PostgreSQL clients serialize consumption of one receipt and ke
     } finally {
       await closeDb(otherDb);
     }
+  }));
+
+test('only current duplicate requests advance a shared no-progress limit; new evidence resets it', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'memoryturnstalled', async (db, url) => {
+    const { command, input, cases } = await fixture(db);
+    const peer = await openDb({ databaseUrl: url, migrate: false });
+    const other = createMemoryReadTurnUseCases(peer);
+    const failRead = async () => assert.fail('a cached, replayed or terminal request must not execute');
+    const repeat = (useCases, receipt) => useCases.step({ ...command, input: input(search(' FIRST '), receipt) }, failRead);
+    try {
+      const first = await cases.step({ ...command, input: input(search('first')) }, async () => [discussion('one')]);
+      const repeated = await repeat(other, first.receipt);
+      assert.equal(repeated.status, 'duplicate');
+      assert.deepEqual(repeated.remaining, first.remaining);
+      const replay = await repeat(cases, first.receipt);
+      assert.equal(replay.receipt, first.receipt);
+      assert.deepEqual(replay.actions, []);
+
+      const fresh = await cases.step({ ...command, input: input(search('second'), repeated.receipt) },
+        async () => [discussion('two', { source: secondSource })]);
+      const again = await repeat(other, fresh.receipt);
+      assert.equal(again.status, 'duplicate', 'new evidence resets the consecutive duplicate count');
+      const stopped = await repeat(cases, again.receipt);
+      assert.equal(stopped.status, 'clarify');
+      assert.match(stopped.gaps.join(' '), /没有返回新的依据/u);
+      assert.equal(stopped.remaining.calls, fresh.remaining.calls);
+      assert.equal(stopped.remaining.chars, fresh.remaining.chars);
+      assert.equal(stopped.remaining.writes, 0);
+      assert.equal((await other.step({ ...command, input: input(search('new after stop'), stopped.receipt) }, failRead)).status, 'clarify');
+    } finally { await closeDb(peer); }
+  }));
+
+test('finish rechecks evidence requirements when a previously seen private preference becomes unavailable', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'memoryturnproof', async db => {
+    const { command, input } = await fixture(db);
+    let live = true;
+    const cases = createMemoryReadTurnUseCases(db, async (_tx, refs) => live ? refs : []);
+    const first = await cases.step({ ...command, input: input({ kind: 'brief', scope: 'personal' }, undefined, { needs: ['personal_preference'] }) },
+      async () => [{ source, scope: 'personal', state: 'preference', text: 'private format' }]);
+    assert.deepEqual(first.proof.citations, { personal_preference: source });
+    live = false;
+    const second = await cases.step({ ...command, input: input({ kind: 'finish', reason: 'sufficient' }, first.receipt) }, async () => []);
+    assert.equal(second.status, 'continue');
+    assert.deepEqual(second.proof.missing, ['personal_preference']);
+    assert.ok(!JSON.stringify(second).includes(source));
+    assert.equal((await cases.step({ ...command, input: input({ kind: 'finish', reason: 'clarify' }, second.receipt,
+      { gap: 'The previously read preference is unavailable.' }) }, async () => [])).status, 'clarify');
   }));
 
 test('transport, account, project, purpose and current access all restrict receipt reuse', { skip: !database }, async () =>
@@ -119,6 +168,7 @@ test('read budgets return usable deferred locators and distinguish material page
     assert.equal(two.evidence[0].data.text, 'same page');
     const repeated = await page(two.receipt, 20, 'same page', 1);
     assert.equal(repeated.status, 'duplicate');
+    assert.equal(repeated.remaining.calls, two.remaining.calls - 1);
     assert.equal(repeated.remaining.chars, two.remaining.chars);
     const changed = await page(repeated.receipt, 20, 'same page', 2);
     assert.equal(changed.evidence[0].data.version.revision, 2);

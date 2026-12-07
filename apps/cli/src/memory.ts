@@ -221,6 +221,7 @@ export function registerMemoryCommands(program: Command, print: (result: { ok: t
     .option('--project <code>', '默认项目编号，不要求工作区绑定')
     .option('--require-memory-turn', '记忆取证需要传顶层轮次参数')
     .option('--memory-task-id <id>', '当前 MCP 进程仅服务一道题，由宿主续接回执')
+    .option('--memory-task-needs <kinds>', '单题要求的证据类型，以逗号分隔：project_original、personal_preference')
     .option('--allow-personal-management', '额外开放本人记忆编辑/撤回；不扩大平台权限').action(async opts => {
     try { await (await import('./memory-mcp.js')).serveMemoryMcp({ ...opts, personalManagement: !!opts.allowPersonalManagement, projectCode: opts.project }); }
     catch (error) {

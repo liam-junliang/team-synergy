@@ -166,6 +166,7 @@ test('Codex lifecycle sends an observed test through the local outbox and live A
     await withIntegrityFixture(process.env.TSP_TEST_DATABASE_URL, 'codexexperiencehook', async db => {
       const q = (text, values = []) => db.$client.query(text, values).then(result => result.rows[0]);
       const project = await q("select id,code from projects where name='Fixture A'");
+      await q('update projects set experience_recall_enabled=true where id=$1', [project.id]);
       const owner = await q("select id,code from users where account='integrity.fixture'");
       const task = await q("select code from tasks where title='Fixture task'");
       const peer = await q("insert into users(account,display_name,created_at) values('hook.peer','Peer',now()) returning id,code");

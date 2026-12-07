@@ -1,5 +1,5 @@
 import { DomainError } from '@team-synergy/domain';
-import { MemoryDocumentReadInput, MemoryReadTurnAction, MemoryReadTurnInput, MemoryReadTurnOptions, MemoryReadTurnToolOptions, memoryTurnGuidance, normalizeMemoryReadTurnToolInput, PublicCodeSchema, strictMemoryTurnGuidance,
+import { MemoryDocumentReadInput, MemoryEvidenceNeeds, MemoryReadTurnAction, MemoryReadTurnInput, MemoryReadTurnOptions, MemoryReadTurnToolOptions, memoryTurnGuidance, normalizeMemoryReadTurnToolInput, PublicCodeSchema, strictMemoryTurnGuidance,
   type MemoryReadTurnActionType } from '@team-synergy/contracts';
 import { z } from 'zod';
 import { personalMemoryContext, projectRetrievalPolicy, readMemoryBrief, readMemoryDocument, searchMemory, valueOf, type MemoryContext } from './memory.js';
@@ -65,7 +65,7 @@ const finishTurn = {
     turn: finishTurnFields,
   }, required: ['reason'], oneOf: [
     { required: ['goal', 'receipt'], not: { required: ['turn'] } },
-    { required: ['turn'], not: { anyOf: ['goal', 'receipt', 'gap'].map(key => ({ required: [key] })) } },
+    { required: ['turn'], not: { anyOf: ['goal', 'receipt', 'gap', 'needs'].map(key => ({ required: [key] })) } },
   ], additionalProperties: false },
   // Closing a read cursor only updates the session's bookkeeping, just like a paged read.
   annotations: { readOnlyHint: true, destructiveHint: false },
@@ -142,14 +142,15 @@ const taskDescriptions: Record<MemoryReadTurnActionType['kind'], string> = {
 };
 
 function strictReadSchema(kind: MemoryReadTurnActionType['kind'], input: { properties?: Record<string, unknown>; required?: string[] }, managedTask: boolean) {
-  const { context_receipt: _oldReceipt, turn: _turn, receipt: _receipt, ...fields } = input.properties ?? {};
+  const { context_receipt: _oldReceipt, turn: _turn, receipt: _receipt, needs: _needs, ...fields } = input.properties ?? {};
   const { sourceCitation, offset, limit } = fields;
   const properties = kind === 'material' ? { sourceCitation, offset, limit } : fields;
   const required = kind === 'material' ? ['sourceCitation'] : [...(input.required ?? [])];
   if (kind === 'search' || kind === 'source') required.push('scope');
   if (kind === 'finish' && !managedTask) required.push('receipt');
-  const { receipt, ...options } = strictTurnFields;
-  return { type: 'object', properties: { ...properties, ...options, ...(!managedTask ? { receipt } : {}) }, required: [...required, 'goal'], additionalProperties: false };
+  const { receipt, needs, ...options } = strictTurnFields;
+  return { type: 'object', properties: { ...properties, ...options, ...(!managedTask ? { receipt, needs } : {}) },
+    required: [...required, 'goal'], additionalProperties: false };
 }
 
 const connectionTools = [
@@ -381,13 +382,18 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
 }
 
 // MCP stdio uses newline-delimited JSON-RPC. Stdout contains protocol frames only.
-export async function serveMemoryMcp(options: AgentToolOptions & { memoryTaskId?: string } = {}) {
+export async function serveMemoryMcp(options: AgentToolOptions & { memoryTaskId?: string; memoryTaskNeeds?: string } = {}) {
   const strict = agentRequiresMemoryTurn(options);
   const taskId = options.memoryTaskId ?? process.env.TSP_MEMORY_TASK_ID;
   if (taskId !== undefined && (!strict || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/u.test(taskId))) {
     throw new DomainError('memory_task_invalid', '单题任务需要简短的任务 ID 和严格轮次模式。');
   }
-  const task = taskId === undefined ? undefined : new MemoryTaskTurn();
+  const configuredNeeds = options.memoryTaskNeeds ?? process.env.TSP_MEMORY_TASK_NEEDS;
+  const needs = MemoryEvidenceNeeds.optional().safeParse(configuredNeeds?.split(',').map(kind => kind.trim()));
+  if (!needs.success || (configuredNeeds !== undefined && taskId === undefined)) {
+    throw new DomainError('memory_task_invalid', '指定取证要求时需要单题任务，类型支持 project_original 和 personal_preference。');
+  }
+  const task = taskId === undefined ? undefined : new MemoryTaskTurn(needs.data);
   const session = createAgentToolSession(options, task);
   let initialized = false;
   const reply = (id: unknown, fields: Record<string, unknown>) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...fields }) + '\n');
@@ -413,6 +419,7 @@ export async function serveMemoryMcp(options: AgentToolOptions & { memoryTaskId?
           ...(task ? projectRetrievalPolicy.filter(line => line !== memoryTurnGuidance) : projectRetrievalPolicy),
           task ? '此连接只用于当前一道题。首次取证选择顶层 goal（diagnosis 排障、release 发布、format 本人格式、context 项目背景、general 其他）。同题各步沿用 goal。宿主续接回执。需要原文时将证据的 source 原样传入，查询本人格式用 scope="personal"。根据 evidence 和 gaps 选下一步；有结论或确需澄清时调用 finish_memory_read，传 goal 和 reason。'
             : strict ? strictMemoryTurnGuidance : '本机工具查询我的格式或工作习惯时，优先 list_personal_memories；已知偏好条目编号时用 read_personal_memory。按问题查本人既往记录时用 search_memory 并传 scope: "personal"。',
+          ...(task?.needs ? ['本题要求的证据类别为 ' + task.needs.join('、') + '。每步查看 proof.missing，自选工具核对缺项。作答前调用 finish_memory_read，答案中的来源引用使用 proof.citations。'] : []),
         ].join('\n') } });
     } else if (msg.method === 'ping') reply(id, { result: {} });
     else if (!initialized) fail(id, -32002, 'Initialize the server first');

@@ -17,6 +17,7 @@ function unwrap(result) {
 async function fixture(db) {
   const q = async (text, values = []) => (await db.$client.query(text, values)).rows[0];
   const project = await q("select id,code from projects where name='Fixture A'");
+  await q('update projects set experience_recall_enabled=true where id=$1', [project.id]);
   const otherProject = await q("select id,code from projects where name='Fixture B'");
   const owner = await q("select id,code from users where account='integrity.fixture'");
   const firstTask = await q("select code,feature_id from tasks where title='Fixture task'");
@@ -26,12 +27,13 @@ async function fixture(db) {
     return (await q("insert into tasks(feature_id,title,profile,acceptance,base_snapshot,created_at) values($1,$2,'builder','[]',0,now()) returning code",
       [firstTask.feature_id, title])).code;
   }
-  async function source({ task = firstTask.code, result = 'pass', version = conditions.version, actual = observation, age } = {}) {
+  async function source({ task = firstTask.code, result = 'pass', version = conditions.version, actual = observation,
+    environment = conditions.system, caseTitle = conditions.symptom, steps = [{ action: recommendation, expected: conditions.symptom }], notes, age } = {}) {
     const definition = unwrap(await testing.createCase({ ...ownerActor,
-      input: { title: observation, steps: [{ action: recommendation, expected: conditions.symptom }] } }));
-    const run = unwrap(await testing.createExecution({ ...ownerActor, input: { title: observation, environment: conditions.system,
+      input: { title: caseTitle, steps } }));
+    const run = unwrap(await testing.createExecution({ ...ownerActor, input: { title: 'Verify callback behaviour', environment,
       tested_version: version, task_code: task, results: [{ case_code: definition.code, case_revision: definition.current_revision,
-        result, actual_result: actual }] } }));
+        result, actual_result: actual, ...(notes ? { notes } : {}) }] } }));
     if (age) await q('update test_executions set created_at=$2 where code=$1', [run.code, new Date(Date.now() - age).toISOString()]);
     return { definition, evidence: { kind: 'test_result', source: run.results[0].result_code, quote: actual } };
   }
@@ -89,11 +91,176 @@ test('only independent matching project results advance a clue and a concurrent 
     } finally { await closeDb(parallel); }
   }));
 
+test('opposite actual results cannot promote the same claim even when both independent cases passed', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'experienceagreement', async db => {
+    const f = await fixture(db);
+    const claim = 'The timeout disappeared after the reset.';
+    const other = 'The timeout persisted after the reset.';
+    const a = await f.source({ actual: claim });
+    const b = await f.source({ actual: other, task: await f.makeTask('Independent comparison') });
+    const c = await f.source({ actual: claim, task: await f.makeTask('Another reproduction') });
+    const clue = await f.memory.propose(f.draft(a.evidence, { observation: claim }));
+    const disputed = await f.memory.record(f.record(clue, b.evidence, { observation: other }));
+    assert.equal(disputed.state, 'needs_review');
+    assert.equal(disputed.observation, claim);
+    assert.equal(disputed.independentCount, 1);
+    assert.equal(disputed.evidence.find(row => row.source === b.evidence.source).requiresReview, true);
+    const stillDisputed = await f.memory.record(f.record(disputed, c.evidence, { observation: claim, eventId: 'third' }));
+    assert.equal(stillDisputed.state, 'needs_review');
+    assert.equal(stillDisputed.independentCount, 2);
+    const peer = await f.q("insert into users(account,display_name,created_at) values('dispute.viewer','Viewer',now()) returning id,code");
+    await f.q("insert into members(project_id,principal_id,role,display_name,created_at) values($1,$2,'viewer','Viewer',now())", [f.project.id, peer.id]);
+    const search = { ...f.ownerActor, principalCode: peer.code, conditions, scope: 'project' };
+    assert.equal((await f.memory.search(search))[0].state, 'needs_review');
+    assert.deepEqual(await f.memory.search({ ...search, scope: 'personal' }), []);
+
+    // An older release could replace the original claim with the latest submitted result.
+    await f.q("update memory_experience_revisions set observation=$2, state='verified', independent_count=3, counterexample_pending=false where code=$1",
+      [stillDisputed.source, other]);
+    const downgraded = await f.memory.read(f.target(stillDisputed));
+    assert.equal(downgraded.state, 'needs_review');
+    assert.equal(downgraded.observation, claim);
+    assert.equal(downgraded.independentCount, 2);
+    assert.deepEqual(await f.memory.readCitations({ ...f.ownerActor, sources: [stillDisputed.source] }), []);
+    await f.q("update memory_experiences set reconcile_after=now()-interval '1 second' where code=$1", [clue.experience]);
+    assert.equal((await f.memory.reconcileNext()).changed, true);
+    const current = await f.memory.read(f.target(clue));
+    assert.equal(current.observation, claim);
+    assert.equal(current.state, 'needs_review');
+    const manage = { ...f.target(current), expectedRevision: current.revision, reason: 'Review the independent measurements' };
+    const withdrawn = await f.memory.manage({ ...manage, operation: 'withdraw', eventId: 'withdraw' });
+    assert.deepEqual(await f.memory.search(search), []);
+    const restored = await f.memory.manage({ ...manage, operation: 'restore', expectedRevision: withdrawn.revision, eventId: 'restore' });
+    assert.equal(restored.state, 'needs_review');
+    const corrected = await f.memory.manage({ ...manage, operation: 'correct', expectedRevision: restored.revision, eventId: 'correct',
+      evidence: [a.evidence, c.evidence], observation: claim, reason: 'The comparison concerned a separate diagnostic procedure.' });
+    assert.equal(corrected.state, 'verified');
+    assert.equal((await f.memory.search(search))[0].observation, claim);
+  }));
+
+test('a negated sentence or a common substring cannot attest to a positive result', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'experiencenegation', async db => {
+    const f = await fixture(db);
+    const claim = 'Recovered';
+    const negated = await f.source({ actual: 'Not Recovered' });
+    await assert.rejects(f.memory.propose(f.draft({ ...negated.evidence, quote: claim }, { observation: claim })),
+      { code: 'memory_experience_evidence_invalid' });
+    const note = await f.source({ actual: 'Not Recovered', notes: 'Recovered' });
+    await assert.rejects(f.memory.propose(f.draft({ ...note.evidence, quote: claim }, { observation: claim })),
+      { code: 'memory_experience_evidence_invalid' });
+    const otherAction = await f.source({ actual: claim, steps: [{ action: `Do not perform this step: ${recommendation}`, expected: claim }] });
+    await assert.rejects(f.memory.propose(f.draft(otherAction.evidence, { observation: claim })),
+      { code: 'memory_experience_evidence_invalid' });
+    assert.deepEqual(await f.memory.search({ ...f.ownerActor, scope: 'project', conditions }), []);
+  }));
+
+test('a multi-step case result can inform a clue but cannot establish which step caused the result', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'experiencestepattribution', async db => {
+    const f = await fixture(db);
+    const steps = [{ action: recommendation, expected: observation }, { action: 'Restart the upstream worker', expected: observation }];
+    const a = await f.source({ steps });
+    const b = await f.source({ steps, task: await f.makeTask('Independent multi-step trial') });
+    const clue = await f.memory.propose(f.draft(a.evidence));
+    const trial = await f.memory.record(f.record(clue, b.evidence));
+    assert.equal(trial.state, 'clue');
+    assert.equal(trial.independentCount, 0);
+    assert.equal(trial.evidence.length, 2);
+    const single = await f.source({ task: await f.makeTask('Separate single-step trial') });
+    const grounded = await f.memory.record(f.record(trial, single.evidence, { eventId: 'attributable' }));
+    assert.equal(grounded.state, 'clue');
+    assert.equal(grounded.independentCount, 1);
+  }));
+
+test('mentions in notes or expected assertions cannot establish a test environment or symptom', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'experienceactualconditions', async db => {
+    const f = await fixture(db);
+    const claim = 'Recovered';
+    const otherSystem = await f.source({ actual: claim, environment: 'Staging', notes: `Not ${conditions.system}` });
+    const otherSymptom = await f.source({ actual: claim, caseTitle: 'Startup check', task: await f.makeTask('Check startup'),
+      notes: 'Startup completed normally', steps: [{ action: recommendation, expected: `No ${conditions.symptom}` }] });
+    const first = await f.memory.propose(f.draft(otherSystem.evidence, { observation: claim }));
+    const current = await f.memory.record(f.record(first, otherSymptom.evidence, { observation: claim }));
+    assert.equal(current.state, 'clue');
+    assert.equal(current.independentCount, 0);
+    assert.deepEqual(current.evidence.map(item => item.outcome), ['context', 'context']);
+    await f.q("update memory_experience_revisions set state='verified', independent_count=2 where code=$1", [current.source]);
+    const query = { ...f.ownerActor, scope: 'project', conditions };
+    assert.equal((await f.memory.search(query))[0].state, 'clue');
+    assert.deepEqual(await f.memory.readCitations({ ...f.ownerActor, sources: [current.source] }), []);
+    await f.q("update memory_experiences set reconcile_after=now()-interval '1 second' where code=$1", [first.experience]);
+    assert.equal((await f.memory.reconcileNext()).changed, true);
+    const clean = await f.memory.read(f.target(current));
+    assert.equal(clean.state, 'clue');
+    assert.equal(clean.independentCount, 0);
+    const valid = await f.source({ actual: claim });
+    const again = await f.source({ actual: claim, task: await f.makeTask('Repeat under reported conditions') });
+    const verified = await f.memory.record(f.record(clean, valid.evidence, { eventId: 'verified-sources', observation: claim,
+      evidence: [valid.evidence, again.evidence] }));
+    assert.equal(verified.state, 'verified');
+    assert.deepEqual(verified.evidence.map(item => item.outcome), ['context', 'context', 'support', 'support']);
+  }));
+
+test('a quotation found only in notes remains context when the actual result supports the claim', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'experienceactualquote', async db => {
+    const f = await fixture(db);
+    const claim = 'Recovered';
+    const note = 'Still broken';
+    const first = await f.source({ actual: claim, notes: `Previous incident: ${note}` });
+    const second = await f.source({ actual: claim, notes: note, task: await f.makeTask('Independent execution') });
+    const clue = await f.memory.propose(f.draft({ ...first.evidence, quote: note }, { observation: claim }));
+    const current = await f.memory.record(f.record(clue, { ...second.evidence, quote: note }, { observation: claim }));
+    assert.equal(current.state, 'clue');
+    assert.equal(current.independentCount, 0);
+    const [visible] = await f.memory.search({ ...f.ownerActor, scope: 'project', conditions });
+    assert.deepEqual(visible.evidence.map(({ quote, outcome }) => ({ quote, outcome })), [
+      { quote: note, outcome: 'context' }, { quote: note, outcome: 'context' },
+    ]);
+    const corrected = await f.memory.record(f.record(current, first.evidence, { eventId: 'original-results', observation: claim,
+      evidence: [first.evidence, second.evidence] }));
+    assert.equal(corrected.state, 'verified');
+    assert.equal(corrected.independentCount, 2);
+    assert.deepEqual(corrected.evidence.map(({ quote, outcome }) => ({ quote, outcome })), [
+      { quote: claim, outcome: 'support' }, { quote: claim, outcome: 'support' },
+    ]);
+    const retry = await f.memory.record(f.record(corrected, { ...first.evidence, quote: note }, { observation: claim, eventId: 'retry-note' }));
+    assert.equal(retry.revision, corrected.revision);
+  }));
+
+test('revoking the original cannot turn two incompatible old results into a verified replacement claim', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'experienceoldclaim', async db => {
+    const f = await fixture(db);
+    const claim = 'Ready';
+    const conflict = 'Not Ready';
+    const a = await f.source({ actual: claim });
+    const b = await f.source({ task: await f.makeTask('First challenge'), actual: conflict });
+    const c = await f.source({ task: await f.makeTask('Independent challenge'), actual: conflict });
+    const clue = await f.memory.propose(f.draft(a.evidence, { scope: 'personal', observation: claim }));
+    const challenged = await f.memory.record(f.record(clue, b.evidence, { scope: 'personal', observation: conflict, outcome: 'contradict' }));
+    assert.equal(challenged.state, 'needs_review');
+    const latest = await f.memory.record(f.record(challenged, c.evidence, { scope: 'personal', observation: conflict, eventId: 'second-challenge' }));
+    // Old clients labeled both tests support and old code set the last observation as the claim.
+    await f.q("update memory_experience_evidence set outcome='support' where revision_id=(select id from memory_experience_revisions where code=$1)", [latest.source]);
+    await f.q("update memory_experience_revisions set observation=$2, state='verified', independent_count=3, counterexample_pending=false where code=$1", [latest.source, conflict]);
+    await f.supersede(a.definition);
+    const query = { ...f.ownerActor, conditions, scope: 'personal' };
+    assert.deepEqual(await f.memory.search(query), []);
+    assert.equal(await f.memory.read(f.target(latest, { scope: 'personal' })), null);
+    assert.deepEqual(await f.memory.readCitations({ ...f.ownerActor, scope: 'personal', sources: [latest.source] }), []);
+    assert.deepEqual(await f.memory.search({ ...query, scope: 'project' }), []);
+    await f.q("update memory_experiences set reconcile_after=now()-interval '1 second' where code=$1", [clue.experience]);
+    assert.equal((await f.memory.reconcileNext()).changed, true);
+    const [current] = await f.memory.list({ ...f.ownerActor, scope: 'personal' });
+    assert.equal(current.state, 'needs_review');
+    assert.equal(current.independentCount, 0);
+    assert.equal(current.observation, '');
+    assert.deepEqual(await f.memory.search(query), []);
+  }));
+
 test('read revalidates current evidence without writing and reconciliation can persist the safe head', { skip: !database }, async () =>
   withIntegrityFixture(database, 'experienceliveness', async db => {
     const f = await fixture(db);
     const one = await f.source();
-    const two = await f.source({ task: await f.makeTask('Independent confirmation'), actual: `${observation} Retain no old result.` });
+    const two = await f.source({ task: await f.makeTask('Independent confirmation'), notes: 'Retain no old result.' });
     const author = await f.q("insert into users(account,display_name,created_at) values('experience.author','Author',now()) returning id,code");
     await f.q("insert into members(project_id,principal_id,role,display_name,created_at) values($1,$2,'member','Author',now())", [f.project.id, author.id]);
     const clue = await f.memory.propose(f.draft(one.evidence, { principalCode: author.code }));

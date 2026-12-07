@@ -257,6 +257,9 @@ test('a task-bound stdio process owns one receipt chain and closes it without ex
   const finish = list.result.tools.find(item => item.name === 'finish_memory_read').inputSchema;
   assert.deepEqual(finish.required.sort(), ['goal', 'reason']);
   assert.ok(!Object.hasOwn(finish.properties, 'receipt'));
+  for (const tool of list.result.tools.filter(tool => tool.inputSchema.required?.includes('goal'))) {
+    assert.ok(!Object.hasOwn(tool.inputSchema.properties, 'needs'), tool.name + ' exposed host-bound evidence needs');
+  }
   for (const [frame, code] of [[notStarted, 'memory_task_not_started'], [changedGoal, 'memory_task_context_mismatch'],
     [changedProject, 'memory_task_context_mismatch'], [wrongReceipt, 'memory_task_receipt_mismatch'], [reopened, 'memory_task_closed']]) {
     assert.equal(frame.result?.isError, true, JSON.stringify(frame));
@@ -282,6 +285,25 @@ test('a task-bound stdio process owns one receipt chain and closes it without ex
   assert.deepEqual(f.requests[5].body.action, { kind: 'finish', reason: 'clarify' });
   assert.equal(f.requests.length, 6);
   assert.doesNotMatch(JSON.stringify(f.requests), new RegExp(selectedTask));
+});
+
+test('the task host binds only the evidence needs selected for this question', async t => {
+  const f = await fixture(t);
+  const goal = 'context', needs = ['project_original', 'personal_preference'];
+  f.override(body => ({ receipt: 'opaque-evidence-receipt', status: body.action.kind === 'finish' ? 'clarify' : 'continue',
+    evidence: [], actions: ['search:personal'],
+    proof: { missing: needs, citations: {}, available: [{ kind: 'brief', scope: 'personal' }] } }));
+  const call = (id, name, args) => ({ id, method: 'tools/call', params: { name, arguments: args } });
+  const [, first, altered, closed] = await f.mcp([
+    call(2, 'search_memory', { goal, scope: 'personal', query: 'format' }),
+    call(3, 'read_memory_brief', { goal, scope: 'personal', needs: ['project_original'] }),
+    call(4, 'finish_memory_read', { goal, reason: 'clarify' }),
+  ], ['--require-memory-turn', '--memory-task-id', 'evidence-needs', '--memory-task-needs', needs.join(',')]);
+  assert.deepEqual(JSON.parse(first.result.content[0].text).proof.missing, needs);
+  assert.deepEqual(JSON.parse(first.result.content[0].text).nextTools, ['read_memory_brief', 'finish_memory_read']);
+  assert.match(altered.result.content[0].text, /memory_task_context_mismatch/u);
+  assert.equal(JSON.parse(closed.result.content[0].text).status, 'clarify');
+  assert.deepEqual(f.requests.map(row => row.body.needs), [needs, undefined]);
 });
 
 test('experience writes require the corresponding CLI or stdio opt-in, including inside a read turn', async t => {

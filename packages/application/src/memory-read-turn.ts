@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { isPublicCode, MemoryReadTurnInput, MemoryReadTurnOptions, type ExperienceView,
-  type MemoryReadTurnActionType, type MemoryReadTurnInputType } from '@team-synergy/contracts';
+  type MemoryEvidenceNeed, type MemoryReadTurnActionType, type MemoryReadTurnInputType } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
@@ -16,6 +16,7 @@ const maxChars = 8000;
 const lifetimeMs = 10 * 60 * 1000;
 const noMatchGap = '本步未找到当前有权读取的匹配来源。';
 const deferredGap = '有匹配来源超出本步预算，可按编码另行展开。';
+const duplicateLimit = 2;
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type Row = typeof turns.$inferSelect;
@@ -25,11 +26,12 @@ type WriteAction = { kind: 'propose' | 'outcome'; scope: 'personal' | 'project' 
 type Identity = { principalCode: string; projectCode: string; binding: string; allowPersonal: boolean };
 type Options = Omit<MemoryReadTurnInputType, 'action'>;
 type Command = Identity & { input: MemoryReadTurnInputType };
-type EvidenceKind = 'preference' | 'discussed' | 'confirmed' | 'documented' | 'navigation' | 'observed' | 'deferred' | 'clue' | 'verified' | 'needs_review';
+type EvidenceKind = 'preference' | 'discussed' | 'confirmed' | 'documented' | 'navigation' | 'observed' | 'deferred' | 'clue' | 'verified' | 'needs_review' | 'write_receipt';
 type Evidence = { kind: EvidenceKind; source: string; data: Record<string, unknown> };
 type Status = Turn['status'] | 'duplicate';
 
 const eligibility: Record<Exclude<EvidenceKind, 'deferred'>, string> = {
+  write_receipt: '写入已记录。本项目已暂停 Agent 经验推荐。',
   preference: '用于本人的适用偏好。',
   discussed: '用于追溯讨论和备选方案。',
   confirmed: '用于确认采纳过的决定。',
@@ -49,9 +51,10 @@ function fingerprint(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-function newTurn(goal: Turn['goal'], now: Date): Turn {
+function newTurn(goal: Turn['goal'], now: Date, needs?: MemoryEvidenceNeed[]): Turn {
   return { goal, status: 'continue', remaining_calls: maxCalls, remaining_chars: maxChars,
-    metadata: { queryHashes: [], evidenceHashes: [], gaps: [], expanded: [], actions: [] },
+    metadata: { queryHashes: [], evidenceHashes: [], gaps: [], expanded: [], actions: [],
+      ...(needs ? { proof: Object.fromEntries(needs.map(need => [need, null])) } : {}) },
     expires_at: new Date(now.getTime() + lifetimeMs) };
 }
 
@@ -95,6 +98,7 @@ function appendGap(metadata: Turn['metadata'], gap: string) {
 }
 
 function evidenceKind(row: Record<string, unknown>, action: ReadAction | WriteAction): Exclude<EvidenceKind, 'deferred'> {
+  if (row.recallPaused && (action.kind === 'propose' || action.kind === 'outcome')) return 'write_receipt';
   if (row.experience && (row.state === 'clue' || row.state === 'verified' || row.state === 'needs_review')) return row.state;
   if (row.scope === 'personal' || row.state === 'preference') return 'preference';
   if (row.sourceKind === 'project_material' && action.kind !== 'material' && !row.range) return 'navigation';
@@ -146,6 +150,14 @@ function collectEvidence(rows: unknown[], action: ReadAction | WriteAction, turn
       const sourceBody = typeof row.text === 'string' && (row.sourceKind !== 'project_material' || row.range);
       if ((action.kind === 'material' && (typeof row.body === 'string' || typeof row.text === 'string')) ||
           (action.kind === 'source' && (typeof row.experience === 'string' || sourceBody))) expanded.add(source);
+      const proof = turn.metadata.proof;
+      if (proof && typeof row.text === 'string' && row.text.trim()) {
+        if (Object.hasOwn(proof, 'personal_preference') && personal && kind === 'preference' && row.state === 'preference') {
+          proof.personal_preference = source;
+        }
+        if (Object.hasOwn(proof, 'project_original') && !personal && kind === 'documented' &&
+            (action.kind === 'material' || (action.kind === 'source' && sourceBody))) proof.project_original = source;
+      }
       continue;
     }
     deferred = true;
@@ -164,12 +176,36 @@ function collectEvidence(rows: unknown[], action: ReadAction | WriteAction, turn
   return { evidence, duplicate: found && !fresh };
 }
 
-function result(receipt: string, turn: Turn, status: Status, evidence: Evidence[] = []) {
+function proofProgress(turn: Turn, status: Status, evidence: Evidence[], allowPersonal: boolean) {
+  if (!turn.metadata.proof) return;
+  const entries = Object.entries(turn.metadata.proof);
+  const missing = entries.filter(([, source]) => !source).map(([need]) => need);
+  const citations = Object.fromEntries(entries.filter(([, source]) => source));
+  const collecting = status === 'continue' || status === 'duplicate';
+  const card = evidence.find(row => row.kind === 'navigation' && row.data.sourceKind === 'project_material');
+  const available = [];
+  const guidance: string[] = [];
+  if (collecting && missing.includes('project_original')) {
+    available.push(card ? { kind: 'material', source: card.source } : { kind: 'search', scope: 'project' });
+    guidance.push(card ? '用 read_project_material 或来源读取工具展开目录卡的 source。' : '检索并核对当前项目原文。');
+  }
+  if (collecting && missing.includes('personal_preference')) {
+    if (allowPersonal) available.push({ kind: 'brief', scope: 'personal' });
+    guidance.push(allowPersonal ? '用个人范围的简报或搜索核对本人的偏好。' : '当前连接未获本人偏好读取权限。');
+  }
+  const next = collecting ? (missing.length ? guidance.join('') + '需要用户澄清时用 gap 指出原因。'
+    : '证据已齐。作答前请调用 finish_memory_read，引用 citations 中的修订。')
+    : '按 citations 引用已核实的修订，并说明 missing 中的缺口。';
+  return { missing, citations, available, next };
+}
+
+function result(receipt: string, turn: Turn, status: Status, evidence: Evidence[] = [], allowPersonal = false) {
+  const proof = proofProgress(turn, status, evidence, allowPersonal);
   return { receipt, status, evidence,
     remaining: { calls: turn.remaining_calls, chars: turn.remaining_chars,
       writes: (status === 'continue' || status === 'duplicate') && turn.remaining_calls > 0 ? writesLeft(turn) : 0,
       expiresAt: turn.expires_at.toISOString() },
-    gaps: turn.metadata.gaps, expanded: turn.metadata.expanded, actions: turn.metadata.actions };
+    gaps: turn.metadata.gaps, expanded: turn.metadata.expanded, actions: turn.metadata.actions, ...(proof ? { proof } : {}) };
 }
 
 function writesLeft(turn: Turn) {
@@ -179,7 +215,8 @@ function writesLeft(turn: Turn) {
 function staleReceipt(receipt: string, turn: Turn, expired: boolean) {
   const response = expired ? result(receipt, { ...turn, remaining_calls: 0, remaining_chars: 0 }, 'budget_exhausted')
     : result(receipt, turn, 'duplicate');
-  return { ...response, expanded: [], actions: [], gaps: [expired ? '读取轮次已过期。'
+  const { proof: _proof, ...safe } = response;
+  return { ...safe, expanded: [], actions: [], gaps: [expired ? '读取轮次已过期。'
     : '此回执已使用，请使用最近一次成功读取返回的回执。'] };
 }
 
@@ -197,12 +234,12 @@ export function createMemoryReadTurnUseCases(db: Db,
     const parsed = MemoryReadTurnOptions.safeParse(cmd.input);
     if (!parsed.success) invalidTurn();
     return advance(cmd, parsed.data, { kind: cmd.operation, scope: cmd.scope }, async tx => {
-      const { experience, source, revision, state, scope } = await execute(tx);
-      return [{ experience, source, revision, state, scope }];
+      const { experience, source, revision, state, scope, recallPaused } = await execute(tx);
+      return [{ experience, source, revision, scope, ...(recallPaused ? { recallPaused } : { state }) }];
     });
   }
 
-  async function advance(cmd: Identity, { receipt, goal, gap }: Options, action: MemoryReadTurnActionType | WriteAction,
+  async function advance(cmd: Identity, { receipt, goal, gap, needs }: Options, action: MemoryReadTurnActionType | WriteAction,
     execute: (tx: Tx) => Promise<unknown[]>) {
     if (!cmd.binding.trim()) invalidTurn();
     const writing = action.kind === 'propose' || action.kind === 'outcome';
@@ -222,34 +259,50 @@ export function createMemoryReadTurnUseCases(db: Db,
       )).limit(1).for('update'))[0];
       if (receipt !== undefined && !prior) invalidTurn();
       const now = await databaseNow(tx);
-      const turn = prior ?? newTurn(goal, now);
+      const turn = prior ?? newTurn(goal, now, needs);
       if (receipt !== undefined) {
         const expired = turn.expires_at <= now;
         if (expired || prior?.receipt_hash !== receiptHash) return staleReceipt(receipt, turn, expired);
-        if (verifyExpanded && turn.metadata.expanded.length) {
-          const current = await verifyExpanded(tx, turn.metadata.expanded, owner.project_id);
+        const proof = turn.metadata.proof;
+        if (needs && (needs.length !== Object.keys(proof ?? {}).length || needs.some(need => !proof || !Object.hasOwn(proof, need)))) invalidTurn();
+        const proofSources = Object.values(proof ?? {}).filter((source): source is string => typeof source === 'string');
+        const toVerify = [...new Set([...turn.metadata.expanded, ...proofSources])];
+        if (verifyExpanded && toVerify.length) {
+          const current = await verifyExpanded(tx, toVerify, owner.project_id);
           if (turn.expires_at <= await databaseNow(tx)) return staleReceipt(receipt, turn, true);
-          if (current.length < turn.metadata.expanded.length) {
+          if (current.length < toVerify.length) {
             appendGap(turn.metadata, '先前展开的来源已有修订或不再可读，请按当前来源取证。');
             turn.metadata.queryHashes = [];
+            turn.metadata.evidenceHashes = [];
+            if (proof) for (const key of Object.keys(proof) as MemoryEvidenceNeed[]) {
+              if (!current.includes(proof[key] ?? '')) proof[key] = null;
+            }
+            turn.metadata.expanded = turn.metadata.expanded.filter(source => current.includes(source));
           }
-          turn.metadata.expanded = current;
         }
-        if (turn.status !== 'continue') return result(receipt, turn, turn.status);
+        if (turn.status !== 'continue') {
+          const proofLost = turn.status === 'finished' && Object.values(proof ?? {}).some(source => !source);
+          return result(receipt, turn, proofLost ? 'clarify' : turn.status, [], cmd.allowPersonal);
+        }
       }
       const query = queryHash(action);
-      if (receipt !== undefined && query && turn.metadata.queryHashes.includes(query)) return result(receipt, turn, 'duplicate');
+      const cachedQuery = query !== undefined && turn.metadata.queryHashes.includes(query);
       if (gap) appendGap(turn.metadata, gap);
 
       let evidence: Evidence[] = [];
-      let duplicate = false;
+      let duplicate = cachedQuery;
       if (writing && (writesLeft(turn) <= 0 || turn.remaining_chars < 384)) {
         appendGap(turn.metadata, '本轮写入次数或回执预算已用尽。');
         turn.status = 'budget_exhausted';
       } else if (action.kind === 'finish') {
-        turn.metadata.actions.push('finish');
-        turn.status = action.reason === 'clarify' ? 'clarify' : 'finished';
-      } else {
+        if (Object.values(turn.metadata.proof ?? {}).some(source => !source) && (action.reason === 'sufficient' || !gap)) {
+          turn.metadata.actions.push('finish:missing');
+          if (--turn.remaining_calls === 0) turn.status = 'budget_exhausted';
+        } else {
+          turn.metadata.actions.push('finish');
+          turn.status = action.reason === 'clarify' ? 'clarify' : 'finished';
+        }
+      } else if (!cachedQuery) {
         turn.metadata.actions.push('scope' in action ? `${action.kind}:${action.scope}` : action.kind);
         turn.remaining_calls--;
         if (query) turn.metadata.queryHashes.push(query);
@@ -274,6 +327,18 @@ export function createMemoryReadTurnUseCases(db: Db,
         if (turn.remaining_calls === 0 || turn.remaining_chars === 0) turn.status = 'budget_exhausted';
       }
 
+      // A cached query only rotates the cursor; an executed read consumes one call even when it returns old evidence.
+      // Retrying a consumed cursor returns above and cannot advance this counter.
+      if (duplicate && turn.status === 'continue') {
+        turn.metadata.consecutiveDuplicates = (turn.metadata.consecutiveDuplicates ?? 0) + 1;
+        if (turn.metadata.consecutiveDuplicates >= duplicateLimit) {
+          appendGap(turn.metadata, '连续取证没有返回新的依据，本轮已结束；请说明尚缺的证据。');
+          turn.status = 'clarify';
+        }
+      } else if (evidence.some(item => item.kind !== 'deferred')) {
+        delete turn.metadata.consecutiveDuplicates;
+      }
+
       // An old receipt identifies a replay, but never grants the new token or old evidence.
       const token = randomBytes(32).toString('hex');
       const state = { goal, status: turn.status, remaining_calls: turn.remaining_calls, remaining_chars: turn.remaining_chars,
@@ -288,7 +353,7 @@ export function createMemoryReadTurnUseCases(db: Db,
         )`);
         await tx.insert(turns).values({ ...owner, ...state, authorization_hash: authorizationHash });
       }
-      return result(token, turn, duplicate && turn.status === 'continue' ? 'duplicate' : turn.status, evidence);
+      return result(token, turn, duplicate && turn.status === 'continue' ? 'duplicate' : turn.status, evidence, cmd.allowPersonal);
     });
   }
 

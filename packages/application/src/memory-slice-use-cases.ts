@@ -385,9 +385,7 @@ export function createMemorySliceUseCases(db: Db) {
         reject('memory_no_material', '实测记录缺少可核对的当前原件或已被撤回');
       }
       const result = await receiptResult(tx, { ...receipt, head_after: expectedHead, revision_after: expectedRevision }, false);
-      if (!captured) return result;
-      const { experience, source, revision, state } = captured;
-      return { ...result, experience: { experience, source, revision, state } };
+      return captured ? { ...result, experience: captured } : result;
     });
   }
 

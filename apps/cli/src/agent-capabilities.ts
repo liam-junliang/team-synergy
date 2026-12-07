@@ -162,11 +162,11 @@ export function agentCapabilityDefinitions(options: AgentToolOptions = {}, manag
   return catalog.filter(tool => canUseCapability(tool, options)).map(tool => {
     if (!('experienceWrite' in tool)) return tool.definition;
     const { inputSchema } = tool.definition;
-    const { turn, receipt, ...flat } = inputSchema.properties ?? {};
+    const { turn, receipt, needs, ...flat } = inputSchema.properties ?? {};
     const strict = agentRequiresMemoryTurn(options);
     return { ...tool.definition, description: tool.description + (managedTask ? ' 传本轮 goal，宿主续接回执。' : ' 可传 goal 和 receipt 计入同一轮次。'),
       inputSchema: { ...inputSchema, properties: { ...flat,
-      ...(!strict ? { turn } : {}), ...(!managedTask ? { receipt } : {}), scope: { type: 'string', enum: experienceWriteScopes(options) },
+      ...(!strict ? { turn } : {}), ...(!managedTask ? { receipt, needs } : {}), scope: { type: 'string', enum: experienceWriteScopes(options) },
     }, ...(strict ? { required: [...(inputSchema.required ?? []), 'goal'] } : {}) } };
   });
 }

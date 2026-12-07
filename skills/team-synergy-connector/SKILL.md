@@ -2,7 +2,7 @@
 name: team-synergy-connector
 description: 通过 TeamSynergy HTTP Connector 查找 Agent 插件，按项目查资料、记忆和代码，处理任务并提交可复核的交付证据。适用于已接入 Connector 的 Agent。
 metadata:
-  version: 1.4.0
+  version: 1.5.0
 ---
 
 # 使用 TeamSynergy Connector

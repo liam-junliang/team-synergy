@@ -1,5 +1,5 @@
 import { and, eq } from 'drizzle-orm';
-import { ExperienceProposeInput, type TestCaseContent } from '@team-synergy/contracts';
+import { ExperienceProposeInput, type ExperienceView, type TestCaseContent } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { createMemoryExperienceUseCases } from './memory-experiences.js';
@@ -14,14 +14,20 @@ export function parseTestObservation(text: string) {
 
 type Actor = { projectCode: string; principalCode: string };
 
+function captureReceipt(view: ExperienceView, paused = view.recallPaused === true) {
+  const { experience, source, revision, state } = view;
+  return { experience, source, revision, ...(paused ? { recallPaused: true as const } : { state }) };
+}
+
 export async function readCapturedExperience(db: Db, actor: Actor, receipt: string, projectId: bigint, principalId: bigint) {
-  const { memoryExperienceEvents: events, memoryExperienceRevisions: revisions } = schema;
-  const [event] = await db.select({ source: revisions.code }).from(events).innerJoin(revisions, eq(revisions.id, events.revision_id))
+  const { memoryExperienceEvents: events, memoryExperienceRevisions: revisions, projects } = schema;
+  const [event] = await db.select({ source: revisions.code, recallEnabled: projects.experience_recall_enabled }).from(events)
+    .innerJoin(revisions, eq(revisions.id, events.revision_id)).innerJoin(projects, eq(projects.id, events.project_id))
     .where(and(eq(events.project_id, projectId), eq(events.principal_id, principalId), eq(events.event_key, 'capture:' + receipt))).limit(1);
   if (!event) return null;
   const current = await createMemoryExperienceUseCases(db).read({ projectCode: actor.projectCode, principalCode: actor.principalCode,
     scope: 'personal', experience: event.source });
-  return current && { experience: current.experience, source: current.source, revision: current.revision, state: current.state };
+  return current && captureReceipt(current, !event.recallEnabled);
 }
 
 // Hook and queue share the same accepted fragments. A test reference alone
@@ -53,7 +59,8 @@ export async function captureObservedExperience(db: Db, actor: Actor,
     recommendation: action, observation: result.actual, evidence: [{ kind: 'test_result', source: code, quote: result.actual }] });
   if (!draft.success) return;
   try {
-    return await createMemoryExperienceUseCases(db).propose({ ...draft.data, projectCode: actor.projectCode, principalCode: actor.principalCode });
+    const captured = await createMemoryExperienceUseCases(db).propose({ ...draft.data, projectCode: actor.projectCode, principalCode: actor.principalCode });
+    return captureReceipt(captured);
   } catch (error) {
     // A superseded observation or withdrawn experience must not discard the
     // other, independently accepted fragments of an ordinary capture.

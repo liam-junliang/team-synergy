@@ -20,6 +20,8 @@ export const getProjectMemoryManagement = (project: string) => read(project, bas
 export const enableProjectMemory = (project: string) => read(project, base(project) + '/enable', { method: 'POST', body: '{}' });
 export const pauseProjectMemory = (project: string) => read(project, base(project) + '/pause', { method: 'POST', body: '{}' });
 export const retryProjectMemory = (project: string) => read(project, base(project) + '/retry', { method: 'POST', body: '{}' });
+export const setExperienceRecall = (project: string, enabled: boolean) =>
+  read(project, base(project) + '/experience-recall/' + (enabled ? 'enable' : 'pause'), { method: 'POST', body: '{}' });
 
 export function projectMemoryActions(value: ProjectMemoryManagementView): ProjectMemoryAction[] {
   // Resource pause/recovery remains an operations API, not a member switch.

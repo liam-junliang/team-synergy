@@ -212,7 +212,7 @@ test('remote memory read turns require an explicit scope and expand current revi
 });
 
 test('experience writes require explicit scope grants, current project rights and the capture service', async t => {
-  const { db, app, owner, member, project, grant, mcp } = await fixture(t, { captureEnabled: true });
+  const { db, app, owner, member, project, other, grant, mcp } = await fixture(t, { captureEnabled: true });
   const broad = await grant(owner, { allowWorkspaceWrite: true, allowTaskWrite: true, allowPersonalMemory: true });
   const personal = await grant(owner, { allowPersonalMemory: true, allowPersonalExperienceWrite: true });
   const shared = await grant(member, { allowProjectExperienceWrite: true });
@@ -239,6 +239,19 @@ test('experience writes require explicit scope grants, current project rights an
   const privateWrite = await invoke(personal, 'propose_experience', { scope: 'personal', ...proposal });
   assert.equal(privateWrite.result?.isError, false, JSON.stringify(privateWrite));
   const own = privateWrite.result.structuredContent;
+  assert.equal(own.recallPaused, true);
+  assert.equal(own.recommendation, undefined);
+  const changeRecall = (action, headers = personal.headers) => app.inject({ method: 'POST', headers, payload: {},
+    url: '/projects/' + project.code + '/memory/management/experience-recall/' + action });
+  const defaultOff = await invoke(personal, 'recall_experiences', { scope: 'personal', conditions });
+  assert.deepEqual(defaultOff.result.structuredContent.data, []);
+  assert.equal((await changeRecall('enable', shared.headers)).statusCode, 403);
+  const enabled = await changeRecall('enable');
+  assert.equal(enabled.statusCode, 200, enabled.body);
+  assert.equal(enabled.json().data.experienceRecallEnabled, true);
+  const otherStatus = await app.inject({ url: '/projects/' + other.code + '/memory/management', headers: personal.headers });
+  assert.equal(otherStatus.statusCode, 200, otherStatus.body);
+  assert.equal(otherStatus.json().data.experienceRecallEnabled, false);
   const privateSource = await invoke(personal, 'read_memory_sources', { sources: [own.source], scope: 'personal' });
   assert.equal(privateSource.result.structuredContent.data[0].experience, own.experience);
   const limitedSources = await invoke(shared, 'read_memory_sources', { sources: [own.source], scope: 'project' });
@@ -269,6 +282,23 @@ test('experience writes require explicit scope grants, current project rights an
   const sourceTurn = await invoke(shared, 'read_memory_sources', { scope: 'project', sources: [item.source],
     turn: { goal: 'diagnosis', receipt: outcome.result.structuredContent.receipt } });
   assert.ok(sourceTurn.result.structuredContent.evidence.some(row => row.source === item.source && row.data.experience === item.experience));
+  const paused = await changeRecall('pause');
+  assert.equal(paused.statusCode, 200, paused.body);
+  assert.equal(paused.json().data.experienceRecallEnabled, false);
+  const pausedSource = await invoke(shared, 'read_memory_sources', { scope: 'project', sources: [item.source],
+    turn: { goal: 'diagnosis', receipt: sourceTurn.result.structuredContent.receipt } });
+  assert.deepEqual(pausedSource.result.structuredContent.evidence, []);
+  assert.deepEqual(pausedSource.result.structuredContent.expanded, []);
+  const writeReceipt = await invoke(shared, 'record_experience_outcome', { ...target, expectedRevision: item.revision,
+    eventId: 'paused-probe', outcome: 'support', observation: quote, evidence: proposal.evidence, goal: 'diagnosis' });
+  assert.equal(writeReceipt.result.structuredContent.evidence[0].kind, 'write_receipt');
+  assert.equal(writeReceipt.result.structuredContent.evidence[0].data.state, undefined);
+  assert.deepEqual((await post(shared.headers, 'search', { scope: 'project', conditions })).json().data, []);
+  assert.ok((await post(personal.headers, 'history', target)).json().data.some(row => row.source === item.source));
+  const original = await invoke(shared, 'read_memory_sources', { scope: 'project', sources: [source] });
+  assert.ok(original.result.structuredContent.data.some(row => row.source === source));
+  assert.equal((await changeRecall('enable')).statusCode, 200);
+  assert.equal((await post(shared.headers, 'search', { scope: 'project', conditions })).json().data[0].source, item.source);
   const manage = { ...target, eventId: 'moderate', expectedRevision: item.revision, operation: 'withdraw', reason: 'Owner retired the workaround.' };
   assert.ok((await post(shared.headers, 'manage', manage)).statusCode >= 400);
   assert.ok((await post(personal.headers, 'list', { scope: 'project' })).json().data.some(row => row.source === item.source));
@@ -314,6 +344,7 @@ test('experience writes require explicit scope grants, current project rights an
 
 test('a connection with personal reads and shared writes cannot publish a private recommendation using an unrelated public citation', async t => {
   const { db, owner, member, project, grant, mcp } = await fixture(t, { captureEnabled: true });
+  await db.update(schema.projects).set({ experience_recall_enabled: true }).where(eq(schema.projects.id, project.id));
   const writer = await grant(owner, { allowPersonalMemory: true, allowProjectExperienceWrite: true });
   const reader = await grant(member, { allowPersonalMemory: false });
   const actor = { principalCode: owner.code, projectCode: project.code };

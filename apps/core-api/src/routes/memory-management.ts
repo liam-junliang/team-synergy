@@ -49,6 +49,10 @@ export function registerMemoryManagementRoutes(app: FastifyInstance, db: Db, eng
   }
 
   app.get(base, (request: Request, reply) => handle(request, reply, actor => memory.status(actor, options(actor.projectCode))));
+  for (const [action, enabled] of [['enable', true], ['pause', false]] as const) {
+    app.post(base + '/experience-recall/' + action, { bodyLimit: 256 }, (request: Request, reply) =>
+      handle(request, reply, actor => memory.setExperienceRecall(actor, enabled, options(actor.projectCode))));
+  }
   app.post(base + '/enable', { bodyLimit: 256 }, (request: Request, reply) => handle(request, reply, actor => enable(actor)));
   app.post(base + '/pause', { bodyLimit: 256 }, (request: Request, reply) => handle(request, reply, actor => memory.pause(actor, options(actor.projectCode))));
   app.post(base + '/retry', { bodyLimit: 256 }, (request: Request, reply) => handle(request, reply, async actor => {

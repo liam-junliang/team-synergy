@@ -80,6 +80,19 @@ test('actual workbench switches tabs to processing metadata while account cache 
   } finally { client.clear(); }
 });
 
+test('project managers can toggle experience recommendations and members can see their status', () => {
+  const client = new QueryClient();
+  const render = (enabled, canManage) => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(ui.ExperienceRecallPolicy, { ownerCode: 'ALICE',
+      policy: { projectCode: 'PROJECT-A', experienceRecallEnabled: enabled, canManage } })));
+  try {
+    assert.match(render(false, true), /<button[^>]*>启用经验推荐/);
+    assert.match(render(true, true), /<button[^>]*>暂停经验推荐/);
+    assert.match(render(false, false), /本项目已暂停 Agent 经验推荐/);
+    assert.doesNotMatch(render(true, false), /<button/);
+  } finally { client.clear(); }
+});
+
 test('switching projects remounts the experience workspace with a different edit boundary', () => {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
   const value = view();

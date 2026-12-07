@@ -63,7 +63,8 @@ async function view(tx: Tx, context: Context, options: MemoryManagementOptions =
   const bindingState = row?.state ?? (options.legacyConfigured ? 'ready' : 'not_enabled');
   const serviceConfigured = options.serviceConfigured !== false;
   const lastError = safeError(row?.last_error, 'provision_failed');
-  return { projectCode: context.project.code, serviceConfigured, enabled, bindingState, canManage: context.canManage,
+  return { projectCode: context.project.code, experienceRecallEnabled: context.project.experience_recall_enabled,
+    serviceConfigured, enabled, bindingState, canManage: context.canManage,
     storage: 'native_pg', retrievalEnabled: context.project.status === 'active' && serviceConfigured && enabled && bindingState === 'ready',
     counts, documents: rows.slice(0, 100), documentsTruncated: rows.length > 100,
     legacyCleanupPending: Number((legacy.rows[0] as { count?: number })?.count ?? 0),
@@ -82,6 +83,18 @@ async function queueCurrent(tx: Tx, projectId: bigint) {
 export function createMemoryProjectManagementUseCases(db: Db) {
   async function status(cmd: Actor, options: MemoryManagementOptions = {}) {
     return db.transaction(async tx => view(tx, await authorize(tx, cmd), options));
+  }
+
+  async function setExperienceRecall(cmd: Actor, enabled: boolean, options: MemoryManagementOptions = {}) {
+    return db.transaction(async tx => {
+      const context = await authorize(tx, cmd, true);
+      if (context.project.experience_recall_enabled !== enabled) {
+        await tx.update(schema.projects).set({ experience_recall_enabled: enabled }).where(eq(schema.projects.id, context.project.id));
+        await audit(tx, context, 'project_memory.experience_recall_changed', { enabled });
+        context.project.experience_recall_enabled = enabled;
+      }
+      return view(tx, context, options);
+    });
   }
 
   async function enable(cmd: Actor, options: MemoryManagementOptions = {}, guard?: MemoryEnableGuard) {
@@ -215,5 +228,5 @@ export function createMemoryProjectManagementUseCases(db: Db) {
       return changed.length === 1;
     });
   }
-  return { status, enable, pause, retry, binding, completeProvision, failProvision, invalidateBinding, prepareAutomatic };
+  return { status, setExperienceRecall, enable, pause, retry, binding, completeProvision, failProvision, invalidateBinding, prepareAutomatic };
 }

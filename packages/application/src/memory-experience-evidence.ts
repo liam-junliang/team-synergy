@@ -13,11 +13,18 @@ export interface ResolvedExperienceEvidence {
   anchors: string[];
   version: string;
   polarity: 'support' | 'contradict' | null;
+  actualResult: string | null;
   observedAt: Date | null;
 }
 
 function normalized(value: string) {
   return value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+
+// Free text has no safe general entailment rule. Compare the complete field, since
+// a shared substring can omit a negation, change a unit, or describe another step.
+export function matchesRecordedText(actual: string, claim: string) {
+  return Boolean(claim) && actual.normalize('NFC').trim() === claim.normalize('NFC').trim();
 }
 
 function containsFields(source: string, fields: string[]) {
@@ -67,7 +74,7 @@ export async function resolveExperienceEvidence(db: Db, actor: Actor, scope: 'pr
     if (!quotedInSource(originalText, evidence.quote)) return null;
     // A shared quote cannot authorize publication of conditions or advice absent from that original.
     if (scope === 'project' && !containsFields(originalText, [conditions.system, conditions.version, conditions.symptom, recommendation])) return null;
-    return { version: evidence.source, anchor: null, anchors: [], polarity: null, observedAt: null };
+    return { version: evidence.source, anchor: null, anchors: [], polarity: null, actualResult: null, observedAt: null };
   }
 
   const { testExecutions: exec, testExecutionResults: result, testCases } = schema;
@@ -79,22 +86,30 @@ export async function resolveExperienceEvidence(db: Db, actor: Actor, scope: 'pr
     .innerJoin(testCases, and(eq(testCases.code, result.case_code), eq(testCases.project_id, exec.project_id),
       eq(testCases.current_revision, result.case_revision)))
     .where(and(eq(exec.project_id, access.projectId), eq(result.code, evidence.source))).limit(1);
-  if (!row || (row.result !== 'pass' && row.result !== 'fail') || !row.actual.trim() ||
-      !quotedInSource(row.actual + '\n' + row.notes, evidence.quote)) return null;
-  // Read human-authored fields of the immutable case snapshot instead of
-  // treating a JSON key or an unrelated attachment as a matching condition.
+  if (!row || (row.result !== 'pass' && row.result !== 'fail') || !row.actual.trim()) return null;
+  const quotesResult = matchesRecordedText(row.actual, evidence.quote);
+  if (!quotesResult && !quotedInSource(row.actual + '\n' + row.notes, evidence.quote)) return null;
   let snapshot: Partial<TestCaseContent> | null;
   try { snapshot = JSON.parse(row.snapshot) as Partial<TestCaseContent> | null; }
   catch { return null; }
-  if (!snapshot || typeof snapshot !== 'object') return null;
-  const context = [row.title, row.environment, row.actual, row.notes, snapshot.title,
-    snapshot.summary, snapshot.preconditions, snapshot.notes_markdown,
-    ...(Array.isArray(snapshot.steps) ? snapshot.steps.flatMap(step => [step?.action, step?.expected]) : [])].join(' ');
-  if (normalized(row.version) !== normalized(conditions.version) ||
-      !containsFields(context, [conditions.system, conditions.symptom, recommendation])) return null;
+  if (!snapshot || !Array.isArray(snapshot.steps) ||
+      !snapshot.steps.some(step => typeof step?.action === 'string' && matchesRecordedText(step.action, recommendation))) return null;
+  if (normalized(row.version) !== normalized(conditions.version)) return null;
+  const sameConditions = normalized(row.environment) === normalized(conditions.system) &&
+    typeof snapshot.title === 'string' && normalized(snapshot.title) === normalized(conditions.symptom);
+  if (!sameConditions) {
+    // Free-form mentions can explain a lead, but cannot establish the conditions of an execution.
+    const context = [row.title, row.environment, row.actual, row.notes, snapshot.title,
+      snapshot.summary, snapshot.preconditions, snapshot.notes_markdown,
+      ...snapshot.steps.flatMap(step => [step?.action, step?.expected])].join(' ');
+    if (!containsFields(context, [conditions.system, conditions.symptom])) return null;
+  }
   const observedAt = new Date(row.created);
   if (!Number.isFinite(observedAt.getTime())) return null;
+  // Test executions record a case-level verdict; multiple actions have no separate result.
+  const attributable = sameConditions && snapshot.steps.length === 1 && quotesResult;
+  const verdict = row.result === 'pass' ? 'support' : 'contradict';
   const roots = [row.task && 'task:' + row.task, row.defect && 'defect:' + row.defect].filter((v): v is string => Boolean(v));
   return { version: row.code, anchor: roots[0] ?? null, anchors: roots.length ? [...roots, 'execution:' + row.execution] : [],
-    polarity: row.result === 'pass' ? 'support' : 'contradict', observedAt };
+    polarity: attributable ? verdict : null, actualResult: row.actual, observedAt };
 }

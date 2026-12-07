@@ -9,13 +9,14 @@ const stateLabel = { clue: '线索', verified: '已验证经验', needs_review: 
 const stateDetail = {
   clue: '独立支持证据不足，使用前请进一步验证。',
   verified: '至少两项独立证据支持，且仍在复核期限内。只在条件相符时参考。',
-  needs_review: '存在反证或已到复核期限。请核对当前证据。',
+  needs_review: '实测结果有分歧、存在反证或已到复核期限。请核对当前证据。',
   withdrawn: '已停止用于 Agent 检索。',
 } as const;
 const stateStyle = { clue: 'bg-slate-100 text-slate-700', verified: 'bg-emerald-50 text-emerald-900',
   needs_review: 'bg-amber-50 text-amber-900', withdrawn: 'bg-slate-100 text-slate-700' } as const;
 const operationLabel = { correct: '纠正经验', withdraw: '撤回经验', restore: '恢复经验' } as const;
 const causeLabel = { propose: '自动提出', record: '追加实测', correct: '人工纠正', withdraw: '撤回经验', restore: '恢复经验', reconcile: '重新核验' } as const;
+const evidenceLabel = { support: '支持证据', contradict: '反证', context: '背景线索' } as const;
 const conditionFields = [ ['system', '系统', 100], ['version', '版本', 100], ['symptom', '症状', 256] ] as const;
 type Operation = ExperienceManageInput['operation'];
 type EditPayload = Omit<ExperienceManageInput, 'eventId'>;
@@ -23,7 +24,7 @@ const inputStyle = 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2
 const card = 'rounded-xl border border-slate-200 bg-white p-4';
 const emptyEvidence: ExperienceEvidence = { source: '', kind: 'memory', quote: '' };
 const experiencePageSize = 100;
-const managementSnapshot = (value: ExperienceView) => value.state === 'withdrawn' || !value.evidence.some(row => row.outcome === 'support');
+const managementSnapshot = (value: ExperienceView) => value.state === 'withdrawn' || !value.evidence.some(row => row.outcome === 'support' && !row.requiresReview);
 
 export function ExperienceDetails({ value }: { value: ExperienceView }) {
   return <div className="space-y-3 text-sm text-slate-700">
@@ -35,7 +36,7 @@ export function ExperienceDetails({ value }: { value: ExperienceView }) {
       {value.recommendation && <div><dt className="font-semibold">{t('经验建议')}</dt><dd className="whitespace-pre-wrap break-words">{value.recommendation}</dd></div>}
       {value.observation && <div><dt className="font-semibold">{t('实际观察')}</dt><dd className="whitespace-pre-wrap break-words">{value.observation}</dd></div>}
       {value.evidence.length > 0 && <div><dt className="font-semibold">{t('证据')}</dt><dd><ul className="space-y-2">{value.evidence.map((item, index) => <li className="rounded-lg bg-slate-50 p-2" key={`${item.source}:${index}`}>
-        <p className="text-xs">{t(item.kind === 'test_result' ? '测试结果' : '记忆来源')} · {t(item.outcome === 'contradict' ? '反证' : '支持证据')} · <code className="break-all">{item.source}</code></p><blockquote className="mt-1 whitespace-pre-wrap break-words">{item.quote}</blockquote>
+        <p className="text-xs">{t(item.kind === 'test_result' ? '测试结果' : '记忆来源')} · {t(item.requiresReview ? '观察结果待复核' : evidenceLabel[item.outcome])} · <code className="break-all">{item.source}</code></p><blockquote className="mt-1 whitespace-pre-wrap break-words">{item.quote}</blockquote>
       </li>)}</ul></dd></div>}
       <div className="flex flex-wrap gap-x-4 text-xs text-slate-500"><div><dt className="inline">{t('独立支持证据数')} </dt><dd className="inline">{value.independentCount}</dd></div><div><dt className="inline">{t('复核期限')} </dt><dd className="inline">{formatDateTime(value.reviewAt)}</dd></div></div>
       {value.reason && <div><dt className="font-semibold">{t('修订原因')}</dt><dd className="whitespace-pre-wrap break-words">{value.reason}</dd></div>}

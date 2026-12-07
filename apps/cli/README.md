@@ -27,7 +27,17 @@ tsp tools call finish_memory_read --input $inputJson
 
 宿主为每道题单独启动本机 MCP 时，可以在严格模式下传 `--memory-task-id <id>` 或设置 `TSP_MEMORY_TASK_ID`。同一道题沿用同一进程和 `goal`，回执由宿主代续，`finish_memory_read` 只需 `goal` 和 `reason`。正常关闭进程时，宿主会尝试用 `clarify` 结束仍开启的轮次。并发题目各自启动进程。任务 ID 无法跨进程取回回执，共享会话和远程连接仍使用显式回执。
 
+如果用户同时要求核对项目原文和本人格式，宿主可以把从本题识别的证据要求作为 `--memory-task-needs project_original,personal_preference` 传给单题进程。也可在普通轮次的首次调用传 `needs` 数组。Agent 自选检索范围和顺序，每步从工具结果的 `proof.missing` 查看缺项。服务端在结束前核对原件和偏好的当前修订，`proof.citations` 给出可以引用的修订编号。拿不到必要依据时用 `reason=clarify` 并告知缺项。
+
+单题宿主可将回执中的 `nextTools` 与 MCP 的可用工具目录取交集，让模型从这些工具中选择下一步并填写参数。待补项保存在 `proof.missing`，可用动作在 `proof.available`。如需用户澄清，使用 `reason=clarify` 和 `gap` 写明原因。轮次结束后再生成自然语言答复。宿主能看到答复草稿时，可对照最近一次成功的工具结果，把遗漏的修订引用反馈给模型一次；独立 MCP 进程看不到最终答复。[本机宿主示例](../../scripts/verify-memory-mixed-task.mjs)
+
+宿主可以调用 `@team-synergy/contracts` 的 `memoryTaskAnswerContext(toolResults)` 组装作答依据。`toolResults` 保存同一轮真实工具响应，并以终态回执收尾。返回值只包含终态引用仍有效的原文和偏好以及缺项；宿主把这些片段交给模型组织答案。
+
+连续两次重复取证会以 `clarify` 收口，返回新证据可重置计数。缓存命中和重放已用回执都不扣取证预算；实际读到相同正文仍占用一次调用。
+
 ## 读取和记录经验
+
+项目的 Agent 经验推荐默认暂停。项目管理员可在“记忆中心 → 经验”选择项目后启用或暂停。暂停立即停止该项目内个人和项目经验的自动召回、按旧引用展开和建议交付。普通原件检索继续可用，已授权的经验写入仍会收到回执，管理界面保留记录和修订。
 
 用 `recall_experiences` 指定 `scope`，并在 `conditions` 里提供 `system`、`version` 和 `symptom`。多步取证可传 `turn` 计入同一轮次。结果中的验证状态和原始证据用于判断经验是否适用于当前情况。
 

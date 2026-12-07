@@ -28,10 +28,10 @@ test('one authenticated agent chooses different evidence paths for diagnosis, re
     const oldEnabled = process.env.TSP_MEMORY_ENABLED;
     process.env.TSP_MEMORY_ENABLED = '1';
     const app = await buildServer({ db, logger: false });
-    async function step(goal, action, prior, gap) {
+    async function step(goal, action, prior, gap, needs) {
       const response = await app.inject({ method: 'POST', url: `/projects/${project.code}/memory/read-turn`,
         headers: { authorization: `Bearer ${token}` },
-        payload: { goal, action, ...(prior ? { receipt: prior.receipt } : {}), ...(gap ? { gap } : {}) } });
+        payload: { goal, action, ...(prior ? { receipt: prior.receipt } : {}), ...(gap ? { gap } : {}), ...(needs ? { needs } : {}) } });
       assert.equal(response.statusCode, 200, response.body);
       return response.json().data;
     }
@@ -54,11 +54,23 @@ test('one authenticated agent chooses different evidence paths for diagnosis, re
       const prefs = await step('format', { kind: 'brief', scope: 'personal' });
       assert.match(JSON.stringify(prefs.evidence), /整理成表格/);
       assert.ok(prefs.evidence.every(item => item.kind === 'preference'));
-      const factual = await step('context', search);
+      const needs = ['project_original', 'personal_preference'];
+      const factual = await step('context', search, undefined, undefined, needs);
       assert.doesNotMatch(JSON.stringify(factual.evidence), /整理成表格/);
-      const mixed = await step('context', { kind: 'brief', scope: 'personal' }, factual);
+      assert.deepEqual(factual.proof.missing.sort(), needs.slice().sort(), 'a search card cannot fulfill an original-source request');
+      const originalPage = await step('context', { kind: 'source', scope: 'project', source: revision }, factual);
+      const prematureFinish = await step('context', { kind: 'finish', reason: 'sufficient' }, originalPage);
+      assert.equal(prematureFinish.status, 'continue');
+      assert.deepEqual(prematureFinish.proof.missing, ['personal_preference']);
+      const replay = await step('context', { kind: 'finish', reason: 'sufficient' }, originalPage);
+      assert.ok(!Object.hasOwn(replay, 'proof'), 'a replay cannot recover previously seen proof references');
+      const mixed = await step('context', { kind: 'brief', scope: 'personal' }, prematureFinish);
       assert.ok(mixed.evidence.some(item => item.kind === 'preference'));
-      assert.equal((await step('context', { kind: 'finish', reason: 'sufficient' }, mixed)).status, 'finished');
+      const finished = await step('context', { kind: 'finish', reason: 'sufficient' }, mixed);
+      assert.equal(finished.status, 'finished');
+      assert.deepEqual(finished.proof.missing, []);
+      assert.equal(finished.proof.citations.project_original, revision);
+      assert.ok(mixed.evidence.some(item => item.source === finished.proof.citations.personal_preference));
     } finally {
       await app.close();
       if (oldEnabled === undefined) delete process.env.TSP_MEMORY_ENABLED; else process.env.TSP_MEMORY_ENABLED = oldEnabled;

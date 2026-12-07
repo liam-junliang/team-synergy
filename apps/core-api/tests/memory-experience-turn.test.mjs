@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { createMemoryExperienceUseCases, createMemoryReadTurnUseCases, createMemorySliceUseCases, createTestingUseCases } from '@team-synergy/application';
+import { createMemoryExperienceUseCases, createMemoryProjectManagementUseCases, createMemoryReadTurnUseCases, createMemorySliceUseCases, createTestingUseCases } from '@team-synergy/application';
 import { sql } from 'drizzle-orm';
 import { withIntegrityFixture } from '../../../scripts/orphan-fixture.mjs';
 import { enqueueMemoryCapture, processNextMemoryCapture, readMemoryCapture } from '../dist/memory-capture-queue.js';
@@ -15,6 +15,7 @@ const observation = '连接等待时间恢复正常';
 async function setup(db) {
   const one = (query, values) => db.$client.query(query, values).then(result => result.rows[0]);
   const project = await one("select code from projects where name='Fixture A'");
+  await one("update projects set experience_recall_enabled=true where code=$1", [project.code]);
   const user = await one("select id,code from users where account='integrity.fixture'");
   const task = await one("select code from tasks where title='Fixture task'");
   const actor = { principalCode: user.code, projectCode: project.code };
@@ -26,12 +27,12 @@ async function setup(db) {
       case_revision: definition.data.current_revision, result: 'pass', actual_result: observation }] } });
   assert.equal(execution.ok, true);
   const source = execution.data.results[0].result_code;
-  return { actor, one, user, source };
+  return { actor, one, user, source, definition: definition.data };
 }
 
 test('hook and queue derive a private attributable clue once, including replay and withdrawal', { skip: !database }, async () =>
   withIntegrityFixture(database, 'captureexperience', async db => {
-    const { actor, source } = await setup(db);
+    const { actor, source, one } = await setup(db);
     const memory = createMemorySliceUseCases(db);
     const experiences = createMemoryExperienceUseCases(db);
     const insufficient = '我建议' + action + '，测试 ' + source + '。';
@@ -49,15 +50,45 @@ test('hook and queue derive a private attributable clue once, including replay a
     const completed = await readMemoryCapture(db, actor, job.captureCode);
     assert.deepEqual(completed.result.items, []);
     assert.equal(completed.result.experience.source, clue.source);
-    const sync = await memory.capture({ ...event, eventId: 'sync', parts: [{ kind: 'test_observation', text }] });
-    assert.equal(sync.experience.source, clue.source);
+    const governance = createMemoryProjectManagementUseCases(db);
+    await governance.setExperienceRecall(actor, false);
+    const syncInput = { ...event, eventId: 'sync', parts: [{ kind: 'test_observation', text }] };
+    const paused = { experience: clue.experience, source: clue.source, revision: clue.revision, recallPaused: true };
+    assert.deepEqual((await memory.capture(syncInput)).experience, paused);
+    assert.deepEqual((await memory.capture(syncInput)).experience, paused);
+    assert.deepEqual((await readMemoryCapture(db, actor, job.captureCode)).result.experience, paused);
+    const peer = await one("insert into users(account,display_name,created_at) values('experience.capture.peer','Peer',now()) returning id,code");
+    const project = await one('select id from projects where code=$1', [actor.projectCode]);
+    await one("insert into members(project_id,principal_id,role,display_name,created_at) values($1,$2,'member','Peer',now())", [project.id, peer.id]);
+    await assert.rejects(readMemoryCapture(db, { ...actor, principalCode: peer.code }, job.captureCode), { code: 'memory_capture_not_found' });
+    await governance.setExperienceRecall(actor, true);
+    assert.deepEqual((await memory.capture(syncInput)).experience, completed.result.experience);
+    assert.deepEqual((await readMemoryCapture(db, actor, job.captureCode)).result.experience, completed.result.experience);
     assert.deepEqual(await experiences.list({ ...actor, scope: 'project' }), []);
     assert.equal((await experiences.list({ ...actor, scope: 'personal' })).length, 1);
     await experiences.manage({ ...actor, scope: 'personal', operation: 'withdraw', experience: clue.experience,
       expectedRevision: 1, eventId: 'withdraw', reason: '本人撤回' });
+    await governance.setExperienceRecall(actor, false);
     await assert.rejects(memory.capture({ ...event, eventId: 'again', parts: [{ kind: 'test_observation', text }] }), { code: 'memory_no_material' });
     assert.equal((await readMemoryCapture(db, actor, job.captureCode)).result.experience, undefined);
     assert.deepEqual(await experiences.search({ ...actor, scope: 'personal', conditions }), []);
+  }));
+
+test('a paused capture receipt drops a superseded native test result', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'pausedcaptureoriginal', async db => {
+    const { actor, source, definition } = await setup(db);
+    const memory = createMemorySliceUseCases(db);
+    const text = '实测记录 ' + source + '：' + action + ' → ' + observation;
+    const event = { ...actor, sessionId: 'hook', eventId: 'native-source', sourceText: text };
+    const job = await enqueueMemoryCapture(db, event);
+    assert.equal((await processNextMemoryCapture(db)).status, 'completed');
+    await createMemoryProjectManagementUseCases(db).setExperienceRecall(actor, false);
+    assert.equal((await readMemoryCapture(db, actor, job.captureCode)).result.experience.recallPaused, true);
+    const changed = await createTestingUseCases(db).reviseCase({ code: definition.code, principalCode: actor.principalCode,
+      input: { base_revision: definition.current_revision, title: '新测试条件', change_summary: '原测试条件已过期' } });
+    assert.equal(changed.ok, true);
+    assert.equal((await memory.replay(event)).experience, undefined);
+    assert.equal((await readMemoryCapture(db, actor, job.captureCode)).result.experience, undefined);
   }));
 
 test('the same authenticated turn can read, write twice, and reject a third mutation atomically', { skip: !database }, async () =>

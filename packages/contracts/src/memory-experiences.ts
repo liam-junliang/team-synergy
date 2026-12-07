@@ -38,6 +38,8 @@ export const ExperienceSearchInput = z.strictObject({ scope, conditions: Experie
 export type ExperienceSearchInput = z.infer<typeof ExperienceSearchInput>;
 
 export interface ExperienceView {
+  /** A successful agent write can be acknowledged while project recall is paused. */
+  recallPaused?: true;
   experience: string;
   source: string;
   revision: number;
@@ -46,7 +48,7 @@ export interface ExperienceView {
   conditions: ExperienceConditions;
   recommendation: string;
   observation: string;
-  evidence: Array<ExperienceEvidence & { outcome: 'support' | 'contradict' }>;
+  evidence: Array<ExperienceEvidence & { outcome: 'support' | 'contradict' | 'context'; requiresReview?: boolean }>;
   independentCount: number;
   reviewAt: string;
   canManage: boolean;

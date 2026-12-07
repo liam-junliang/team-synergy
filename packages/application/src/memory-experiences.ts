@@ -7,7 +7,7 @@ import {
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
-import { resolveExperienceEvidence } from './memory-experience-evidence.js';
+import { matchesRecordedText, resolveExperienceEvidence } from './memory-experience-evidence.js';
 import { MEMORY_REVIEW_WINDOW_MS as reviewWindow, quotedInSource } from './memory-tokenizer.js';
 import { assertProjectAccess, isProjectManager, type AccessDb } from './project-access.js';
 
@@ -19,10 +19,10 @@ type Scope = Root['scope'];
 type Command<T> = T & { principalCode: string; projectCode: string };
 type Actor = { principalCode: string; projectCode: string; principalId: bigint; projectId: bigint; canManage: boolean; active: boolean };
 type Evidence = ExperienceEvidence & { outcome: 'support' | 'contradict'; source_version: string };
-type LiveEvidence = Evidence & { resolved: NonNullable<Awaited<ReturnType<typeof resolveExperienceEvidence>>> };
+type LiveEvidence = Evidence & { resolved: NonNullable<Awaited<ReturnType<typeof resolveExperienceEvidence>>>; requiresReview: boolean };
 type Content = Pick<Revision, 'conditions' | 'recommendation' | 'observation' | 'review_at' | 'managed'>;
 type Head = { root: Root; revision: Revision };
-type Live = { evidence: LiveEvidence[]; state: Revision['state']; count: number; lost: boolean; observed: boolean; counterexamplePending: boolean };
+type Live = { evidence: LiveEvidence[]; state: Revision['state']; count: number; lost: boolean; observation: string; counterexamplePending: boolean };
 
 const checkInterval = 60_000;
 const evidenceLimit = 32;
@@ -48,12 +48,22 @@ function currentHead(tx: AccessDb, filter: SQL | undefined) {
     )`))).where(filter);
 }
 
+// Earlier versions replaced the observation on automatic updates. Only the originating
+// proposal or a deliberate governance revision can establish the claim to verify.
+async function establishedObservation(tx: AccessDb, revision: Revision) {
+  if (revision.cause === 'propose' || revision.cause === 'correct' || revision.cause === 'restore') return revision.observation;
+  const [basis] = await tx.select({ observation: revisions.observation }).from(revisions)
+    .where(and(eq(revisions.experience_id, revision.experience_id), lt(revisions.revision, revision.revision),
+      inArray(revisions.cause, ['propose', 'correct', 'restore']))).orderBy(desc(revisions.revision)).limit(1);
+  return basis?.observation ?? '';
+}
+
 // Connected components prevent task/defect overlaps (including transitive overlaps) from counting twice.
 function supportGroups(evidence: LiveEvidence[]) {
   const groups: { anchors: Set<string>; at: number }[] = [];
   for (const row of evidence) {
     const { anchor, anchors, polarity, observedAt } = row.resolved;
-    if (row.outcome !== 'support' || polarity !== 'support' || !anchor || !observedAt) continue;
+    if (row.requiresReview || row.outcome !== 'support' || polarity !== 'support' || !anchor || !observedAt) continue;
     const group = { anchors: new Set([anchor, ...(anchors ?? [])]), at: observedAt.getTime() };
     for (const [i, existing] of [...groups.entries()].reverse()) {
       if (![...existing.anchors].some(key => group.anchors.has(key))) continue;
@@ -66,8 +76,9 @@ function supportGroups(evidence: LiveEvidence[]) {
   return groups;
 }
 
-const hasSupport = (evidence: LiveEvidence[]) => evidence.some(row => row.outcome === 'support');
-const hasCounterexample = (evidence: LiveEvidence[]) => evidence.some(row => row.outcome === 'contradict' && row.resolved.polarity === 'contradict');
+const hasReadableLead = (evidence: LiveEvidence[]) => evidence.some(row => row.outcome === 'support' && !row.requiresReview);
+const hasCounterexample = (evidence: LiveEvidence[]) => evidence.some(row =>
+  row.requiresReview || (row.outcome === 'contradict' && row.resolved.polarity !== null));
 
 function evaluate(evidence: LiveEvidence[], reviewAt: Date, now: Date, counterexamplePending: boolean) {
   const groups = supportGroups(evidence);
@@ -85,13 +96,21 @@ async function resolve(tx: AccessDb, actor: Actor, scope: Scope, content: Conten
   item: ExperienceEvidence, outcome: Evidence['outcome']): Promise<LiveEvidence | null> {
   const resolved = await resolveExperienceEvidence(tx as Db, actor, scope, content.conditions,
     { kind: item.kind, source: item.source, quote: item.quote }, content.recommendation);
-  if (!resolved || (resolved.polarity && resolved.polarity !== outcome)) return null;
-  return { kind: item.kind, source: item.source, quote: item.quote, outcome, source_version: resolved.version, resolved };
+  if (!resolved || (resolved.polarity === 'contradict' && outcome === 'support')) return null;
+  const differentResult = resolved.actualResult !== null && !matchesRecordedText(resolved.actualResult, content.observation);
+  if (resolved.polarity === 'support' && outcome === 'contradict' && !differentResult) return null;
+  return { kind: item.kind, source: item.source, quote: item.quote, outcome, source_version: resolved.version,
+    requiresReview: resolved.polarity === 'support' && outcome === 'support' && differentResult, resolved };
 }
 
 async function hasObservation(tx: AccessDb, actor: Actor, scope: Scope, content: Content, rows: LiveEvidence[], observation: string) {
-  if (!observation || rows.some(item => quotedInSource(item.quote, observation))) return true;
+  if (!observation) return true;
   for (const item of rows) {
+    if (item.resolved.actualResult !== null) {
+      if (matchesRecordedText(item.resolved.actualResult, observation)) return true;
+      continue;
+    }
+    if (quotedInSource(item.quote, observation)) return true;
     const original = await resolve(tx, actor, scope, content, { ...item, quote: observation }, item.outcome);
     if (original?.source_version === item.source_version) return true;
   }
@@ -100,13 +119,13 @@ async function hasObservation(tx: AccessDb, actor: Actor, scope: Scope, content:
 
 async function inputs(tx: AccessDb, actor: Actor, scope: Scope, content: Content,
   items: ExperienceEvidence[], outcome: Evidence['outcome'], observation?: string) {
-  const rows = new Map<string, LiveEvidence>();
+  const rows: LiveEvidence[] = [];
   for (const item of items) {
     const row = await resolve(tx, actor, scope, content, item, outcome);
     if (!row) throw new DomainError('memory_experience_evidence_invalid', '证据不可用，或与当前经验的条件、建议或结果不符');
-    rows.set(referenceKey(row), row);
+    rows.push(row);
   }
-  const evidence = [...rows.values()];
+  const evidence = mergeEvidence([], rows);
   if (observation && !await hasObservation(tx, actor, scope, content, evidence, observation)) {
     throw new DomainError('memory_experience_evidence_invalid', '观察内容需有对应的原始证据');
   }
@@ -125,26 +144,28 @@ async function liveEvidence(tx: AccessDb, actor: Actor, scope: Scope, revision: 
 
 async function inspect(tx: AccessDb, actor: Actor, head: Head, now: Date, audit = false): Promise<Live> {
   const withdrawn = head.revision.state === 'withdrawn';
-  const live = !withdrawn || audit ? await liveEvidence(tx, actor, head.root.scope, head.revision) : { evidence: [], lost: false };
-  const observed = !live.lost && await hasObservation(tx, actor, head.root.scope, head.revision, live.evidence, head.revision.observation);
+  const content = { ...head.revision, observation: await establishedObservation(tx, head.revision) };
+  const live = !withdrawn || audit ? await liveEvidence(tx, actor, head.root.scope, head.revision, content) : { evidence: [], lost: false };
+  const observed = await hasObservation(tx, actor, head.root.scope, content, live.evidence, content.observation);
   const counterexamplePending = head.revision.counterexample_pending || hasCounterexample(live.evidence);
   const state = withdrawn ? { state: 'withdrawn' as const, count: 0 } : evaluate(live.evidence, head.revision.review_at, now, counterexamplePending);
-  return { ...live, ...state, observed, counterexamplePending };
+  return { ...live, ...state, observation: observed ? content.observation : '', counterexamplePending };
 }
 
 function needsReconciliation(revision: Revision, live: Live) {
-  return live.lost || !live.observed || live.state !== revision.state || live.count !== revision.independent_count ||
+  return live.lost || live.observation !== revision.observation || live.state !== revision.state || live.count !== revision.independent_count ||
     live.counterexamplePending !== revision.counterexample_pending;
 }
 
 function describe(head: Head, actor: Actor, live: Live, audit: boolean): ExperienceView {
   const { root, revision } = head;
-  const showContent = audit ? live.evidence.length > 0 : live.state !== 'withdrawn' && hasSupport(live.evidence);
+  const showContent = audit ? live.evidence.length > 0 : live.state !== 'withdrawn' && hasReadableLead(live.evidence);
   return { experience: root.code, source: revision.code, revision: revision.revision, scope: root.scope,
     state: live.state, conditions: showContent ? revision.conditions : { system: '', version: '', symptom: '' },
     recommendation: showContent ? revision.recommendation : '',
-    observation: showContent && live.observed ? revision.observation : '',
-    evidence: showContent ? live.evidence.map(({ kind, source, quote, outcome }) => ({ kind, source, quote, outcome })) : [],
+    observation: showContent && !live.lost ? live.observation : '',
+    evidence: showContent ? live.evidence.map(({ kind, source, quote, outcome, resolved, requiresReview }) =>
+      ({ kind, source, quote, outcome: resolved.polarity === null ? 'context' : outcome, ...(requiresReview ? { requiresReview: true } : {}) })) : [],
     independentCount: live.count, reviewAt: revision.review_at.toISOString(), createdAt: revision.created_at.toISOString(),
     canManage: actor.active && (root.scope === 'personal' || actor.canManage),
     ...(audit && showContent && revision.reason && (!live.lost || revision.cause === 'reconcile') ? { reason: revision.reason } : {}),
@@ -178,7 +199,11 @@ function nextCheck(revision: Revision, now: Date, referenceCount: number) {
 
 function mergeEvidence(old: LiveEvidence[], added: LiveEvidence[]) {
   const merged = new Map(old.map(row => [referenceKey(row), row]));
-  for (const row of added) if (!merged.has(referenceKey(row))) merged.set(referenceKey(row), row);
+  for (const row of added) {
+    const key = referenceKey(row);
+    const previous = merged.get(key);
+    if (!previous || (previous.resolved.polarity === null && row.resolved.polarity !== null)) merged.set(key, row);
+  }
   return [...merged.values()];
 }
 
@@ -196,7 +221,7 @@ function nextReview(head: Revision, surviving: LiveEvidence[], merged: LiveEvide
 }
 
 async function actorFor(tx: AccessDb, principalCode: string, projectCode: string, scope: Scope,
-  intent: 'read' | 'write' | 'manage' | 'audit'): Promise<Actor> {
+  intent: 'read' | 'write' | 'manage' | 'audit'): Promise<Actor & { recallEnabled: boolean }> {
   const [project] = await tx.select({ id: projects.id }).from(projects).where(eq(projects.code, projectCode)).limit(1);
   if (!project) throw unavailable();
   await lockAggregate(tx, 'project', project.id, intent === 'read' || intent === 'audit');
@@ -206,12 +231,14 @@ async function actorFor(tx: AccessDb, principalCode: string, projectCode: string
   if (scope === 'project' && intent === 'audit' && !isProjectManager(role.role)) {
     throw new DomainError('project_forbidden', '当前项目权限不足');
   }
-  const [current] = await tx.select({ status: projects.status }).from(projects).where(eq(projects.id, project.id));
+  const [current] = await tx.select({ status: projects.status, recallEnabled: projects.experience_recall_enabled })
+    .from(projects).where(eq(projects.id, project.id));
   const active = current?.status === 'active';
   if (scope === 'personal' && intent !== 'read' && intent !== 'audit' && !active) {
     throw new DomainError('project_archived', '项目已归档，不能修改内容');
   }
-  return { principalCode, projectCode, projectId: project.id, principalId: user.id, canManage: isProjectManager(role.role), active };
+  return { principalCode, projectCode, projectId: project.id, principalId: user.id, canManage: isProjectManager(role.role), active,
+    recallEnabled: active && current?.recallEnabled === true };
 }
 
 async function recordEvent(tx: AccessDb, actor: Actor, eventId: string, hash: string, head: Head) {
@@ -249,7 +276,8 @@ export function createMemoryExperienceUseCases(db: Db) {
       const live = await inspect(tx, actor, head, now, kind === 'manage');
       if (kind !== 'manage' && !live.evidence.length) throw unavailable();
       if (!previous) await recordEvent(tx, actor, input.eventId, hash, head);
-      return describe(head, actor, live, kind === 'manage');
+      const result = describe(head, actor, live, kind === 'manage');
+      return kind !== 'manage' && !actor.recallEnabled ? { ...result, recallPaused: true as const } : result;
     });
   }
 
@@ -268,12 +296,13 @@ export function createMemoryExperienceUseCases(db: Db) {
       const now = new Date();
       const result: ExperienceView[] = [];
       const search = 'conditions' in input ? input : null;
+      if (search && !actor.recallEnabled) return [];
       const query = search?.query ? normalized(search.query) : undefined;
       const audit = !search && (input.scope === 'personal' || actor.canManage);
       let cursor: bigint | undefined;
       if ('cursor' in input && input.cursor) {
         const [anchor] = await currentHead(tx, and(scoped(actor, input.scope), eq(experiences.code, input.cursor))).limit(1);
-        if (!anchor || (!audit && !hasSupport((await inspect(tx, actor, anchor, now)).evidence))) throw unavailable();
+        if (!anchor || (!audit && !hasReadableLead((await inspect(tx, actor, anchor, now)).evidence))) throw unavailable();
         cursor = anchor.root.id;
       }
       while (result.length < listLimit) {
@@ -282,7 +311,7 @@ export function createMemoryExperienceUseCases(db: Db) {
           .orderBy(desc(experiences.id)).limit(pageSize);
         for (const head of rows) {
           const live = await inspect(tx, actor, head, now, audit);
-          if (!audit && !hasSupport(live.evidence)) continue;
+          if (!audit && !hasReadableLead(live.evidence)) continue;
           const view = describe(head, actor, live, audit);
           if (query && !normalized(`${view.recommendation}\n${view.observation}`).includes(query)) continue;
           result.push(view);
@@ -323,13 +352,14 @@ export function createMemoryExperienceUseCases(db: Db) {
       return write(command, input, 'record', async (tx, actor, now) => {
         const { root, revision } = await expectedHead(tx, actor, input);
         if (revision.state === 'withdrawn') throw unavailable();
-        const current = await liveEvidence(tx, actor, input.scope, revision);
-        const added = await inputs(tx, actor, input.scope, revision, input.evidence, input.outcome, input.observation);
+        const content = { ...revision, observation: await establishedObservation(tx, revision) };
+        const current = await liveEvidence(tx, actor, input.scope, revision, content);
+        const added = await inputs(tx, actor, input.scope, content, input.evidence, input.outcome, input.observation);
         const merged = mergeEvidence(current.evidence, added);
-        if (merged.length === current.evidence.length && !current.lost) return { root, revision };
-        const keptObservation = revision.managed && !current.lost && await hasObservation(tx, actor, input.scope, revision, merged, revision.observation);
+        if (!current.lost && merged.every((row, i) => row === current.evidence[i])) return { root, revision };
+        const keptObservation = await hasObservation(tx, actor, input.scope, content, merged, content.observation);
         return append(tx, root, revision, { conditions: revision.conditions, recommendation: revision.recommendation,
-          observation: revision.managed ? keptObservation ? revision.observation : '' : input.observation,
+          observation: keptObservation ? content.observation : '',
           review_at: nextReview(revision, current.evidence, merged, now), managed: revision.managed,
         }, merged, { at: now, by: actor.principalId, cause: 'record' });
       });
@@ -340,11 +370,12 @@ export function createMemoryExperienceUseCases(db: Db) {
       return write(command, input, 'manage', async (tx, actor, now) => {
         const { root, revision } = await expectedHead(tx, actor, input);
         if ((revision.state === 'withdrawn') !== (input.operation === 'restore')) throw unavailable();
+        const basis = await establishedObservation(tx, revision);
         const content: Content = { conditions: input.conditions ?? revision.conditions, recommendation: input.recommendation ?? revision.recommendation,
-          observation: input.observation ?? revision.observation, review_at: revision.review_at, managed: true };
+          observation: input.observation ?? basis, review_at: revision.review_at, managed: true };
         const change = { at: now, by: actor.principalId, cause: input.operation, reason: input.reason };
         if (input.operation === 'withdraw') {
-          const { evidence } = await liveEvidence(tx, actor, input.scope, revision);
+          const { evidence } = await liveEvidence(tx, actor, input.scope, revision, content);
           if (!await hasObservation(tx, actor, input.scope, content, evidence, content.observation)) content.observation = '';
           return append(tx, root, revision, content, evidence, change);
         }
@@ -357,12 +388,13 @@ export function createMemoryExperienceUseCases(db: Db) {
           const existing = await fingerprintHead(tx, actor, input.scope, content);
           if (existing && existing.root.id !== root.id) throw new DomainError('memory_experience_duplicate', '已有相同条件与建议的经验');
         }
-        if (changed || input.evidence) content.review_at = initialReview(evidence, now);
+        const changedClaim = content.observation !== basis;
+        if (changed || changedClaim || input.evidence) content.review_at = initialReview(evidence, now);
         const hasVerifiedObservation = await hasObservation(tx, actor, input.scope, content, evidence, content.observation);
         if (input.observation && !hasVerifiedObservation) throw new DomainError('memory_experience_evidence_invalid', '观察内容需有对应的原始证据');
         if (!hasVerifiedObservation || (!input.observation && previous.lost)) content.observation = '';
-        const counterexampleExplained = input.operation === 'correct' && (changed || Boolean(input.evidence)) &&
-          hasSupport(evidence) && !hasCounterexample(evidence);
+        const counterexampleExplained = input.operation === 'correct' && (changed || changedClaim || Boolean(input.evidence)) &&
+          evidence.some(row => row.outcome === 'support' && row.resolved.polarity === 'support') && !hasCounterexample(evidence);
         return append(tx, root, revision, content, evidence, { ...change, counterexampleExplained });
       });
     },
@@ -375,7 +407,7 @@ export function createMemoryExperienceUseCases(db: Db) {
           or(eq(experiences.code, input.experience), eq(revisions.code, input.experience)))).limit(1);
         if (!head) return null;
         const live = await inspect(tx, actor, head, new Date());
-        if (!hasSupport(live.evidence) || (head.revision.code === input.experience && needsReconciliation(head.revision, live))) return null;
+        if (!hasReadableLead(live.evidence) || (head.revision.code === input.experience && needsReconciliation(head.revision, live))) return null;
         return describe(head, actor, live, false);
       });
     },
@@ -386,13 +418,14 @@ export function createMemoryExperienceUseCases(db: Db) {
       }
       return db.transaction(async tx => {
         const actor = await actorFor(tx, command.principalCode, command.projectCode, command.scope ?? 'project', 'read');
+        if (!actor.recallEnabled) return [];
         const allowed = command.scope ? scoped(actor, command.scope) : or(scoped(actor, 'project'), scoped(actor, 'personal'));
         const heads = await currentHead(tx, and(allowed, inArray(revisions.code, [...command.sources])));
         const results = new Map<string, ExperienceView>();
         const now = new Date();
         for (const head of heads) {
           const live = await inspect(tx, actor, head, now);
-          if (hasSupport(live.evidence) && !needsReconciliation(head.revision, live)) {
+          if (hasReadableLead(live.evidence) && !needsReconciliation(head.revision, live)) {
             results.set(head.revision.code, describe(head, actor, live, false));
           }
         }
@@ -467,9 +500,9 @@ export function createMemoryExperienceUseCases(db: Db) {
           await tx.update(experiences).set({ reconcile_after: nextCheck(head.revision, now, live.evidence.length) }).where(eq(experiences.id, candidate.id));
           return result;
         }
-        const { conditions, recommendation, observation, managed, review_at } = head.revision;
+        const { conditions, recommendation, managed, review_at } = head.revision;
         const next = await append(tx, head.root, head.revision, { conditions, recommendation,
-          observation: live.observed ? observation : '', managed, review_at }, live.evidence,
+          observation: live.observation, managed, review_at }, live.evidence,
         { at: now, by: null, cause: 'reconcile', reason: live.lost ? '依赖证据失效' : '重新核验复审期限与独立证据' });
         return { ...result, revision: next.revision.revision, changed: true };
       });

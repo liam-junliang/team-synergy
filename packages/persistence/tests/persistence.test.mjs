@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { Pool } from 'pg';
-import { eq, is, sql, Table } from 'drizzle-orm';
+import { eq, getTableColumns, is, sql, Table } from 'drizzle-orm';
 import { openDb, closeDb, traverseSubgraph, schema } from '../dist/index.js';
 import { assertDisposableTestDatabase, assertOwnedTestDatabase, requireTestContext } from '../../../scripts/test-database-guard.mjs';
 
@@ -708,6 +708,7 @@ test('0029 升级到 0030：固定规范目录只迁移明确绑定，保留同�
 
 test('0034 升级到 0035：测试固定目录保留同名普通子树、正文和版本，并持久保存新测试快照', async () => {
   const previous = await freshDbThrough(34);
+  const { experience_recall_enabled: recallColumn, ...legacyProjectColumns } = getTableColumns(schema.projects);
   let seeded;
   const tableNames = ['test_cases', 'test_case_revisions', 'test_assets', 'test_asset_revisions', 'test_executions', 'test_execution_results'];
   try {
@@ -734,7 +735,7 @@ test('0034 升级到 0035：测试固定目录保留同名普通子树、正文�
     for (const name of tableNames) assert.equal((await previous.$client.query('SELECT to_regclass($1) AS relation', [`public.${name}`])).rows[0].relation, null);
     seeded = { project, user, emptyProject, ordinary, child, documents,
       revisions: await previous.select().from(schema.projectDocumentRevisions).orderBy(schema.projectDocumentRevisions.id),
-      projects: await previous.select().from(schema.projects).orderBy(schema.projects.id),
+      projects: await previous.select(legacyProjectColumns).from(schema.projects).orderBy(schema.projects.id),
       audits: await previous.select().from(schema.auditEvents).orderBy(schema.auditEvents.id) };
   } finally { await closeDb(previous); }
 
@@ -743,7 +744,9 @@ test('0034 升级到 0035：测试固定目录保留同名普通子树、正文�
   let snapshots;
   try {
     for (const name of tableNames) assert.equal((await upgraded.$client.query('SELECT to_regclass($1) AS relation', [`public.${name}`])).rows[0].relation, name);
-    assert.deepEqual(await upgraded.select().from(schema.projects).orderBy(schema.projects.id), seeded.projects, 'Testing migration must not alter project ownership, policy or status');
+    const upgradedProjects = await upgraded.select({ ...legacyProjectColumns, recallEnabled: recallColumn }).from(schema.projects).orderBy(schema.projects.id);
+    assert.deepEqual(upgradedProjects, seeded.projects.map(project => ({ ...project, recallEnabled: false })),
+      'Upgrading preserves each existing project and starts experience recall paused');
     const folders = await upgraded.select().from(schema.projectDocumentFolders);
     roots = folders.filter(folder => folder.system_role === 'testing').sort((a, b) => Number(a.project_id - b.project_id));
     assert.equal(roots.length, 2, 'Every existing project receives a fixed testing root, including empty archived projects');
