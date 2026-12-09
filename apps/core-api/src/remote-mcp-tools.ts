@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
 import {
   createCodeUnderstandingUseCases, createMemberUseCases, createMemoryExperienceUseCases, createPluginUseCases, createProjectMaterialQueryUseCases,
-  createProjectUseCases, createProjectUseCasesProject, createPublicCode, createTaskService, createTaskWebDelivery,
+  createProjectUseCases, createProjectUseCasesProject, createProjectWikiGraphUseCases, createPublicCode, createTaskService, createTaskWebDelivery,
   createTaskWebExecution, createTestingUseCases, createVerificationUseCases,
   findProjectByCode, findUserByCode, isProjectManager, resolveProjectAccess,
 } from '@team-synergy/application';
@@ -12,7 +12,7 @@ import {
   type ExperienceView, type MemoryReadTurnActionType,
   ExperienceOutcomeInput, ExperienceProposeInput, ExperienceSearchInput,
   ProfileSchema, ProjectMaterialGlobInput, ProjectMaterialGrepInput, ProjectMaterialListInput,
-  ProjectMaterialReadInput, PublicCodeSchema, TaskCancelExecutionCommandSchema, TaskFinishReviewCommandSchema,
+  ProjectMaterialReadInput, ProjectWikiGraphQueryInput, PublicCodeSchema, TaskCancelExecutionCommandSchema, TaskFinishReviewCommandSchema,
   TaskSourceSchema, TaskStartReviewCommandSchema, TaskStatusSchema,
   agentWorkspaceActions, agentWorkspaceInputSchema, agentWorkspaceRoleAllows, normalizeMemoryReadTurnToolInput, pluginHosts, pluginScopes,
 } from '@team-synergy/contracts';
@@ -159,6 +159,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
   const materialReadInput = requireTurn ? z.strictObject({ sourceCitation: PublicCodeSchema,
     offset: ProjectMaterialReadInput.shape.offset, limit: ProjectMaterialReadInput.shape.limit }) : ProjectMaterialReadInput;
   const experiences = createMemoryExperienceUseCases(db);
+  const wikiGraph = createProjectWikiGraphUseCases(db);
   const code = createCodeUnderstandingUseCases(db);
   const testing = createTestingUseCases(db);
 
@@ -365,6 +366,10 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       async (args, actor) => dataOf(await documents.glob({ ...actor, ...args }))),
     projectCapability('materials', 'grep_project_materials', '在项目资料正文检索关键字，得到版本、引用及命中行。默认字面匹配，多词择一需指定 regex。', ProjectMaterialGrepInput,
       async (args, actor) => dataOf(await documents.grep({ ...actor, ...args }))),
+    turnCapability('materials', 'query_project_wiki_graph', requireTurn
+      ? '查询项目资料与共享记忆的 Wiki 关联知识图谱（1~2 跳正反向关联、业务证据与人工关联边）。传 path、sourceCitation、nodeKey 或 query 定位锚点；默认仅遍历横向逻辑关联边，不依赖向量检索。'
+      : '查询项目资料与共享记忆的 Wiki 关联知识图谱（1~2 跳正反向关联、业务证据与人工关联边）。传 path、sourceCitation、nodeKey 或 query 定位锚点；默认仅遍历横向逻辑关联边，不依赖向量检索。轮次中可传 goal 与最新 receipt。', ProjectWikiGraphQueryInput,
+      async (args, actor, turn) => turn ? readTurn(actor, turn, { kind: 'wiki_graph', ...args }) : wikiGraph.queryProjectGraph({ ...actor, ...args })),
     turnCapability('materials', 'read_project_material', requireTurn
       ? '按精确修订 sourceCitation 读取当前原文，用 offset、limit 按 UTF-16 字符分页。'
       : '用来源、虚拟路径或对象读取原文。轮次中用 sourceCitation 和字符分页读取当前修订，传 goal 和最新 receipt。', materialReadInput,

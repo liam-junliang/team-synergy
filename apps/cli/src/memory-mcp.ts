@@ -72,7 +72,7 @@ const finishTurn = {
 };
 const turnKinds: ReadonlyMap<string, MemoryReadTurnActionType['kind']> = new Map([
   [search.name, 'search'], [brief.name, 'brief'], [sourceTool.name, 'source'],
-  ['read_project_material', 'material'], ['recall_experiences', 'experiences'], [finishTurn.name, 'finish'],
+  ['read_project_material', 'material'], ['query_project_wiki_graph', 'wiki_graph'], ['recall_experiences', 'experiences'], [finishTurn.name, 'finish'],
 ]);
 
 function parseReadTurn(kind: MemoryReadTurnActionType['kind'], args: Record<string, unknown>, managedTask: boolean) {
@@ -129,6 +129,7 @@ const strictDescriptions: Record<MemoryReadTurnActionType['kind'], string> = {
   brief: '读取近期项目背景或本人偏好。选择 scope=project 或 scope=personal，并传 goal。',
   source: '展开检索返回的来源。把证据条目的 source 原样放入 source，传对应 scope、goal 和最新 receipt。',
   material: '按精确修订 sourceCitation 展开当前项目资料正文。offset/limit 按 UTF-16 字符计。继续时复制最新 receipt。',
+  wiki_graph: '查询项目资料与共享记忆的 1~2 跳 Wiki 关联图谱。传 path、sourceCitation、nodeKey 或 query 定位锚点，并传 goal 和最新 receipt。',
   experiences: '按系统、版本和症状查适用经验。按项目或个人选择 scope，使用 goal 和本轮最新 receipt。',
   finish: '结束已有轮次。复制最新 receipt、沿用 goal，依据充分用 reason=sufficient，仍须澄清用 reason=clarify。',
 };
@@ -137,6 +138,7 @@ const taskDescriptions: Record<MemoryReadTurnActionType['kind'], string> = {
   brief: '读取近期项目背景（scope=project）或本人格式和偏好（scope=personal）。沿用本题 goal。',
   source: '展开证据原文。把搜索结果中的 source 完整复制到本工具的 source，沿用本题 goal 和该来源 scope。',
   material: '按精确修订 sourceCitation 展开当前项目资料正文。offset/limit 按 UTF-16 字符计，沿用本题 goal。',
+  wiki_graph: '查询项目资料与共享记忆的 1~2 跳 Wiki 关联图谱。传 path、sourceCitation、nodeKey 或 query 定位锚点，沿用本题 goal。',
   experiences: '按系统、版本和症状查适用经验，传 scope 和本题 goal。',
   finish: '结束本题的取证。传本题 goal 和 reason，依据充分选 sufficient，需要澄清时选 clarify。',
 };

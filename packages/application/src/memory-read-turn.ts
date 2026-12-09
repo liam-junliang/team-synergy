@@ -86,6 +86,9 @@ function queryHash(action: ReadAction | WriteAction | { kind: 'finish' }): strin
   const normal = (wording: string) => wording.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
   if (action.kind === 'experiences') return fingerprint(['experiences', action.scope, normal(action.conditions.system),
     normal(action.conditions.version), normal(action.conditions.symptom), normal(action.query ?? '')]);
+  if (action.kind === 'wiki_graph') return fingerprint(['wiki_graph', action.path ?? null, action.sourceCitation ?? null,
+    action.nodeKey ?? null, action.query ? normal(action.query) : null, action.hops, action.direction,
+    action.includeHierarchy, action.relationTypes ? [...action.relationTypes].sort() : null, action.limit]);
   if (action.kind !== 'search') return undefined;
   const query = normal(action.query);
   const alternates = [...new Set(action.alternates?.map(normal))].filter(wording => wording !== query).sort();
@@ -243,7 +246,7 @@ export function createMemoryReadTurnUseCases(db: Db,
     execute: (tx: Tx) => Promise<unknown[]>) {
     if (!cmd.binding.trim()) invalidTurn();
     const writing = action.kind === 'propose' || action.kind === 'outcome';
-    if (goal === 'format' && (action.kind === 'material' || ('scope' in action && action.scope === 'project'))) {
+    if (goal === 'format' && (action.kind === 'material' || action.kind === 'wiki_graph' || ('scope' in action && action.scope === 'project'))) {
       throw new DomainError('memory_read_turn_invalid', '本人格式的读取轮次请显式使用 personal 范围。');
     }
     if ('scope' in action && action.scope === 'personal' && !cmd.allowPersonal) invalidTurn();

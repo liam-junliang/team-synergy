@@ -38,6 +38,8 @@ const parents = {
   remote_mcp_oauth_refresh_tokens: 'grant_id:remote_mcp_grants',
   project_material_index_events: 'project_id:projects',
   project_material_index_versions: 'project_id:projects',
+  project_material_wiki_extractions: 'project_id:projects',
+  project_wiki_links: 'project_id:projects created_by:users updated_by:users',
   context_edges: 'snapshot_id:context_graph_snapshots from_node_id:context_nodes to_node_id:context_nodes',
   context_graph_snapshots: 'graph_id:context_graphs',
   context_graphs: 'project_id:projects',

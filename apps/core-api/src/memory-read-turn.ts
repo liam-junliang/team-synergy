@@ -1,5 +1,5 @@
 import { createMemoryExperienceUseCases, createMemoryReadTurnUseCases, createMemorySliceUseCases, createProjectMaterialQueryUseCases,
-  resolveCurrentProjectMaterialSource } from '@team-synergy/application';
+  createProjectWikiGraphUseCases, resolveCurrentProjectMaterialSource } from '@team-synergy/application';
 import { MemoryReadTurnInput } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import type { Db } from '@team-synergy/persistence';
@@ -68,6 +68,47 @@ export function runMemoryReadTurn(db: Db, actor: { principalCode: string; projec
         return createMemoryExperienceUseCases(scopedDb).search({ ...actor, scope, conditions, query });
       }
       case 'material': return readCurrentMaterial(scopedDb, actor, action.source, action.offset, action.limit);
+      case 'wiki_graph': {
+        const { kind: _kind, ...query } = action;
+        const graph = await createProjectWikiGraphUseCases(scopedDb).queryProjectGraph({ ...actor, ...query });
+        const rows: Array<Record<string, unknown>> = [];
+        const addNodeRow = (node: (typeof graph.seeds)[number], hop: 0 | 1 | 2, edges: typeof graph.edges) => {
+          if (!node.sourceCitation) return;
+          const isMaterial = Boolean(node.sourceKind);
+          const isExperience = node.kind === 'project_experience';
+          rows.push({
+            source: node.sourceCitation,
+            scope: 'project',
+            state: node.state,
+            ...(isMaterial ? { sourceKind: 'project_material', materialKind: node.sourceKind, path: node.path }
+              : node.kind === 'project_digest' ? { sourceKind: 'project_digest' } : {}),
+            ...(isExperience ? { experience: node.code } : {}),
+            nodeKey: node.key,
+            kind: node.kind,
+            title: node.title,
+            summary: node.summary,
+            ...(node.revision !== undefined ? { revision: node.revision } : {}),
+            hop,
+            edges: edges.map(edge => ({
+              origin: edge.origin,
+              relationType: edge.relationType,
+              source: edge.source,
+              target: edge.target,
+              ...(edge.anchor ? { anchor: edge.anchor } : {}),
+              ...(edge.line !== undefined ? { line: edge.line } : {}),
+              ...(edge.note ? { note: edge.note } : {}),
+            })),
+            truncated: graph.truncated,
+          });
+        };
+        for (const seed of graph.seeds) {
+          addNodeRow(seed, 0, graph.edges.filter(edge => edge.source === seed.key || edge.target === seed.key));
+        }
+        for (const neighbor of graph.neighbors) {
+          addNodeRow(neighbor.node, neighbor.hop, neighbor.edges);
+        }
+        return rows;
+      }
     }
   });
 }

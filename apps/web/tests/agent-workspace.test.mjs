@@ -106,7 +106,7 @@ test('Connector consent authorizes the account with optional permissions and no 
 });
 
 test('Agent usage guide sits between setup and skills and preserves the current return path', () => {
-  assert.deepEqual(routing.AGENT_WORKSPACE_TABS, ['connect', 'guide', 'skills', 'plugins']);
+  assert.deepEqual(routing.AGENT_WORKSPACE_TABS, ['connect', 'guide', 'skills', 'plugins', 'memory']);
   const route = { view: 'agent', agentTab: 'guide', projectCode: 'P', teamCode: 'T', agentReturnPath: '/projects/P/understanding' };
   const path = routing.agentWorkspacePath('guide', route);
   assert.ok(routing.isWorkspacePath(path));

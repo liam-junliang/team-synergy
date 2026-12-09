@@ -57,7 +57,7 @@ const TASK_CARD_BRIEF_STYLE: CSSProperties = {
  */
 
 // ---- 轻量 History API 路由（不引入路由库） ----
-const AGENT_TAB_LABELS = { connect: 'Agent 接入', guide: '使用指南', skills: '技能库', plugins: '插件' };
+const AGENT_TAB_LABELS = { connect: 'Agent 接入', guide: '使用指南', skills: '技能库', plugins: '插件', memory: '记忆' };
 
 export const PROJECT_VIEWS: Array<{ id: ProjectSection; label: string }> = [
   { id: 'overview', label: '项目' },
