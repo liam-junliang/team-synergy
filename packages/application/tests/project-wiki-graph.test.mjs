@@ -175,8 +175,13 @@ test('PG-first project Wiki graph builds hierarchy, extracted links, manual link
     assert.equal(initial.truncated, true); // due to longDoc bounded extraction
 
     // Verify deterministic extraction cache persisted per revision (including long Chinese doc)
+    // AND hot cache reads preserve truncated=true even when byte-budget truncation stops below 100 links (P1-2 / P2-#2)
     const cacheCount = Number((await q('select count(*) from project_material_wiki_extractions where project_id=$1', [projectA.id])).count);
     assert.ok(cacheCount >= 5);
+    const longCache = await q('select jsonb_array_length(links_json)::int as len from project_material_wiki_extractions where project_id=$1 and object_code=$2', [projectA.id, longDoc.document_code]);
+    assert.ok(longCache.len > 0 && longCache.len < 100);
+    const hotCached = await wiki.getProjectGraph(actor);
+    assert.equal(hotCached.truncated, true);
 
     // Extracted edges: multi-anchor arch -> req preserved in edge.references (P2-1)
     const archToReq = initial.edges.find(e => e.origin === 'extracted' && e.source === `material:architecture:${archCode}` && e.target === `material:requirement:${reqCode}`);
@@ -400,8 +405,15 @@ test('Personal memory tree strictly isolates accounts and enforces live project 
     // Enable project experience recommendations -> project experience is visible; member's personal memories remain strictly excluded
     await q('update projects set experience_recall_enabled=true where id=$1', [projectA.id]);
     const sharedBeforePause = await wiki.queryProjectGraph({ ...ownerActor, query: 'Gateway', hops: 1, includeHierarchy: false });
-    assert.ok(sharedBeforePause.seeds.some(n => n.kind === 'project_experience'));
+    const projExpSeed = sharedBeforePause.seeds.find(n => n.kind === 'project_experience');
+    assert.ok(projExpSeed);
     assert.ok(!sharedBeforePause.seeds.some(n => n.kind.startsWith('personal_')));
+
+    // Live original readback succeeds for memory-backed ('context' outcome) project experiences (P1-#1 / WIKI-05-3)
+    const expReadback = await wiki.readNodeSource({ ...ownerActor, nodeKey: projExpSeed.key });
+    assert.match(expReadback.body, /调大连接池上限至 50/);
+    assert.equal(expReadback.evidence?.length, 1);
+    assert.equal(expReadback.evidence[0].source, rev.code);
 
     // Pause project experience recommendations again -> queryProjectGraph excludes paused project experiences (WIKI-06-4)
     await q('update projects set experience_recall_enabled=false where id=$1', [projectA.id]);
@@ -426,13 +438,17 @@ test('Personal memory tree strictly isolates accounts and enforces live project 
     assert.equal(expNode.projectRefs[0].nodeKey, `material:project:${docCode}`);
     assert.equal(expNode.projectRefs[0].title, '支付部署手册');
 
-    // Revoke member access from project A: member still owns their personal tree, project group is de-identified, and ref metadata is stripped
+    // Revoke member access from project A: member still owns their personal tree, project group is de-identified,
+    // ref metadata is stripped, observation excerpt is suppressed from summary, and state downgrades to needs_review (P1-#2)
     await q('delete from members where project_id=$1 and principal_id=$2', [projectA.id, member.id]);
     await q("update projects set member_policy='private' where id=$1", [projectA.id]);
     const afterRevoke = await wiki.getPersonalGraph({ principalCode: member.code });
     const expAfter = afterRevoke.nodes.find(n => n.kind === 'personal_experience');
     assert.ok(expAfter);
     assert.equal(expAfter.projectName, '历史项目');
+    assert.equal(expAfter.state, 'needs_review');
+    assert.match(expAfter.summary, /调大连接池上限至 50/);
+    assert.ok(!expAfter.summary.includes('可恢复'));
     assert.equal(expAfter.projectRefs[0].readable, false);
     assert.equal(expAfter.projectRefs[0].projectName, '历史项目');
     assert.equal(expAfter.projectRefs[0].nodeKey, undefined);
@@ -440,6 +456,7 @@ test('Personal memory tree strictly isolates accounts and enforces live project 
     assert.equal(expAfter.projectRefs[0].quote, '');
 
     // Archiving the supporting doc immediately prunes the project experience whose lead evidence disappeared (P1-1)
+    // and blocks live original readback fail-closed
     unwrap(await docs.reviseDocument({
       ...ownerActor,
       documentCode: docCode,
@@ -450,4 +467,5 @@ test('Personal memory tree strictly isolates accounts and enforces live project 
     }));
     const afterDocArchive = await wiki.getProjectGraph(ownerActor);
     assert.ok(!afterDocArchive.nodes.some(n => n.kind === 'project_experience'));
+    await assert.rejects(wiki.readNodeSource({ ...ownerActor, nodeKey: projExpSeed.key }), { code: 'wiki_link_endpoint_unavailable' });
   }));

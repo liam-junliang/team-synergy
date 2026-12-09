@@ -324,7 +324,9 @@ export function WikiKnowledgeGraph({
     selectNode(key);
     const pos = nodePositions.get(key);
     if (pos) {
-      setViewport(current => ({ ...current, x: -pos.x * current.scale, y: -pos.y * current.scale }));
+      const cx = (layout.bounds.minX + layout.bounds.maxX) / 2;
+      const cy = (layout.bounds.minY + layout.bounds.maxY) / 2;
+      setViewport(current => ({ ...current, x: -(pos.x - cx) * current.scale, y: -(pos.y - cy) * current.scale }));
     }
   }
 

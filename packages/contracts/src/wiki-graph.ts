@@ -71,6 +71,7 @@ export interface ExtractedWikiReference {
   anchor?: string;
   line: number;
   excerpt: string;
+  truncated?: boolean;
 }
 
 export interface ProjectWikiNode {

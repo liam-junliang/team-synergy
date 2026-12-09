@@ -117,13 +117,29 @@ test('WikiKnowledgeGraph and PersonalMemoryGraph render PG-first badges, drift a
     assert.match(html, /确认已核对/);
     assert.match(html, /\+ 添加人工关联/);
 
-    const personalHtml = renderToStaticMarkup(createElement(
+    // On remount with cached data before refetch settles, PersonalMemoryGraph blocks stale projectRefs flash (P2-#1)
+    const remountHtml = renderToStaticMarkup(createElement(
       QueryClientProvider,
       { client },
       createElement(personalGraphUi.PersonalMemoryGraph, { ownerCode: 'ALICE' }),
     ));
-    assert.match(personalHtml, /仅本人可见 · 与项目图谱物理隔离/);
-    assert.match(personalHtml, /跨项目全局偏好/);
+    assert.match(remountHtml, /正在加载个人记忆树图/);
+    assert.doesNotMatch(remountHtml, /支付架构图|无权项目/);
+
+    // Once fetch is settled (not in-flight), PersonalMemoryGraph renders isolated personal tree & badges
+    const settledClient = new QueryClient({ defaultOptions: { queries: { enabled: false, retry: false } } });
+    settledClient.setQueryData(api.personalWikiGraphKey('ALICE'), client.getQueryData(api.personalWikiGraphKey('ALICE')));
+    try {
+      const personalHtml = renderToStaticMarkup(createElement(
+        QueryClientProvider,
+        { client: settledClient },
+        createElement(personalGraphUi.PersonalMemoryGraph, { ownerCode: 'ALICE' }),
+      ));
+      assert.match(personalHtml, /仅本人可见 · 与项目图谱物理隔离/);
+      assert.match(personalHtml, /跨项目全局偏好/);
+    } finally {
+      settledClient.clear();
+    }
 
     // AgentWorkspace renders MemoryCenterWorkbench on agentTab='memory'
     const workspaceHtml = renderToStaticMarkup(createElement(

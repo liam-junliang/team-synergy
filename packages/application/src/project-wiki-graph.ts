@@ -70,6 +70,7 @@ const {
   memoryExperienceEvidence: expEvidence,
   projectMaterialWikiExtractions: extractions,
   projectWikiLinks: wikiLinks,
+  testCases,
   testExecutions,
   testExecutionResults,
 } = schema;
@@ -278,7 +279,7 @@ async function loadExtractionsForMaterials(tx: AccessDb, projectId: bigint, mate
 
   for (const row of cached) {
     const list = Array.isArray(row.linksJson) ? row.linksJson : [];
-    if (list.length >= 100) truncated = true;
+    if (list.length >= 100 || list.some(item => item.truncated === true)) truncated = true;
     byRevision.set(`${row.sourceKind}:${row.revisionCode}`, list);
   }
 
@@ -320,8 +321,23 @@ async function loadExtractionsForMaterials(tx: AccessDb, projectId: bigint, mate
     const body = bodyByKey.get(cacheKey) ?? '';
     const extracted = extractMaterialWikiReferencesDetailed(body);
     const bounded = fitCacheableReferences(extracted.refs);
-    if (extracted.truncated || bounded.truncated) truncated = true;
-    byRevision.set(cacheKey, bounded.refs);
+    const itemTruncated = extracted.truncated || bounded.truncated;
+    let storedRefs = bounded.refs;
+    if (itemTruncated) {
+      truncated = true;
+      if (storedRefs.length > 0) {
+        const marked = [...storedRefs];
+        const last = marked[marked.length - 1];
+        if (last) marked[marked.length - 1] = { ...last, truncated: true };
+        const refitted = fitCacheableReferences(marked).refs;
+        const tail = refitted[refitted.length - 1];
+        if (tail && !refitted.some(ref => ref.truncated === true)) {
+          refitted[refitted.length - 1] = { ...tail, truncated: true };
+        }
+        storedRefs = refitted;
+      }
+    }
+    byRevision.set(cacheKey, storedRefs);
     if (persistCache) {
       inserts.push({
         project_id: projectId,
@@ -329,7 +345,7 @@ async function loadExtractionsForMaterials(tx: AccessDb, projectId: bigint, mate
         object_code: item.objectCode,
         revision: item.revision,
         revision_code: item.revisionCode,
-        links_json: bounded.refs,
+        links_json: storedRefs,
       });
     }
   }
@@ -1503,6 +1519,7 @@ export function createProjectWikiGraphUseCases(db: Db) {
         addEdge(groupKey, key);
       }
 
+      const personalExpReader = createMemoryExperienceUseCases(tx as unknown as Db);
       for (const exp of activePersonalExps) {
         const displayName = safeProjectDisplayName(exp.projectId, exp.projectName);
         const groupKey = ensureProjectGroup(exp.projectId, exp.projectCode, exp.projectName);
@@ -1543,8 +1560,15 @@ export function createProjectWikiGraphUseCases(db: Db) {
             });
           } else {
             const [res] = await tx.select({ title: testExecutions.title, caseCode: testExecutionResults.case_code })
-              .from(testExecutionResults).innerJoin(testExecutions, eq(testExecutions.id, testExecutionResults.execution_id))
-              .where(and(eq(testExecutions.project_id, exp.projectId), eq(testExecutionResults.code, ev.source))).limit(1);
+              .from(testExecutionResults)
+              .innerJoin(testExecutions, eq(testExecutions.id, testExecutionResults.execution_id))
+              .innerJoin(testCases, and(
+                eq(testCases.project_id, exp.projectId),
+                eq(testCases.code, testExecutionResults.case_code),
+                eq(testCases.current_revision, testExecutionResults.case_revision),
+              ))
+              .where(and(eq(testExecutions.project_id, exp.projectId), eq(testExecutionResults.code, ev.source)))
+              .limit(1);
             refs.push({
               projectCode: exp.projectCode,
               projectName: displayName,
@@ -1558,15 +1582,29 @@ export function createProjectWikiGraphUseCases(db: Db) {
           }
         }
 
+        // Re-evaluate live personal experience state & observation against authoritative evidence rules;
+        // suppress observation whenever the project is revoked/archived or any referenced source is no longer live.
+        const liveExp = canReadProject
+          ? await personalExpReader.read({
+            principalCode: principal.code,
+            projectCode: exp.projectCode,
+            scope: 'personal',
+            experience: exp.experienceCode,
+          }).catch(() => null)
+          : null;
+        const allRefsReadable = canReadProject && refs.every(ref => ref.readable);
+        const safeObservation = liveExp && allRefsReadable ? liveExp.observation : '';
+        const safeState = liveExp && liveExp.state !== 'withdrawn' ? liveExp.state : 'needs_review';
+
         const cond = exp.conditions;
         addNode({
           key,
           kind: 'personal_experience',
           code: exp.experienceCode,
           title: plainText(`${cond.system} (${cond.version}): ${cond.symptom}`, 256),
-          summary: plainText(`建议：${exp.recommendation}${exp.observation ? ` 观察：${exp.observation}` : ''}`, 600),
+          summary: plainText(`建议：${exp.recommendation}${safeObservation ? ` 观察：${safeObservation}` : ''}`, 600),
           parentKey: groupKey,
-          state: exp.state === 'withdrawn' ? 'needs_review' : exp.state,
+          state: safeState,
           applicability: 'project',
           projectCode: exp.projectCode,
           projectName: displayName,
@@ -1640,13 +1678,15 @@ export function createProjectWikiGraphUseCases(db: Db) {
       }
 
       if (node.kind === 'project_experience') {
-        const exps = await createMemoryExperienceUseCases(nestedDb).list({
+        const hit = await createMemoryExperienceUseCases(nestedDb).read({
           principalCode: cmd.principalCode,
           projectCode: cmd.projectCode,
           scope: 'project',
+          experience: node.code,
         });
-        const hit = exps.find(item => item.experience === node.code && item.state !== 'withdrawn' && item.evidence.some(ev => ev.outcome === 'support' && !ev.requiresReview));
-        if (!hit) throw new DomainError('wiki_link_endpoint_unavailable', '该经验来源已失效或无权访问');
+        if (!hit || hit.state === 'withdrawn' || !hit.recommendation) {
+          throw new DomainError('wiki_link_endpoint_unavailable', '该经验来源已失效或无权访问');
+        }
         const full = [
           `适用条件：${hit.conditions.system} (${hit.conditions.version}) — ${hit.conditions.symptom}`,
           `建议做法：${hit.recommendation}`,

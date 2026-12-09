@@ -1981,10 +1981,12 @@ export const projectMaterialWikiExtractions = pgTable('project_material_wiki_ext
   links_json: jsonb('links_json').$type<Array<{
     targetKind: 'path' | 'code' | 'title' | 'route';
     materialSourceKind?: 'project' | 'requirement' | 'architecture' | 'testing';
+    routeProjectCode?: string;
     target: string;
     anchor?: string;
     line: number;
     excerpt: string;
+    truncated?: boolean;
   }>>().notNull().default([]),
   extracted_at: timestamp('extracted_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [

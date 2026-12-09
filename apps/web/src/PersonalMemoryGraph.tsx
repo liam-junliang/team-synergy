@@ -33,6 +33,7 @@ export function PersonalMemoryGraph({
     queryKey: personalWikiGraphKey(ownerCode),
     queryFn: getPersonalWikiGraph,
     staleTime: 0,
+    gcTime: 0,
     refetchOnMount: 'always',
     retry: false,
   });
@@ -51,7 +52,7 @@ export function PersonalMemoryGraph({
   const byKey = useMemo(() => new Map((graph?.nodes ?? []).map(node => [node.key, node])), [graph]);
   const selected = selectedKey ? byKey.get(selectedKey) : undefined;
 
-  if (query.isPending) {
+  if (query.isPending || (query.isFetching && !query.isFetchedAfterMount)) {
     return <p role="status" className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">{t('正在加载个人记忆树图…')}</p>;
   }
   if (query.error || !graph) {
