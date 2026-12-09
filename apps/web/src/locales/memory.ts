@@ -395,5 +395,14 @@ const memory: Record<string, string> = {
   '关联项目资料引用（单向安全跳板）': 'Referenced project sources (one-way safe jump)',
   '在项目知识图谱中查看': 'Inspect in project Wiki graph',
   '来源项目当前无读取权限或目标已归档（已隔离详情）': 'Source project is not currently readable or target is archived (details isolated)',
+  '当前个人记忆草稿尚未保存，确定要离开吗？': 'Your personal memory draft has unsaved changes. Leave anyway?',
+  '回读原件内容': 'Read original source',
+  '收起原件内容': 'Hide original source',
+  '正在按当前权限回读原件…': 'Reading original source under current access…',
+  '该原件当前不可读取或已失效，请刷新图谱。': 'This source is no longer readable or active. Refresh the graph.',
+  '原件正文过长，仅展示前 8,000 字。': 'Original content truncated to the first 8,000 characters.',
+  '引用的项目来源': 'Cited project sources',
+  '实测证据记录': 'Observed evidence records',
+  '多处引用明细 ({count})': 'Citation details ({count})',
 };
 export default memory;

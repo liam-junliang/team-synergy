@@ -32,6 +32,8 @@ export function PersonalMemoryGraph({
   const query = useQuery({
     queryKey: personalWikiGraphKey(ownerCode),
     queryFn: getPersonalWikiGraph,
+    staleTime: 0,
+    refetchOnMount: 'always',
     retry: false,
   });
 

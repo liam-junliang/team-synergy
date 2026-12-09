@@ -76,7 +76,7 @@ test('CLI retains the stdio schemas and adds the shared HTTP workspace tools', a
   assert.deepEqual(cliTools.filter(tool => !workspaceNames.has(tool.name)), frames[1].result.tools);
   assert.deepEqual(cliTools.filter(tool => workspaceNames.has(tool.name)).map(tool => tool.name),
     agentWorkspaceActions.map(action => action.name));
-  for (const name of ['search_memory', 'read_memory_source', 'list_project_materials', 'glob_project_materials', 'grep_project_materials', 'read_project_material', 'read_code_catalog', 'query_code_graph', 'query_local_code', 'request_code_analysis', 'get_code_analysis_status', 'list_project_skills', 'read_project_skill']) {
+  for (const name of ['search_memory', 'read_memory_source', 'list_project_materials', 'glob_project_materials', 'grep_project_materials', 'read_project_material', 'query_project_wiki_graph', 'read_code_catalog', 'query_code_graph', 'query_local_code', 'request_code_analysis', 'get_code_analysis_status', 'list_project_skills', 'read_project_skill']) {
     assert.ok(cliTools.some(tool => tool.name === name), name);
   }
   assert.equal(cliTools.some(tool => tool.name === 'edit_personal_memory'), false);
@@ -84,7 +84,7 @@ test('CLI retains the stdio schemas and adds the shared HTTP workspace tools', a
   assert.equal(cliTools.find(tool => tool.name === 'get_code_analysis_status').annotations.readOnlyHint, true);
   const listSchema = cliTools.find(tool => tool.name === 'list_project_materials').inputSchema;
   assert.ok(!listSchema.required?.includes('limit'), 'input defaults must not become required model arguments');
-  const turns = ['search_memory', 'read_memory_brief', 'read_memory_source', 'read_project_material', 'finish_memory_read'];
+  const turns = ['search_memory', 'read_memory_brief', 'read_memory_source', 'read_project_material', 'query_project_wiki_graph', 'finish_memory_read'];
   for (const name of turns) {
     const tool = cliTools.find(tool => tool.name === name);
     assert.deepEqual(tool.inputSchema.properties.turn.required, name === 'finish_memory_read' ? ['goal', 'receipt'] : ['goal']);
@@ -571,6 +571,7 @@ test('all four material operations and code queries use identical inputs and res
     ['list_project_materials', {}], ['glob_project_materials', { pattern: 'requirement/**' }],
     ['grep_project_materials', { pattern: '审核', contextLines: 2 }],
     ['read_project_material', { sourceCitation: source, limit: 600 }],
+    ['query_project_wiki_graph', { path: `project/${source}.md`, hops: 1, direction: 'both', includeHierarchy: false }],
     ['read_code_catalog', {}], ['query_code_graph', { run_code: run, query: 'refund', limit: 5 }],
   ];
   for (const [name, args] of cases) {
@@ -584,6 +585,7 @@ test('all four material operations and code queries use identical inputs and res
     [['docs', 'glob', 'project/**'], 'glob_project_materials', { pattern: 'project/**' }],
     [['docs', 'grep', '退款', '--mode', 'regex'], 'grep_project_materials', { pattern: '退款', mode: 'regex' }],
     [['docs', 'read', `project/${source}.md`, '--start-line', '2'], 'read_project_material', { path: `project/${source}.md`, startLine: 2 }],
+    [['docs', 'graph', '--path', `project/${source}.md`, '--hops', '1'], 'query_project_wiki_graph', { path: `project/${source}.md`, hops: 1 }],
   ];
   for (const [command, name, args] of aliases) {
     const result = await f.command(command); assert.equal(result.code, 0, result.out + result.err);

@@ -105,7 +105,7 @@ function evidenceKind(row: Record<string, unknown>, action: ReadAction | WriteAc
   if (row.experience && (row.state === 'clue' || row.state === 'verified' || row.state === 'needs_review')) return row.state;
   if (row.scope === 'personal' || row.state === 'preference') return 'preference';
   if (row.sourceKind === 'project_material' && action.kind !== 'material' && !row.range) return 'navigation';
-  if (row.sourceKind === 'project_digest') return 'navigation';
+  if (row.sourceKind === 'project_digest' || row.sourceKind === 'wiki_structure') return 'navigation';
   if (row.state === 'discussed' || row.state === 'confirmed') return row.state;
   return row.state === 'documented' || typeof row.sourceCitation === 'string' ? 'documented' : 'observed';
 }

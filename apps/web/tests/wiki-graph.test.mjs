@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createServer } from 'vite';
 
-let vite, routing, switching, layout, api, projectGraphUi, personalGraphUi, agentUi;
+let vite, routing, navigation, switching, layout, api, projectGraphUi, personalGraphUi, agentUi;
 before(async () => {
   vite = await createServer({
     root: fileURLToPath(new URL('..', import.meta.url)),
@@ -14,8 +14,9 @@ before(async () => {
     optimizeDeps: { noDiscovery: true, include: [] },
     server: { middlewareMode: true, hmr: false },
   });
-  [routing, switching, layout, api, projectGraphUi, personalGraphUi, agentUi] = await Promise.all([
+  [routing, navigation, switching, layout, api, projectGraphUi, personalGraphUi, agentUi] = await Promise.all([
     'workspaceRouting.ts',
+    'workspaceNavigation.ts',
     'projectSwitching.ts',
     'wikiGraphLayout.ts',
     'wikiGraphApi.ts',
@@ -111,6 +112,7 @@ test('WikiKnowledgeGraph and PersonalMemoryGraph render PG-first badges, drift a
     ));
     assert.match(html, /PG-First/);
     assert.match(html, /支付架构图/);
+    assert.match(html, /回读原件内容/);
     assert.match(html, /关联对象已升版/);
     assert.match(html, /确认已核对/);
     assert.match(html, /\+ 添加人工关联/);
@@ -135,5 +137,54 @@ test('WikiKnowledgeGraph and PersonalMemoryGraph render PG-first badges, drift a
     assert.match(workspaceHtml, /AGENT 集成 · 记忆与知识图谱/);
   } finally {
     client.clear();
+  }
+});
+
+test('workspaceNavigation guard blocks in-app navigation and popstate when personal draft is dirty', () => {
+  const listeners = new Map();
+  let currentPath = '/agent/memory?project=P1&memory_view=personal';
+  const pushCalls = [];
+  const browser = {
+    location: {
+      origin: 'https://platform.example.com',
+      get href() { return 'https://platform.example.com' + currentPath; },
+      get pathname() { return new URL(this.href).pathname; },
+      get search() { return new URL(this.href).search; },
+      get hash() { return new URL(this.href).hash; },
+    },
+    history: {
+      state: null,
+      pushState(_state, _title, url) { currentPath = String(url); pushCalls.push(currentPath); },
+      replaceState(_state, _title, url) { currentPath = String(url); },
+    },
+    document: { addEventListener() {}, removeEventListener() {} },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+    dispatchEvent(event) { listeners.get(event.type)?.(event); return true; },
+  };
+  const routes = [];
+  const stop = navigation.listenWorkspaceNavigation(route => routes.push(route), browser);
+  let allow = false;
+  const unregister = navigation.registerWorkspaceNavigationGuard(() => allow);
+  try {
+    // Blocked programmatic SPA navigation (top-bar project switch / tab switch)
+    assert.equal(navigation.navigateWorkspace('/agent/skills?project=P2', {}, browser), false);
+    assert.equal(currentPath, '/agent/memory?project=P1&memory_view=personal');
+    assert.equal(routes.length, 1);
+
+    // Blocked browser Back (popstate) restores previous location without calling onRoute
+    currentPath = '/agent/connect?project=P1';
+    listeners.get('popstate')?.();
+    assert.equal(currentPath, '/agent/memory?project=P1&memory_view=personal');
+    assert.equal(routes.length, 1);
+
+    // Allowing navigation proceeds cleanly
+    allow = true;
+    assert.equal(navigation.navigateWorkspace('/agent/skills?project=P2', {}, browser), true);
+    assert.equal(currentPath, '/agent/skills?project=P2');
+    assert.equal(routes.length, 2);
+  } finally {
+    unregister();
+    stop();
   }
 });

@@ -1,6 +1,6 @@
 import { createMemoryExperienceUseCases, createMemoryReadTurnUseCases, createMemorySliceUseCases, createProjectMaterialQueryUseCases,
   createProjectWikiGraphUseCases, resolveCurrentProjectMaterialSource } from '@team-synergy/application';
-import { MemoryReadTurnInput } from '@team-synergy/contracts';
+import { isPublicCode, MemoryReadTurnInput } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import type { Db } from '@team-synergy/persistence';
 
@@ -73,15 +73,18 @@ export function runMemoryReadTurn(db: Db, actor: { principalCode: string; projec
         const graph = await createProjectWikiGraphUseCases(scopedDb).queryProjectGraph({ ...actor, ...query });
         const rows: Array<Record<string, unknown>> = [];
         const addNodeRow = (node: (typeof graph.seeds)[number], hop: 0 | 1 | 2, edges: typeof graph.edges) => {
-          if (!node.sourceCitation) return;
+          const source = node.sourceCitation ?? (isPublicCode(node.code) ? node.code : undefined);
+          if (!source) return;
           const isMaterial = Boolean(node.sourceKind);
           const isExperience = node.kind === 'project_experience';
+          const isStructure = node.state === 'structure';
           rows.push({
-            source: node.sourceCitation,
+            source,
             scope: 'project',
             state: node.state,
             ...(isMaterial ? { sourceKind: 'project_material', materialKind: node.sourceKind, path: node.path }
-              : node.kind === 'project_digest' ? { sourceKind: 'project_digest' } : {}),
+              : node.kind === 'project_digest' ? { sourceKind: 'project_digest' }
+              : isStructure ? { sourceKind: 'wiki_structure' } : {}),
             ...(isExperience ? { experience: node.code } : {}),
             nodeKey: node.key,
             kind: node.kind,
@@ -96,6 +99,7 @@ export function runMemoryReadTurn(db: Db, actor: { principalCode: string; projec
               target: edge.target,
               ...(edge.anchor ? { anchor: edge.anchor } : {}),
               ...(edge.line !== undefined ? { line: edge.line } : {}),
+              ...(edge.references?.length ? { references: edge.references } : {}),
               ...(edge.note ? { note: edge.note } : {}),
             })),
             truncated: graph.truncated,

@@ -4,6 +4,7 @@ import type {
   PersonalWikiGraphView,
   ProjectWikiGraphView,
   ProjectWikiLinkView,
+  ProjectWikiNodeSourceView,
   UpdateProjectWikiLinkInput,
 } from '../../../packages/contracts/src/wiki-graph';
 
@@ -16,10 +17,12 @@ export type {
   PersonalWikiGraphView,
   PersonalWikiNode,
   ProjectWikiEdge,
+  ProjectWikiEdgeReference,
   ProjectWikiGraphView,
   ProjectWikiLinkView,
   ProjectWikiNode,
   ProjectWikiNodeKind,
+  ProjectWikiNodeSourceView,
   ProjectWikiRelationType,
   UpdateProjectWikiLinkInput,
 } from '../../../packages/contracts/src/wiki-graph';
@@ -27,11 +30,21 @@ export type {
 export const projectWikiGraphKey = (ownerCode: string, projectCode: string) =>
   ['project-wiki-graph', ownerCode, projectCode] as const;
 
+export const projectWikiNodeSourceKey = (ownerCode: string, projectCode: string, nodeKey: string) =>
+  ['project-wiki-node-source', ownerCode, projectCode, nodeKey] as const;
+
 export const personalWikiGraphKey = (ownerCode: string) =>
   ['personal-wiki-graph', ownerCode] as const;
 
 export function getProjectWikiGraph(projectCode: string) {
   return fetchEnvelope<ProjectWikiGraphView>(`/projects/${encodeURIComponent(projectCode)}/memory/wiki-graph`);
+}
+
+export function readProjectWikiNodeSource(projectCode: string, nodeKey: string) {
+  return fetchEnvelope<ProjectWikiNodeSourceView>(`/projects/${encodeURIComponent(projectCode)}/memory/wiki-graph/read-source`, {
+    method: 'POST',
+    body: JSON.stringify({ nodeKey }),
+  });
 }
 
 export function createProjectWikiLink(projectCode: string, input: CreateProjectWikiLinkInput) {

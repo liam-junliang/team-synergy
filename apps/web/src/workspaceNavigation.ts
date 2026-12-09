@@ -2,6 +2,23 @@ import { isWorkspacePath, legacyWorkspacePath, migratedProjectStructurePath, par
 
 const NAVIGATION_EVENT = 'acp:workspace-navigation';
 type WorkspaceBrowser = Pick<Window, 'location' | 'history' | 'document' | 'addEventListener' | 'removeEventListener' | 'dispatchEvent'>;
+export type WorkspaceNavigationGuard = (destination: string) => boolean;
+
+const navigationGuards = new Set<WorkspaceNavigationGuard>();
+
+export function registerWorkspaceNavigationGuard(guard: WorkspaceNavigationGuard): () => void {
+  navigationGuards.add(guard);
+  return () => {
+    navigationGuards.delete(guard);
+  };
+}
+
+function allowWorkspaceNavigation(destination: string): boolean {
+  for (const guard of navigationGuards) {
+    if (!guard(destination)) return false;
+  }
+  return true;
+}
 
 export function readWorkspaceRoute(location: Pick<Location, 'pathname' | 'search' | 'hash'>): WorkspaceRoute {
   return parseWorkspacePath(legacyWorkspacePath(location.hash) ?? `${location.pathname}${location.search}`);
@@ -21,6 +38,7 @@ export function navigateWorkspace(path: string, options: { replace?: boolean } =
   if (target.origin !== browser.location.origin || !isWorkspacePath(target.pathname)) return false;
   const destination = `${target.pathname}${target.search}${target.hash}`;
   if (destination === `${browser.location.pathname}${browser.location.search}${browser.location.hash}`) return true;
+  if (!allowWorkspaceNavigation(destination)) return false;
   if (options.replace) browser.history.replaceState(browser.history.state, '', destination);
   else browser.history.pushState(null, '', destination);
   browser.dispatchEvent(new Event(NAVIGATION_EVENT));
@@ -43,12 +61,28 @@ export function workspaceNavigationTarget(event: NavigationClick, link: Navigati
 
 /** One App subscription covers anchors and programmatic navigation, including Back/Forward. */
 export function listenWorkspaceNavigation(onRoute: (route: WorkspaceRoute) => void, browser: WorkspaceBrowser = window): () => void {
+  const currentLocation = () => `${browser.location.pathname}${browser.location.search}${browser.location.hash}`;
+  let lastLocation = currentLocation();
   const sync = () => {
     canonicalizeWorkspaceLocation(browser);
+    lastLocation = currentLocation();
+    onRoute(readWorkspaceRoute(browser.location));
+  };
+  const onPopState = () => {
+    canonicalizeWorkspaceLocation(browser);
+    const next = currentLocation();
+    if (next !== lastLocation && !allowWorkspaceNavigation(next)) {
+      browser.history.pushState(null, '', lastLocation);
+      return;
+    }
+    lastLocation = next;
     onRoute(readWorkspaceRoute(browser.location));
   };
   const onHashChange = () => {
-    if (canonicalizeWorkspaceLocation(browser)) onRoute(readWorkspaceRoute(browser.location));
+    if (canonicalizeWorkspaceLocation(browser)) {
+      lastLocation = currentLocation();
+      onRoute(readWorkspaceRoute(browser.location));
+    }
   };
   const onClick = (event: MouseEvent) => {
     const anchor = (event.target as Element | null)?.closest?.('a[href]');
@@ -61,13 +95,13 @@ export function listenWorkspaceNavigation(onRoute: (route: WorkspaceRoute) => vo
     event.preventDefault();
     navigateWorkspace(path, {}, browser);
   };
-  browser.addEventListener('popstate', sync);
+  browser.addEventListener('popstate', onPopState);
   browser.addEventListener(NAVIGATION_EVENT, sync);
   browser.addEventListener('hashchange', onHashChange);
   browser.document.addEventListener('click', onClick);
   sync();
   return () => {
-    browser.removeEventListener('popstate', sync);
+    browser.removeEventListener('popstate', onPopState);
     browser.removeEventListener(NAVIGATION_EVENT, sync);
     browser.removeEventListener('hashchange', onHashChange);
     browser.document.removeEventListener('click', onClick);

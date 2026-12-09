@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { createProjectDocumentUseCases } from '@team-synergy/application';
 import { withIntegrityFixture } from '../../../scripts/orphan-fixture.mjs';
+import { runMemoryReadTurn } from '../dist/memory-read-turn.js';
+import { remoteMcpTools } from '../dist/remote-mcp-tools.js';
 import { buildServer } from '../dist/server.js';
 
 const database = process.env.TSP_TEST_DATABASE_URL;
@@ -23,8 +25,12 @@ test('Wiki graph HTTP endpoints run PG-first with capture/engines disabled and e
       [viewer.id, createHash('sha256').update(viewerToken).digest('hex')]);
 
     const docs = createProjectDocumentUseCases(db);
-    const d1 = (await docs.createDocument({ principalCode: owner.code, projectCode: project.code, title: '架构总览', content: '基础说明' })).data;
-    const d2 = (await docs.createDocument({ principalCode: owner.code, projectCode: project.code, title: '接口约定', content: `参考 [[${d1.code}]]` })).data;
+    const d1Res = await docs.createDocument({ principalCode: owner.code, projectCode: project.code, title: '架构总览', content: '基础说明正文内容' });
+    assert.equal(d1Res.ok, true, JSON.stringify(d1Res));
+    const d1Code = d1Res.data.document_code;
+    const d2Res = await docs.createDocument({ principalCode: owner.code, projectCode: project.code, title: '接口约定', content: `参考 [[${d1Code}]]` });
+    assert.equal(d2Res.ok, true, JSON.stringify(d2Res));
+    const d2Code = d2Res.data.document_code;
 
     const prevEnabled = process.env.TSP_MEMORY_ENABLED;
     process.env.TSP_MEMORY_ENABLED = '0';
@@ -44,7 +50,17 @@ test('Wiki graph HTTP endpoints run PG-first with capture/engines disabled and e
       assert.equal(graphRes.headers['cache-control'], 'no-store');
       const graph = graphRes.json().data;
       assert.equal(graph.canWrite, true);
-      assert.ok(graph.edges.some(e => e.origin === 'extracted' && e.source === `material:project:${d2.code}` && e.target === `material:project:${d1.code}`));
+      assert.ok(graph.edges.some(e => e.origin === 'extracted' && e.source === `material:project:${d2Code}` && e.target === `material:project:${d1Code}`));
+
+      // Readback works with TSP_MEMORY_ENABLED=0
+      const readbackRes = await app.inject({
+        method: 'POST',
+        url: `/projects/${project.code}/memory/wiki-graph/read-source`,
+        headers: { authorization: 'Bearer ' + ownerToken },
+        payload: { nodeKey: `material:project:${d1Code}` },
+      });
+      assert.equal(readbackRes.statusCode, 200, readbackRes.body);
+      assert.match(readbackRes.json().data.body, /基础说明正文内容/);
 
       // Viewer read succeeds with canWrite=false, write rejected with 403
       const viewerRead = await app.inject({
@@ -59,16 +75,16 @@ test('Wiki graph HTTP endpoints run PG-first with capture/engines disabled and e
         method: 'POST',
         url: `/projects/${project.code}/memory/wiki-links`,
         headers: { authorization: 'Bearer ' + viewerToken },
-        payload: { sourceKind: 'material_project', sourceCode: d1.code, targetKind: 'material_project', targetCode: d2.code, relationType: 'relates_to' },
+        payload: { sourceKind: 'material_project', sourceCode: d1Code, targetKind: 'material_project', targetCode: d2Code, relationType: 'relates_to' },
       });
       assert.equal(viewerWrite.statusCode, 403);
 
-      // Owner creates, updates, queries, and deletes manual link
+      // Owner creates, updates (with optimistic revision check), queries, and deletes manual link
       const createdRes = await app.inject({
         method: 'POST',
         url: `/projects/${project.code}/memory/wiki-links`,
         headers: { authorization: 'Bearer ' + ownerToken },
-        payload: { sourceKind: 'material_project', sourceCode: d1.code, targetKind: 'material_project', targetCode: d2.code, relationType: 'depends_on', note: '接口约定细化架构' },
+        payload: { sourceKind: 'material_project', sourceCode: d1Code, targetKind: 'material_project', targetCode: d2Code, relationType: 'depends_on', note: '接口约定细化架构' },
       });
       assert.equal(createdRes.statusCode, 201, createdRes.body);
       const linkCode = createdRes.json().data.code;
@@ -77,18 +93,18 @@ test('Wiki graph HTTP endpoints run PG-first with capture/engines disabled and e
         method: 'POST',
         url: `/projects/${project.code}/memory/wiki-graph/query`,
         headers: { authorization: 'Bearer ' + ownerToken },
-        payload: { path: `project/${d1.code}.md`, hops: 1, direction: 'both', includeHierarchy: false },
+        payload: { path: `project/${d1Code}.md`, hops: 1, direction: 'both', includeHierarchy: false },
       });
       assert.equal(queryRes.statusCode, 200, queryRes.body);
-      assert.ok(queryRes.json().data.neighbors.some(n => n.node.code === d2.code));
+      assert.ok(queryRes.json().data.neighbors.some(n => n.node.code === d2Code));
 
       const patchRes = await app.inject({
         method: 'PATCH',
         url: `/projects/${project.code}/memory/wiki-links/${linkCode}`,
         headers: { authorization: 'Bearer ' + ownerToken },
-        payload: { note: '已更新说明', verifyRevisions: true },
+        payload: { note: '已更新说明', verifyRevisions: true, expectedSourceRevision: 1, expectedTargetRevision: 1 },
       });
-      assert.equal(patchRes.statusCode, 200);
+      assert.equal(patchRes.statusCode, 200, patchRes.body);
       assert.equal(patchRes.json().data.note, '已更新说明');
 
       const delRes = await app.inject({
@@ -113,6 +129,49 @@ test('Wiki graph HTTP endpoints run PG-first with capture/engines disabled and e
       });
       assert.equal(personalRes.statusCode, 200, personalRes.body);
       assert.equal(personalRes.json().data.ownerCode, owner.code);
+
+      // Memory read turn wiki_graph returns consistent evidence with receipt/budget and retains structure nodes when includeHierarchy=true (P1-4 & WIKI-06-3)
+      const turnActor = { principalCode: owner.code, projectCode: project.code };
+      const turnLogical = await runMemoryReadTurn(db, turnActor, 'test:binding', true, {
+        goal: 'diagnosis',
+        action: { kind: 'wiki_graph', path: `project/${d1Code}.md`, hops: 1, direction: 'both', includeHierarchy: false, limit: 25 },
+      });
+      assert.equal(turnLogical.status, 'continue');
+      assert.ok(turnLogical.receipt);
+      assert.ok(turnLogical.evidence.some(item => item.data.nodeKey === `material:project:${d2Code}`));
+      assert.ok(turnLogical.evidence.every(item => item.data.state !== 'structure'));
+
+      const turnWithHierarchy = await runMemoryReadTurn(db, turnActor, 'test:binding', true, {
+        goal: 'diagnosis',
+        receipt: turnLogical.receipt,
+        action: { kind: 'wiki_graph', path: `project/${d1Code}.md`, hops: 1, direction: 'both', includeHierarchy: true, limit: 25 },
+      });
+      assert.equal(turnWithHierarchy.status, 'continue');
+      assert.ok(turnWithHierarchy.evidence.some(item => item.kind === 'navigation' && item.data.state === 'structure'));
+
+      // HTTP Connector MCP (remoteMcpTools) matches HTTP query endpoint & read-turn contract on the same scenario
+      const mcpTools = remoteMcpTools(db, {
+        connectionCode: '00000000000000000099',
+        principalCode: owner.code,
+        projectCode: project.code,
+        allowPersonalMemory: false,
+        allowTaskWrite: false,
+      }, async () => { throw new Error('unused memory client'); }, 'http://127.0.0.1', undefined, false, undefined, false);
+      const remoteGraphTool = mcpTools.find(item => item.name === 'query_project_wiki_graph');
+      assert.ok(remoteGraphTool);
+      const remoteStandalone = await remoteGraphTool.execute({
+        path: `project/${d1Code}.md`, hops: 1, direction: 'both', includeHierarchy: false,
+      });
+      assert.deepEqual(
+        remoteStandalone.neighbors.map(n => n.node.key),
+        queryRes.json().data.neighbors.map(n => n.node.key),
+      );
+      const remoteTurn = await remoteGraphTool.execute({
+        goal: 'diagnosis', path: `project/${d1Code}.md`, hops: 1, direction: 'both', includeHierarchy: true, limit: 25,
+      });
+      assert.equal(remoteTurn.status, 'continue');
+      assert.ok(remoteTurn.evidence.some(item => item.kind === 'navigation' && item.data.state === 'structure'));
+      assert.ok(remoteTurn.evidence.some(item => item.data.nodeKey === `material:project:${d2Code}`));
     } finally {
       await app.close();
       if (prevEnabled === undefined) delete process.env.TSP_MEMORY_ENABLED;

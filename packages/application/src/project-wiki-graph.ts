@@ -3,6 +3,7 @@ import {
   CreateProjectWikiLinkInput,
   DOCUMENT_LIBRARY_TEST_PURPOSES,
   ProjectWikiGraphQueryInput,
+  ProjectWikiNodeSourceInput,
   PublicCodeSchema,
   UpdateProjectWikiLinkInput,
   wikiNodeKeyForEndpoint,
@@ -15,19 +16,23 @@ import {
   type PersonalWikiNode,
   type ProjectMaterialSourceKind,
   type ProjectWikiEdge,
+  type ProjectWikiEdgeReference,
   type ProjectWikiGraphQueryNeighbor,
   type ProjectWikiGraphQueryView,
   type ProjectWikiGraphView,
   type ProjectWikiLinkView,
   type ProjectWikiNode,
+  type ProjectWikiNodeSourceView,
   type ProjectWikiRelationType,
 } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
+import { createMemoryExperienceUseCases } from './memory-experiences.js';
 import { createMemorySliceUseCases } from './memory-slice-use-cases.js';
 import { isMemoryReviewNeeded } from './memory-tokenizer.js';
 import { assertProjectAccess, projectCapabilities, visibleProjectIds, type AccessDb } from './project-access.js';
-import { extractMaterialWikiReferences } from './project-wiki-extraction.js';
+import { projectDigestMemoryEvidence } from './project-memory-digest.js';
+import { extractMaterialWikiReferencesDetailed } from './project-wiki-extraction.js';
 import { codeCondition, createPublicCode } from './public-code.js';
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -35,10 +40,13 @@ type Actor = { principalCode: string; projectCode: string };
 
 const MAX_MATERIALS_PER_KIND = 500;
 const MAX_SHARED_DECISIONS = 200;
-const MAX_EXPERIENCES = 200;
-const MAX_DIGESTS = 40;
+const MAX_EXPERIENCES_LIST_LIMIT = 100;
+const MAX_HISTORICAL_REVISIONS = 200;
+const MAX_CACHE_JSON_BYTES = 60_000;
+const MAX_EDGE_REFERENCES = 20;
 const MAX_EXTRACT_BODY_CHARS = 500_000;
 const MAX_PERSONAL_ITEMS = 200;
+const MAX_READBACK_CHARS = 8_000;
 
 const {
   projects,
@@ -60,7 +68,6 @@ const {
   memoryExperiences: experiences,
   memoryExperienceRevisions: expRevs,
   memoryExperienceEvidence: expEvidence,
-  projectMemoryDigests: digests,
   projectMaterialWikiExtractions: extractions,
   projectWikiLinks: wikiLinks,
   testExecutions,
@@ -83,18 +90,6 @@ function parseKeywords(raw: string | null | undefined): string[] {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).slice(0, 16);
-  } catch {
-    return [];
-  }
-}
-
-function parseCitedSources(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === 'string' && /^[0-9A-HJKMNP-TV-Z]{20}$/u.test(item))
-      : [];
   } catch {
     return [];
   }
@@ -254,9 +249,24 @@ async function loadActiveMaterials(tx: AccessDb, projectId: bigint) {
   return { items, truncated };
 }
 
+function fitCacheableReferences(refs: readonly ExtractedWikiReference[]): { refs: ExtractedWikiReference[]; truncated: boolean } {
+  let current = [...refs];
+  let truncated = false;
+  if (Buffer.byteLength(JSON.stringify(current), 'utf8') <= MAX_CACHE_JSON_BYTES) {
+    return { refs: current, truncated };
+  }
+  current = current.map(item => ({ ...item, excerpt: '' }));
+  while (current.length > 0 && Buffer.byteLength(JSON.stringify(current), 'utf8') > MAX_CACHE_JSON_BYTES) {
+    current.pop();
+    truncated = true;
+  }
+  return { refs: current, truncated };
+}
+
 async function loadExtractionsForMaterials(tx: AccessDb, projectId: bigint, materials: readonly ActiveMaterialRecord[], persistCache: boolean) {
   const byRevision = new Map<string, ExtractedWikiReference[]>();
-  if (!materials.length) return byRevision;
+  let truncated = false;
+  if (!materials.length) return { byRevision, truncated };
 
   const revisionCodes = materials.map(item => item.revisionCode);
   const cached = await tx.select({
@@ -267,11 +277,13 @@ async function loadExtractionsForMaterials(tx: AccessDb, projectId: bigint, mate
     .where(and(eq(extractions.project_id, projectId), inArray(extractions.revision_code, revisionCodes)));
 
   for (const row of cached) {
-    byRevision.set(`${row.sourceKind}:${row.revisionCode}`, Array.isArray(row.linksJson) ? row.linksJson : []);
+    const list = Array.isArray(row.linksJson) ? row.linksJson : [];
+    if (list.length >= 100) truncated = true;
+    byRevision.set(`${row.sourceKind}:${row.revisionCode}`, list);
   }
 
   const missing = materials.filter(item => !byRevision.has(`${item.sourceKind}:${item.revisionCode}`));
-  if (!missing.length) return byRevision;
+  if (!missing.length) return { byRevision, truncated };
 
   // Fetch textual bodies ONLY for uncached current revisions, then persist idempotently for active projects.
   const bodyByKey = new Map<string, string>();
@@ -306,8 +318,10 @@ async function loadExtractionsForMaterials(tx: AccessDb, projectId: bigint, mate
   for (const item of missing) {
     const cacheKey = `${item.sourceKind}:${item.revisionCode}`;
     const body = bodyByKey.get(cacheKey) ?? '';
-    const parsed = extractMaterialWikiReferences(body);
-    byRevision.set(cacheKey, parsed);
+    const extracted = extractMaterialWikiReferencesDetailed(body);
+    const bounded = fitCacheableReferences(extracted.refs);
+    if (extracted.truncated || bounded.truncated) truncated = true;
+    byRevision.set(cacheKey, bounded.refs);
     if (persistCache) {
       inserts.push({
         project_id: projectId,
@@ -315,20 +329,22 @@ async function loadExtractionsForMaterials(tx: AccessDb, projectId: bigint, mate
         object_code: item.objectCode,
         revision: item.revision,
         revision_code: item.revisionCode,
-        links_json: parsed,
+        links_json: bounded.refs,
       });
     }
   }
   if (inserts.length) {
     await tx.insert(extractions).values(inserts).onConflictDoNothing();
   }
-  return byRevision;
+  return { byRevision, truncated };
 }
 
 async function resolveHistoricalRevisionMap(tx: AccessDb, projectId: bigint, unresolvedCodes: readonly string[]) {
   const map = new Map<string, { sourceKind: ProjectMaterialSourceKind; objectCode: string; revision: number }>();
-  if (!unresolvedCodes.length) return map;
-  const codes = [...new Set(unresolvedCodes)].slice(0, 200);
+  if (!unresolvedCodes.length) return { map, truncated: false };
+  const uniqueCodes = [...new Set(unresolvedCodes)];
+  const truncated = uniqueCodes.length > MAX_HISTORICAL_REVISIONS;
+  const codes = uniqueCodes.slice(0, MAX_HISTORICAL_REVISIONS);
 
   const pRows = await tx.select({ revCode: projectDocRevs.code, objectCode: projectDocs.code, revision: projectDocRevs.revision })
     .from(projectDocRevs).innerJoin(projectDocs, eq(projectDocs.id, projectDocRevs.document_id))
@@ -350,21 +366,38 @@ async function resolveHistoricalRevisionMap(tx: AccessDb, projectId: bigint, unr
     .where(and(eq(testAssets.project_id, projectId), inArray(testAssetRevs.code, codes)));
   for (const row of tRows) map.set(row.revCode, { sourceKind: 'testing', objectCode: row.objectCode, revision: row.revision });
 
-  return map;
+  return { map, truncated };
+}
+
+function edgeReferenceDetail(edge: ProjectWikiEdge): ProjectWikiEdgeReference | null {
+  if (!edge.anchor && edge.line === undefined && !edge.excerpt && edge.targetObservedRevision === undefined) {
+    return null;
+  }
+  return {
+    ...(edge.anchor ? { anchor: edge.anchor } : {}),
+    ...(edge.line !== undefined ? { line: edge.line } : {}),
+    ...(edge.excerpt ? { excerpt: edge.excerpt } : {}),
+    ...(edge.targetObservedRevision !== undefined ? { targetObservedRevision: edge.targetObservedRevision } : {}),
+  };
+}
+
+function isStructureNode(node: Pick<ProjectWikiNode, 'kind'>): boolean {
+  return node.kind === 'project_root' || node.kind === 'folder' || node.kind === 'module' || node.kind === 'memory_cluster';
 }
 
 async function buildProjectGraph(
   tx: Tx,
   actor: Actor,
   capability: 'read' | 'write' = 'read',
-  options: { respectExperienceRecallPolicy?: boolean } = {},
+  options: { respectExperienceRecallPolicy?: boolean; excludeSyntheticClusters?: boolean } = {},
 ) {
   const { project, principal, canWrite } = await authorize(tx, actor, capability);
   const rootKey = `root:project:${project.code}`;
   const nodes: ProjectWikiNode[] = [];
   const edges: ProjectWikiEdge[] = [];
-  const edgeKeys = new Set<string>();
+  const edgeByDedupe = new Map<string, ProjectWikiEdge>();
   const nodeMap = new Map<string, ProjectWikiNode>();
+  let referenceDetailsTruncated = false;
 
   const addNode = (node: Omit<ProjectWikiNode, 'inDegree' | 'outDegree'>) => {
     const existing = nodeMap.get(node.key);
@@ -381,9 +414,40 @@ async function buildProjectGraph(
     const dedupe = edge.origin === 'manual' && edge.linkCode
       ? `manual:${edge.linkCode}`
       : `${edge.origin}:${edge.relationType}:${edge.source}->${edge.target}`;
-    if (edgeKeys.has(dedupe)) return;
-    edgeKeys.add(dedupe);
-    edges.push(edge);
+    const existing = edgeByDedupe.get(dedupe);
+    if (existing) {
+      if (edge.origin === 'extracted') {
+        const detail = edgeReferenceDetail(edge);
+        if (detail) {
+          const list = existing.references ?? (() => {
+            const initial = edgeReferenceDetail(existing);
+            return initial ? [initial] : [];
+          })();
+          const sig = `${detail.anchor ?? ''}:${detail.line ?? ''}:${detail.targetObservedRevision ?? ''}`;
+          const exists = list.some(item => `${item.anchor ?? ''}:${item.line ?? ''}:${item.targetObservedRevision ?? ''}` === sig);
+          if (!exists) {
+            if (list.length < MAX_EDGE_REFERENCES) {
+              list.push(detail);
+              existing.references = list;
+            } else {
+              referenceDetailsTruncated = true;
+            }
+          }
+        }
+        if (edge.targetRevisionDrift) {
+          existing.targetRevisionDrift = true;
+          if (edge.targetCurrentRevision !== undefined) existing.targetCurrentRevision = edge.targetCurrentRevision;
+          if (edge.targetObservedRevision !== undefined && (existing.targetObservedRevision === undefined || edge.targetObservedRevision < existing.targetObservedRevision)) {
+            existing.targetObservedRevision = edge.targetObservedRevision;
+          }
+        }
+      }
+      return;
+    }
+    const detail = edge.origin === 'extracted' ? edgeReferenceDetail(edge) : null;
+    const stored: ProjectWikiEdge = detail ? { ...edge, references: [detail] } : edge;
+    edgeByDedupe.set(dedupe, stored);
+    edges.push(stored);
   };
 
   // L0 project root
@@ -530,7 +594,7 @@ async function buildProjectGraph(
   for (let offset = 0; offset < candidateSlice.length; offset += 40) {
     const batch = candidateSlice.slice(offset, offset + 40).map(row => row.source);
     if (!batch.length) continue;
-    for (const row of await sourceReader.readSources({ ...actor, sources: batch })) {
+    for (const row of await sourceReader.readSources({ ...actor, scope: 'project', currentOnly: true, sources: batch })) {
       if (row.scope === 'project' && (row.state === 'discussed' || row.state === 'confirmed')) {
         readableDecisions.push({
           source: row.source,
@@ -545,12 +609,14 @@ async function buildProjectGraph(
   }
 
   if (readableDecisions.length) {
-    const clusterKey = 'cluster:decisions';
-    addNode({
-      key: clusterKey, kind: 'memory_cluster', code: 'decisions', title: '议题讨论与已确认方案',
-      summary: '项目协作记忆中当前有效的讨论记录与已确认方案', state: 'structure', parentKey: rootKey,
-    });
-    addEdge({ id: `h:${rootKey}->${clusterKey}`, source: rootKey, target: clusterKey, origin: 'hierarchy', relationType: 'contains' });
+    const clusterKey = options.excludeSyntheticClusters ? rootKey : 'cluster:decisions';
+    if (!options.excludeSyntheticClusters) {
+      addNode({
+        key: clusterKey, kind: 'memory_cluster', code: 'decisions', title: '议题讨论与已确认方案',
+        summary: '项目协作记忆中当前有效的讨论记录与已确认方案', state: 'structure', parentKey: rootKey,
+      });
+      addEdge({ id: `h:${rootKey}->${clusterKey}`, source: rootKey, target: clusterKey, origin: 'hierarchy', relationType: 'contains' });
+    }
 
     for (const item of readableDecisions) {
       const key = `decision:${item.source}`;
@@ -611,123 +677,107 @@ async function buildProjectGraph(
     }
   }
 
-  // L2 project-scoped troubleshooting experiences (latest unwithdrawn revision)
+  // L2 project-scoped troubleshooting experiences (live evidence & state verified via createMemoryExperienceUseCases)
   // Agent graph queries honor the project's experience_recall_enabled pause toggle before edge/neighbor computation.
   const includeExperiences = !options.respectExperienceRecallPolicy || project.experienceRecallEnabled;
-  const expRows = includeExperiences
-    ? await tx.select({
-      experienceId: experiences.id,
-      experienceCode: experiences.code,
-      revisionId: expRevs.id,
-      revision: expRevs.revision,
-      revisionCode: expRevs.code,
-      state: expRevs.state,
-      conditions: expRevs.conditions,
-      recommendation: expRevs.recommendation,
-      observation: expRevs.observation,
-      createdAt: expRevs.created_at,
-    }).from(experiences)
-      .innerJoin(expRevs, and(
-        eq(expRevs.experience_id, experiences.id),
-        eq(expRevs.revision, sql<number>`(select max(mr.revision) from memory_experience_revisions mr where mr.experience_id = ${experiences.id})`),
-      ))
-      .where(and(eq(experiences.project_id, project.id), eq(experiences.scope, 'project'), ne(expRevs.state, 'withdrawn')))
-      .orderBy(desc(experiences.id)).limit(MAX_EXPERIENCES + 1)
+  const experienceReader = createMemoryExperienceUseCases(nestedDb);
+  const rawExps = includeExperiences
+    ? await experienceReader.list({ ...actor, scope: 'project' })
     : [];
-
-  const experiencesTruncated = expRows.length > MAX_EXPERIENCES;
-  const activeExps = expRows.slice(0, MAX_EXPERIENCES);
-  const expEvidenceRows = activeExps.length
-    ? await tx.select({
-      revisionId: expEvidence.revision_id,
-      kind: expEvidence.kind,
-      source: expEvidence.source,
-      quote: expEvidence.quote,
-      outcome: expEvidence.outcome,
-    }).from(expEvidence).where(inArray(expEvidence.revision_id, activeExps.map(item => item.revisionId)))
-    : [];
+  const experiencesTruncated = rawExps.length >= MAX_EXPERIENCES_LIST_LIMIT;
+  // Prune withdrawn experiences and any experience without live readable supporting evidence (authoritative source-reverification rule).
+  const activeExps: typeof rawExps = [];
+  for (const exp of rawExps) {
+    if (exp.state === 'withdrawn' || !exp.recommendation || exp.evidence.length === 0) continue;
+    if (!exp.canManage || exp.evidence.some(ev => ev.outcome === 'support' && !ev.requiresReview)) {
+      activeExps.push(exp);
+      continue;
+    }
+    if (exp.evidence.some(ev => ev.outcome === 'context' && !ev.requiresReview)) {
+      const verified = await experienceReader.read({ ...actor, scope: 'project', experience: exp.experience });
+      if (verified && verified.state !== 'withdrawn' && Boolean(verified.recommendation)) {
+        activeExps.push(verified);
+      }
+    }
+  }
 
   if (activeExps.length) {
-    const clusterKey = 'cluster:experiences';
-    addNode({
-      key: clusterKey, kind: 'memory_cluster', code: 'experiences', title: '项目排障经验',
-      summary: '按独立实测证据分级的项目共享排障与操作经验', state: 'structure', parentKey: rootKey,
-    });
-    addEdge({ id: `h:${rootKey}->${clusterKey}`, source: rootKey, target: clusterKey, origin: 'hierarchy', relationType: 'contains' });
+    const clusterKey = options.excludeSyntheticClusters ? rootKey : 'cluster:experiences';
+    if (!options.excludeSyntheticClusters) {
+      addNode({
+        key: clusterKey, kind: 'memory_cluster', code: 'experiences', title: '项目排障经验',
+        summary: '按独立实测证据分级的项目共享排障与操作经验', state: 'structure', parentKey: rootKey,
+      });
+      addEdge({ id: `h:${rootKey}->${clusterKey}`, source: rootKey, target: clusterKey, origin: 'hierarchy', relationType: 'contains' });
+    }
 
-    const expKeyByRevisionId = new Map<bigint, string>();
     for (const row of activeExps) {
-      const key = `experience:${row.experienceCode}`;
-      expKeyByRevisionId.set(row.revisionId, key);
+      const key = `experience:${row.experience}`;
       const cond = row.conditions;
       const title = `${cond.system} (${cond.version}): ${plainText(cond.symptom, 80)}`;
       const summary = plainText(`建议：${row.recommendation}${row.observation ? ` 观察：${row.observation}` : ''}`, 600);
       addNode({
         key,
         kind: 'project_experience',
-        code: row.experienceCode,
+        code: row.experience,
         title: plainText(title, 256),
         summary,
         state: row.state === 'withdrawn' ? 'needs_review' : row.state,
         revision: row.revision,
-        sourceCitation: row.revisionCode,
+        sourceCitation: row.source,
         parentKey: clusterKey,
-        updatedAt: row.createdAt.toISOString(),
+        updatedAt: row.createdAt,
       });
       addEdge({ id: `h:${clusterKey}->${key}`, source: clusterKey, target: key, origin: 'hierarchy', relationType: 'contains' });
-    }
 
-    for (const ev of expEvidenceRows) {
-      if (ev.kind !== 'memory') continue;
-      const expKey = expKeyByRevisionId.get(ev.revisionId);
-      const targetNode = nodeByCitation.get(ev.source) ?? materialByCode.get(ev.source);
-      if (expKey && targetNode) {
-        const relationType: ProjectWikiRelationType = ev.outcome === 'contradict' ? 'contradicts' : 'supports';
-        addEdge({
-          id: `e:ev:${expKey}->${targetNode.key}:${relationType}`,
-          source: expKey,
-          target: targetNode.key,
-          origin: 'extracted',
-          relationType,
-          excerpt: plainText(ev.quote, 160),
-        });
+      for (const ev of row.evidence) {
+        if (ev.kind !== 'memory') continue;
+        const targetNode = nodeByCitation.get(ev.source) ?? materialByCode.get(ev.source);
+        if (targetNode) {
+          const relationType: ProjectWikiRelationType = ev.outcome === 'contradict' ? 'contradicts' : 'supports';
+          addEdge({
+            id: `e:ev:${key}->${targetNode.key}:${relationType}`,
+            source: key,
+            target: targetNode.key,
+            origin: 'extracted',
+            relationType,
+            excerpt: plainText(ev.quote, 160),
+          });
+        }
       }
     }
   }
 
-  // L2 active evolution digests
-  const digestRows = await tx.select({
-    code: digests.code, summaryText: digests.summary_text, citedSources: digests.cited_sources,
-    periodStart: digests.period_start, periodEnd: digests.period_end, createdAt: digests.created_at,
-  }).from(digests).where(and(eq(digests.project_id, project.id), eq(digests.active, true)))
-    .orderBy(desc(digests.id)).limit(MAX_DIGESTS + 1);
+  // L2 active evolution digests (re-verified via projectDigestMemoryEvidence so every cited source is currently live)
+  const verifiedDigests = await projectDigestMemoryEvidence(tx, project.id);
+  const digestsTruncated = false;
+  if (verifiedDigests.length) {
+    const clusterKey = options.excludeSyntheticClusters ? rootKey : 'cluster:digests';
+    if (!options.excludeSyntheticClusters) {
+      addNode({
+        key: clusterKey, kind: 'memory_cluster', code: 'digests', title: '项目演进摘要',
+        summary: '强制 [source: CODE] 引用守恒的项目阶段性演进摘要', state: 'structure', parentKey: rootKey,
+      });
+      addEdge({ id: `h:${rootKey}->${clusterKey}`, source: rootKey, target: clusterKey, origin: 'hierarchy', relationType: 'contains' });
+    }
 
-  const digestsTruncated = digestRows.length > MAX_DIGESTS;
-  const activeDigests = digestRows.slice(0, MAX_DIGESTS);
-  if (activeDigests.length) {
-    const clusterKey = 'cluster:digests';
-    addNode({
-      key: clusterKey, kind: 'memory_cluster', code: 'digests', title: '项目演进摘要',
-      summary: '强制 [source: CODE] 引用守恒的项目阶段性演进摘要', state: 'structure', parentKey: rootKey,
-    });
-    addEdge({ id: `h:${rootKey}->${clusterKey}`, source: rootKey, target: clusterKey, origin: 'hierarchy', relationType: 'contains' });
-
-    for (const row of activeDigests) {
-      const key = `digest:${row.code}`;
-      const period = `${row.periodStart.toISOString().slice(0, 10)} ~ ${row.periodEnd.toISOString().slice(0, 10)}`;
+    for (const row of verifiedDigests) {
+      const code = row.data.source;
+      const key = `digest:${code}`;
+      const period = `${row.data.periodStart.slice(0, 10)} ~ ${row.data.periodEnd.slice(0, 10)}`;
       addNode({
         key,
         kind: 'project_digest',
-        code: row.code,
+        code,
         title: `演进摘要 (${period})`,
-        summary: plainText(row.summaryText, 600),
+        summary: plainText(row.data.text, 600),
         state: 'digest',
-        sourceCitation: row.code,
+        sourceCitation: code,
         parentKey: clusterKey,
         updatedAt: row.createdAt.toISOString(),
       });
       addEdge({ id: `h:${clusterKey}->${key}`, source: clusterKey, target: key, origin: 'hierarchy', relationType: 'contains' });
-      for (const cited of parseCitedSources(row.citedSources)) {
+      for (const cited of row.data.citedSources) {
         const targetNode = nodeByCitation.get(cited) ?? materialByCode.get(cited);
         if (targetNode) {
           addEdge({ id: `e:digest:${key}->${targetNode.key}`, source: key, target: targetNode.key, origin: 'extracted', relationType: 'summarizes' });
@@ -737,7 +787,7 @@ async function buildProjectGraph(
   }
 
   // Resolve extracted markdown Wiki links & citations (cached per immutable revision)
-  const extractedByRev = await loadExtractionsForMaterials(tx, project.id, materials, project.status === 'active');
+  const { byRevision: extractedByRev, truncated: extractionTruncated } = await loadExtractionsForMaterials(tx, project.id, materials, project.status === 'active');
   const unresolvedRevCodes: string[] = [];
   for (const item of materials) {
     const refs = extractedByRev.get(`${item.sourceKind}:${item.revisionCode}`) ?? [];
@@ -747,7 +797,7 @@ async function buildProjectGraph(
       }
     }
   }
-  const historicalMap = await resolveHistoricalRevisionMap(tx, project.id, unresolvedRevCodes);
+  const { map: historicalMap, truncated: historicalTruncated } = await resolveHistoricalRevisionMap(tx, project.id, unresolvedRevCodes);
 
   for (const item of materials) {
     const sourceKey = `material:${item.sourceKind}:${item.objectCode}`;
@@ -841,7 +891,7 @@ async function buildProjectGraph(
     materials: materials.length,
     decisions: readableDecisions.length,
     experiences: activeExps.length,
-    digests: activeDigests.length,
+    digests: verifiedDigests.length,
     folders: folderRows.length,
     modules: moduleRows.length,
     edges: edges.length,
@@ -857,7 +907,7 @@ async function buildProjectGraph(
     nodes,
     edges,
     counts,
-    truncated: materialsTruncated || decisionsTruncated || experiencesTruncated || digestsTruncated,
+    truncated: materialsTruncated || decisionsTruncated || experiencesTruncated || digestsTruncated || extractionTruncated || historicalTruncated || referenceDetailsTruncated,
     observedAt: new Date().toISOString(),
   };
 
@@ -919,24 +969,26 @@ export function createProjectWikiGraphUseCases(db: Db) {
         tx,
         { principalCode: cmd.principalCode, projectCode: cmd.projectCode },
         'read',
-        { respectExperienceRecallPolicy: true },
+        { respectExperienceRecallPolicy: true, excludeSyntheticClusters: true },
       );
 
       // Locate seed nodes strictly inside the ACL-filtered visible set.
+      // When includeHierarchy=false (default), keep folder/module/root structure nodes out of both seeds and neighbors.
+      const allowNode = (node: ProjectWikiNode) => input.includeHierarchy || !isStructureNode(node);
       let seeds: ProjectWikiNode[] = [];
       if (input.nodeKey) {
         const hit = nodeMap.get(input.nodeKey);
-        if (hit) seeds = [hit];
+        if (hit && allowNode(hit)) seeds = [hit];
       } else if (input.path) {
-        const hit = view.nodes.find(node => node.path === input.path);
+        const hit = view.nodes.find(node => node.path === input.path && allowNode(node));
         if (hit) seeds = [hit];
       } else if (input.sourceCitation) {
-        const hit = view.nodes.find(node => node.sourceCitation === input.sourceCitation || node.code === input.sourceCitation);
+        const hit = view.nodes.find(node => (node.sourceCitation === input.sourceCitation || node.code === input.sourceCitation) && allowNode(node));
         if (hit) seeds = [hit];
       } else if (input.query) {
         const needle = input.query.toLowerCase();
         seeds = view.nodes
-          .filter(node => node.kind !== 'project_root' && node.kind !== 'memory_cluster')
+          .filter(node => node.kind !== 'project_root' && node.kind !== 'memory_cluster' && allowNode(node))
           .filter(node =>
             node.title.toLowerCase().includes(needle) ||
             node.code.toLowerCase().includes(needle) ||
@@ -960,6 +1012,9 @@ export function createProjectWikiGraphUseCases(db: Db) {
       const eligibleEdges = view.edges.filter(edge => {
         if (!input.includeHierarchy && edge.origin === 'hierarchy') return false;
         if (allowedTypes && !allowedTypes.has(edge.relationType)) return false;
+        const src = nodeMap.get(edge.source);
+        const dst = nodeMap.get(edge.target);
+        if (!src || !dst || !allowNode(src) || !allowNode(dst)) return false;
         return true;
       });
 
@@ -1012,9 +1067,14 @@ export function createProjectWikiGraphUseCases(db: Db) {
       });
 
       const truncated = view.truncated || allNeighbors.length > input.limit;
-      const keptNeighbors = allNeighbors.slice(0, input.limit);
-      const keptKeys = new Set<string>([...seedKeys, ...keptNeighbors.map(item => item.node.key)]);
+      const slicedNeighbors = allNeighbors.slice(0, input.limit);
+      const keptKeys = new Set<string>([...seedKeys, ...slicedNeighbors.map(item => item.node.key)]);
       const subgraphEdges = eligibleEdges.filter(edge => keptKeys.has(edge.source) && keptKeys.has(edge.target));
+      // Filter embedded neighbor edges strictly to retained endpoints so truncated nodes never leak via nested edges.
+      const keptNeighbors = slicedNeighbors.map(item => ({
+        ...item,
+        edges: item.edges.filter(edge => keptKeys.has(edge.source) && keptKeys.has(edge.target)),
+      }));
 
       return {
         projectCode: view.projectCode,
@@ -1091,6 +1151,8 @@ export function createProjectWikiGraphUseCases(db: Db) {
       ...(cmd.relationType !== undefined ? { relationType: cmd.relationType } : {}),
       ...(cmd.note !== undefined ? { note: cmd.note } : {}),
       ...(cmd.verifyRevisions !== undefined ? { verifyRevisions: cmd.verifyRevisions } : {}),
+      ...(cmd.expectedSourceRevision !== undefined ? { expectedSourceRevision: cmd.expectedSourceRevision } : {}),
+      ...(cmd.expectedTargetRevision !== undefined ? { expectedTargetRevision: cmd.expectedTargetRevision } : {}),
     });
     if (!parsed.success) throw new DomainError('wiki_link_invalid', parsed.error.issues[0]?.message ?? '更新参数无效');
     const input = parsed.data;
@@ -1109,6 +1171,14 @@ export function createProjectWikiGraphUseCases(db: Db) {
       if (input.verifyRevisions && (!sourceNode || !targetNode)) {
         throw new DomainError('wiki_link_endpoint_unavailable', '关联对象已不可用，无法确认版本');
       }
+      if (input.verifyRevisions) {
+        if (input.expectedSourceRevision !== undefined && sourceNode?.revision !== undefined && input.expectedSourceRevision > sourceNode.revision) {
+          throw new DomainError('wiki_link_invalid', '源端已核对修订号不能高于当前修订');
+        }
+        if (input.expectedTargetRevision !== undefined && targetNode?.revision !== undefined && input.expectedTargetRevision > targetNode.revision) {
+          throw new DomainError('wiki_link_invalid', '目标端已核对修订号不能高于当前修订');
+        }
+      }
 
       const nextRelation: ManualWikiLinkRelationType = input.relationType ?? row.relation_type;
       if (nextRelation !== row.relation_type) {
@@ -1126,12 +1196,22 @@ export function createProjectWikiGraphUseCases(db: Db) {
       }
 
       const nextNote = input.note === undefined ? row.note : (input.note && input.note.trim() ? input.note.trim() : null);
+      const nextSourceObserved = input.verifyRevisions
+        ? (input.expectedSourceRevision !== undefined && sourceNode?.revision !== undefined
+          ? Math.min(input.expectedSourceRevision, sourceNode.revision)
+          : (sourceNode?.revision ?? row.source_observed_revision))
+        : row.source_observed_revision;
+      const nextTargetObserved = input.verifyRevisions
+        ? (input.expectedTargetRevision !== undefined && targetNode?.revision !== undefined
+          ? Math.min(input.expectedTargetRevision, targetNode.revision)
+          : (targetNode?.revision ?? row.target_observed_revision))
+        : row.target_observed_revision;
       const [updated] = await tx.update(wikiLinks).set({
         relation_type: nextRelation,
         note: nextNote,
         ...(input.verifyRevisions ? {
-          source_observed_revision: sourceNode?.revision ?? row.source_observed_revision,
-          target_observed_revision: targetNode?.revision ?? row.target_observed_revision,
+          source_observed_revision: nextSourceObserved,
+          target_observed_revision: nextTargetObserved,
         } : {}),
         updated_by: principal.id,
         updated_at: new Date(),
@@ -1288,11 +1368,21 @@ export function createProjectWikiGraphUseCases(db: Db) {
       }
 
       // Cache per-project lookup maps for readable projects referenced by personal experiences
+      // Re-verify shared memory citations through authoritative readSources(currentOnly: true).
       const projectTargetLookup = new Map<bigint, Map<string, { nodeKey: string; title: string; path?: string; sourceKind?: ProjectMaterialSourceKind }>>();
-      const readableProjectIds = [...new Set(activePersonalExps
-        .filter(exp => visibleIds.has(exp.projectId) && exp.projectStatus === 'active')
-        .map(exp => exp.projectId))];
-      for (const pid of readableProjectIds) {
+      const readableProjectCodeById = new Map<bigint, string>();
+      const memorySourcesByProject = new Map<bigint, Set<string>>();
+      for (const exp of activePersonalExps) {
+        if (!visibleIds.has(exp.projectId) || exp.projectStatus !== 'active') continue;
+        readableProjectCodeById.set(exp.projectId, exp.projectCode);
+        const set = memorySourcesByProject.get(exp.projectId) ?? new Set<string>();
+        for (const ev of evByRev.get(exp.revisionId) ?? []) {
+          if (ev.kind === 'memory') set.add(ev.source);
+        }
+        memorySourcesByProject.set(exp.projectId, set);
+      }
+      const personalSourceReader = createMemorySliceUseCases(tx as unknown as Db);
+      for (const [pid, pCode] of readableProjectCodeById.entries()) {
         const { items } = await loadActiveMaterials(tx, pid);
         const lookup = new Map<string, { nodeKey: string; title: string; path?: string; sourceKind?: ProjectMaterialSourceKind }>();
         for (const m of items) {
@@ -1300,24 +1390,25 @@ export function createProjectWikiGraphUseCases(db: Db) {
           lookup.set(m.revisionCode, entry);
           lookup.set(m.objectCode, entry);
         }
-        const sharedRows = await tx.select({
-          source: sql<string>`coalesce(${topicEntries.code}, ${fragments.code})`,
-          state: fragments.state,
-          text: fragments.text,
-        }).from(fragments)
-          .innerJoin(receipts, eq(receipts.id, fragments.receipt_id))
-          .leftJoin(topicEntries, eq(topicEntries.id, fragments.entry_id))
-          .where(and(
-            eq(receipts.project_id, pid),
-            ne(fragments.state, 'preference'),
-            isNull(fragments.withdrawn_at),
-            sql`not exists(select 1 from memory_fragments next where next.supersedes_id = ${fragments.id})`,
-          )).limit(200);
-        for (const row of sharedRows) {
-          lookup.set(row.source, {
-            nodeKey: `decision:${row.source}`,
-            title: `${row.state === 'confirmed' ? '已确认方案' : '讨论记录'} · ${plainText(row.text, 64)}`,
+        const unresolved = [...(memorySourcesByProject.get(pid) ?? [])].filter(src => !lookup.has(src));
+        for (let offset = 0; offset < unresolved.length; offset += 40) {
+          const batch = unresolved.slice(offset, offset + 40);
+          if (!batch.length) continue;
+          const rows = await personalSourceReader.readSources({
+            principalCode: principal.code,
+            projectCode: pCode,
+            scope: 'project',
+            currentOnly: true,
+            sources: batch,
           });
+          for (const row of rows) {
+            if (row.scope === 'project' && (row.state === 'discussed' || row.state === 'confirmed')) {
+              lookup.set(row.source, {
+                nodeKey: `decision:${row.source}`,
+                title: `${row.state === 'confirmed' ? '已确认方案' : '讨论记录'} · ${plainText(row.text, 64)}`,
+              });
+            }
+          }
         }
         projectTargetLookup.set(pid, lookup);
       }
@@ -1503,9 +1594,135 @@ export function createProjectWikiGraphUseCases(db: Db) {
     });
   }
 
+  async function readNodeSource(cmd: Actor & ProjectWikiNodeSourceInput): Promise<ProjectWikiNodeSourceView> {
+    const parsed = ProjectWikiNodeSourceInput.safeParse({ nodeKey: cmd.nodeKey });
+    if (!parsed.success) throw new DomainError('wiki_graph_invalid', parsed.error.issues[0]?.message ?? '节点标识无效');
+
+    return db.transaction(async tx => {
+      const { project, nodeMap } = await buildProjectGraph(tx, { principalCode: cmd.principalCode, projectCode: cmd.projectCode }, 'read');
+      const node = nodeMap.get(parsed.data.nodeKey);
+      if (!node || isStructureNode(node)) {
+        throw new DomainError('wiki_link_endpoint_unavailable', '目标节点在当前项目中不可读取或已失效');
+      }
+      const nestedDb = tx as unknown as Db;
+      const observedAt = new Date().toISOString();
+
+      const boundText = (raw: string) => {
+        const truncated = raw.length > MAX_READBACK_CHARS;
+        const body = truncated ? raw.slice(0, MAX_READBACK_CHARS).replace(/[\uD800-\uDBFF]$/u, '') : raw;
+        return { body, truncated };
+      };
+
+      if (node.kind === 'topic_decision' && node.sourceCitation) {
+        const rows = await createMemorySliceUseCases(nestedDb).readSources({
+          principalCode: cmd.principalCode,
+          projectCode: cmd.projectCode,
+          scope: 'project',
+          currentOnly: true,
+          sources: [node.sourceCitation],
+        });
+        const hit = rows.find(row => row.source === node.sourceCitation);
+        if (!hit) throw new DomainError('wiki_link_endpoint_unavailable', '该共享记忆来源已失效或无权访问');
+        const { body, truncated } = boundText(hit.text);
+        return {
+          nodeKey: node.key,
+          kind: node.kind,
+          title: node.title,
+          state: node.state,
+          sourceCitation: node.sourceCitation,
+          ...(node.revision !== undefined ? { revision: node.revision } : {}),
+          body,
+          ...(node.topicCode ? { topicCode: node.topicCode } : {}),
+          ...(node.requirementCode ? { requirementCode: node.requirementCode } : {}),
+          truncated,
+          observedAt,
+        };
+      }
+
+      if (node.kind === 'project_experience') {
+        const exps = await createMemoryExperienceUseCases(nestedDb).list({
+          principalCode: cmd.principalCode,
+          projectCode: cmd.projectCode,
+          scope: 'project',
+        });
+        const hit = exps.find(item => item.experience === node.code && item.state !== 'withdrawn' && item.evidence.some(ev => ev.outcome === 'support' && !ev.requiresReview));
+        if (!hit) throw new DomainError('wiki_link_endpoint_unavailable', '该经验来源已失效或无权访问');
+        const full = [
+          `适用条件：${hit.conditions.system} (${hit.conditions.version}) — ${hit.conditions.symptom}`,
+          `建议做法：${hit.recommendation}`,
+          ...(hit.observation ? [`实测观察：${hit.observation}`] : []),
+        ].join('\n\n');
+        const { body, truncated } = boundText(full);
+        return {
+          nodeKey: node.key,
+          kind: node.kind,
+          title: node.title,
+          state: node.state,
+          sourceCitation: hit.source,
+          revision: hit.revision,
+          body,
+          evidence: hit.evidence.map(ev => ({ kind: ev.kind, source: ev.source, outcome: ev.outcome, quote: ev.quote })),
+          truncated,
+          observedAt,
+        };
+      }
+
+      if (node.kind === 'project_digest') {
+        const rows = await projectDigestMemoryEvidence(tx, project.id, { sources: [node.code] });
+        const hit = rows[0];
+        if (!hit) throw new DomainError('wiki_link_endpoint_unavailable', '该演进摘要引用的来源已失效或已停用');
+        const { body, truncated } = boundText(hit.data.text);
+        return {
+          nodeKey: node.key,
+          kind: node.kind,
+          title: node.title,
+          state: node.state,
+          sourceCitation: hit.data.source,
+          body,
+          citations: hit.data.citedSources,
+          truncated,
+          observedAt,
+        };
+      }
+
+      // Material nodes: read bounded current revision text directly from PG
+      let raw = node.summary;
+      if (node.kind === 'material_project' && node.sourceCitation) {
+        const [row] = await tx.select({ content: sql<string>`substring(${projectDocRevs.content} from 1 for ${MAX_READBACK_CHARS + 1})` })
+          .from(projectDocRevs).where(eq(projectDocRevs.code, node.sourceCitation)).limit(1);
+        if (row) raw = row.content;
+      } else if (node.kind === 'material_requirement' && node.sourceCitation) {
+        const [row] = await tx.select({ content: sql<string>`substring(${reqDocRevs.content} from 1 for ${MAX_READBACK_CHARS + 1})` })
+          .from(reqDocRevs).where(eq(reqDocRevs.code, node.sourceCitation)).limit(1);
+        if (row) raw = row.content;
+      } else if (node.kind === 'material_architecture' && node.sourceCitation) {
+        const [row] = await tx.select({ content: sql<string>`substring(${archDocRevs.notes_markdown} from 1 for ${MAX_READBACK_CHARS + 1})` })
+          .from(archDocRevs).where(eq(archDocRevs.code, node.sourceCitation)).limit(1);
+        if (row) raw = row.content;
+      } else if (node.kind === 'material_testing' && node.sourceCitation) {
+        const [row] = await tx.select({ content: sql<string>`substring(coalesce(${testAssetRevs.content_json}::jsonb ->> 'content', '') from 1 for ${MAX_READBACK_CHARS + 1})` })
+          .from(testAssetRevs).where(eq(testAssetRevs.code, node.sourceCitation)).limit(1);
+        if (row) raw = row.content;
+      }
+      const { body, truncated } = boundText(raw);
+      return {
+        nodeKey: node.key,
+        kind: node.kind,
+        title: node.title,
+        state: node.state,
+        ...(node.sourceCitation ? { sourceCitation: node.sourceCitation } : {}),
+        ...(node.revision !== undefined ? { revision: node.revision } : {}),
+        body,
+        truncated,
+        observedAt,
+      };
+    });
+  }
+
   return {
     getProjectGraph,
     queryProjectGraph,
+    readNodeSource,
     createLink,
     updateLink,
     deleteLink,

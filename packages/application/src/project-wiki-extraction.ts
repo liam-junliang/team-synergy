@@ -1,6 +1,7 @@
 import type { ExtractedWikiReference, ProjectMaterialSourceKind } from '@team-synergy/contracts';
 
 const MAX_EXTRACTED_LINKS = 100;
+const MAX_EXTRACTED_JSON_BYTES = 56_000;
 const MAX_ANCHOR_CHARS = 120;
 const MAX_EXCERPT_CHARS = 160;
 const PUBLIC_CODE_RE = /^[0-9A-HJKMNP-TV-Z]{20}$/u;
@@ -90,26 +91,58 @@ function decodeSafe(value: string): string {
   try { return decodeURIComponent(value); } catch { return value; }
 }
 
+export interface ExtractedWikiReferencesResult {
+  refs: ExtractedWikiReference[];
+  truncated: boolean;
+}
+
+function fitReferenceBudget(ref: ExtractedWikiReference, remainingBytes: number): { fitted: ExtractedWikiReference; bytes: number } | null {
+  const estimate = (item: ExtractedWikiReference) => Buffer.byteLength(JSON.stringify(item), 'utf8') + 2;
+  let bytes = estimate(ref);
+  if (bytes <= remainingBytes) return { fitted: ref, bytes };
+
+  // Shrink excerpt first so long Chinese lines still preserve link identity + anchor + line number.
+  for (const maxExcerpt of [64, 24, 0]) {
+    const shrunk: ExtractedWikiReference = { ...ref, excerpt: maxExcerpt ? trimBounded(ref.excerpt, maxExcerpt) : '' };
+    bytes = estimate(shrunk);
+    if (bytes <= remainingBytes) return { fitted: shrunk, bytes };
+  }
+  return null;
+}
+
 /**
  * Deterministic Markdown Wiki link & platform reference extractor.
- * Zero LLM / zero vectorization; skips fenced code blocks and bounds output size.
+ * Zero LLM / zero vectorization; skips fenced code blocks and bounds both link count
+ * and UTF-8 JSON byte length to stay strictly under PostgreSQL's 64 KiB cache constraint.
  */
-export function extractMaterialWikiReferences(content: string): ExtractedWikiReference[] {
-  if (!content) return [];
+export function extractMaterialWikiReferencesDetailed(content: string): ExtractedWikiReferencesResult {
+  if (!content) return { refs: [], truncated: false };
   const results: ExtractedWikiReference[] = [];
   const seen = new Set<string>();
   const lines = content.split(/\r?\n/u);
   let fenceMarker: string | null = null;
+  let usedBytes = 2; // '[]'
+  let truncated = false;
 
   const pushRef = (ref: ExtractedWikiReference) => {
-    if (results.length >= MAX_EXTRACTED_LINKS) return;
-    const dedupeKey = `${ref.targetKind}:${ref.materialSourceKind ?? ''}:${ref.target.toLowerCase()}:${(ref.anchor ?? '').toLowerCase()}`;
+    const dedupeKey = `${ref.targetKind}:${ref.materialSourceKind ?? ''}:${ref.routeProjectCode ?? ''}:${ref.target.toLowerCase()}:${(ref.anchor ?? '').toLowerCase()}`;
     if (seen.has(dedupeKey)) return;
+    if (results.length >= MAX_EXTRACTED_LINKS) {
+      truncated = true;
+      return;
+    }
+    const remaining = MAX_EXTRACTED_JSON_BYTES - usedBytes;
+    const fitted = fitReferenceBudget(ref, remaining);
+    if (!fitted) {
+      truncated = true;
+      return;
+    }
     seen.add(dedupeKey);
-    results.push(ref);
+    results.push(fitted.fitted);
+    usedBytes += fitted.bytes;
   };
 
-  for (let i = 0; i < lines.length && results.length < MAX_EXTRACTED_LINKS; i++) {
+  for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i] ?? '';
     const trimmed = rawLine.trimStart();
     const fence = /^(`{3,}|~{3,})/u.exec(trimmed);
@@ -146,5 +179,9 @@ export function extractMaterialWikiReferences(content: string): ExtractedWikiRef
     }
   }
 
-  return results;
+  return { refs: results, truncated };
+}
+
+export function extractMaterialWikiReferences(content: string): ExtractedWikiReference[] {
+  return extractMaterialWikiReferencesDetailed(content).refs;
 }

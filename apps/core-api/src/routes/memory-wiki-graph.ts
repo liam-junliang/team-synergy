@@ -3,6 +3,7 @@ import { createProjectWikiGraphUseCases } from '@team-synergy/application';
 import {
   CreateProjectWikiLinkInput,
   ProjectWikiGraphQueryInput,
+  ProjectWikiNodeSourceInput,
   PublicCodeSchema,
   UpdateProjectWikiLinkInput,
 } from '@team-synergy/contracts';
@@ -50,6 +51,13 @@ export function registerMemoryWikiGraphRoutes(app: FastifyInstance, db: Db) {
       const input = ProjectWikiGraphQueryInput.safeParse(request.body ?? {});
       if (!input.success) throw new DomainError('wiki_graph_invalid', input.error.issues[0]?.message ?? '图谱查询参数无效。');
       return wikiGraph.queryProjectGraph({ ...actor, ...input.data });
+    }));
+
+  app.post(projectBase + '/wiki-graph/read-source', { bodyLimit: 4096, logLevel: 'silent' }, (request: ProjectRequest, reply) =>
+    handleProject(request, reply, actor => {
+      const input = ProjectWikiNodeSourceInput.safeParse(request.body ?? {});
+      if (!input.success) throw new DomainError('wiki_graph_invalid', input.error.issues[0]?.message ?? '节点标识无效。');
+      return wikiGraph.readNodeSource({ ...actor, ...input.data });
     }));
 
   app.post(projectBase + '/wiki-links', { bodyLimit: 8192, logLevel: 'silent' }, (request: ProjectRequest, reply) =>

@@ -97,6 +97,13 @@ export interface ProjectWikiNode {
   outDegree: number;
 }
 
+export interface ProjectWikiEdgeReference {
+  anchor?: string;
+  line?: number;
+  excerpt?: string;
+  targetObservedRevision?: number;
+}
+
 export interface ProjectWikiEdge {
   id: string;
   linkCode?: string;
@@ -107,6 +114,7 @@ export interface ProjectWikiEdge {
   anchor?: string;
   line?: number;
   excerpt?: string;
+  references?: ProjectWikiEdgeReference[];
   note?: string;
   sourceObservedRevision?: number;
   targetObservedRevision?: number;
@@ -161,6 +169,8 @@ export const UpdateProjectWikiLinkInput = z.object({
   relationType: ManualWikiLinkRelationTypeSchema.optional(),
   note: z.string().trim().max(500).nullable().optional(),
   verifyRevisions: z.boolean().optional(),
+  expectedSourceRevision: z.number().int().positive().optional(),
+  expectedTargetRevision: z.number().int().positive().optional(),
 }).strict().refine(
   value => value.relationType !== undefined || value.note !== undefined || value.verifyRevisions === true,
   '请提供需要更新的关联类型、备注或版本核对确认',
@@ -287,6 +297,27 @@ export interface PersonalWikiGraphView {
     personalExperiences: number;
     projects: number;
   };
+  truncated: boolean;
+  observedAt: string;
+}
+
+export const ProjectWikiNodeSourceInput = z.object({
+  nodeKey: safeNodeKey,
+}).strict();
+export type ProjectWikiNodeSourceInput = z.infer<typeof ProjectWikiNodeSourceInput>;
+
+export interface ProjectWikiNodeSourceView {
+  nodeKey: string;
+  kind: ProjectWikiNodeKind;
+  title: string;
+  state: ProjectWikiNode['state'];
+  sourceCitation?: string;
+  revision?: number;
+  body: string;
+  citations?: string[];
+  evidence?: Array<{ kind: string; source: string; outcome: string; quote: string }>;
+  topicCode?: string;
+  requirementCode?: string;
   truncated: boolean;
   observedAt: string;
 }

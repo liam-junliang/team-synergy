@@ -7,6 +7,8 @@ import {
   deleteProjectWikiLink,
   getProjectWikiGraph,
   projectWikiGraphKey,
+  projectWikiNodeSourceKey,
+  readProjectWikiNodeSource,
   updateProjectWikiLink,
   type ManualWikiLinkEndpointKind,
   type ManualWikiLinkRelationType,
@@ -167,21 +169,30 @@ export function WikiKnowledgeGraph({
   const [editingLinkCode, setEditingLinkCode] = useState<string | null>(null);
   const [editLinkNote, setEditLinkNote] = useState('');
   const [copiedCitation, setCopiedCitation] = useState(false);
+  const [showOriginalReadback, setShowOriginalReadback] = useState(false);
 
   const graph = graphQuery.data?.projectCode === projectCode ? graphQuery.data : undefined;
 
   useEffect(() => {
-    setSelectedKey(initialNodeKey);
     setDragOverrides({});
     setViewport({ x: 0, y: 0, scale: 1 });
     setAddingLink(false);
     setEditingLinkCode(null);
-  }, [projectCode, initialNodeKey]);
+    setShowOriginalReadback(false);
+  }, [projectCode]);
+
+  useEffect(() => {
+    setSelectedKey(initialNodeKey);
+    setAddingLink(false);
+    setEditingLinkCode(null);
+    setShowOriginalReadback(false);
+  }, [initialNodeKey]);
 
   const selectNode = (key: string | undefined) => {
     setSelectedKey(key);
     setAddingLink(false);
     setEditingLinkCode(null);
+    setShowOriginalReadback(false);
     if (!key) setFocusMode('all');
     onSelectNodeKey?.(key);
   };
@@ -270,16 +281,38 @@ export function WikiKnowledgeGraph({
   });
 
   const updateLinkMutation = useMutation({
-    mutationFn: ({ linkCode, note, verifyRevisions }: { linkCode: string; note?: string | null; verifyRevisions?: boolean }) =>
+    mutationFn: ({
+      linkCode,
+      note,
+      verifyRevisions,
+      expectedSourceRevision,
+      expectedTargetRevision,
+    }: {
+      linkCode: string;
+      note?: string | null;
+      verifyRevisions?: boolean;
+      expectedSourceRevision?: number;
+      expectedTargetRevision?: number;
+    }) =>
       updateProjectWikiLink(projectCode, linkCode, {
         ...(note !== undefined ? { note } : {}),
         ...(verifyRevisions ? { verifyRevisions: true } : {}),
+        ...(expectedSourceRevision !== undefined ? { expectedSourceRevision } : {}),
+        ...(expectedTargetRevision !== undefined ? { expectedTargetRevision } : {}),
       }),
     onSuccess: () => {
       setEditingLinkCode(null);
       setEditLinkNote('');
       invalidateGraph();
     },
+  });
+
+  const readbackQuery = useQuery({
+    queryKey: projectWikiNodeSourceKey(ownerCode, projectCode, selectedKey ?? ''),
+    queryFn: () => readProjectWikiNodeSource(projectCode, selectedKey ?? ''),
+    enabled: Boolean(projectCode && selectedKey && showOriginalReadback),
+    staleTime: 0,
+    retry: false,
   });
 
   const deleteLinkMutation = useMutation({
@@ -764,6 +797,13 @@ export function WikiKnowledgeGraph({
                     {t('打开原资料')}
                   </a>
                 )}
+                {!isStructureNodeKind(selectedNode.kind) && (
+                  <button
+                    type="button"
+                    onClick={() => setShowOriginalReadback(open => !open)}
+                    className="ui-button ui-button-secondary ui-button-compact"
+                  >{t(showOriginalReadback ? '收起原件内容' : '回读原件内容')}</button>
+                )}
                 {selectedNode.kind === 'project_experience' && onOpenExperiences && (
                   <button type="button" onClick={onOpenExperiences} className="ui-button ui-button-secondary ui-button-compact">
                     {t('在经验库查看')}
@@ -777,6 +817,58 @@ export function WikiKnowledgeGraph({
                   >{t(addingLink ? '取消添加关联' : '+ 添加人工关联')}</button>
                 )}
               </div>
+
+              {showOriginalReadback && !isStructureNodeKind(selectedNode.kind) && (
+                <section aria-label={t('回读原件内容')} className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs">
+                  {readbackQuery.isPending ? (
+                    <p role="status" className="text-slate-500">{t('正在按当前权限回读原件…')}</p>
+                  ) : readbackQuery.error || !readbackQuery.data ? (
+                    <p role="alert" className="text-rose-700">{t('该原件当前不可读取或已失效，请刷新图谱。')}</p>
+                  ) : (
+                    <>
+                      <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-sans text-xs leading-5 text-slate-800">
+                        {readbackQuery.data.body}
+                      </pre>
+                      {readbackQuery.data.truncated && (
+                        <p className="text-[11px] text-amber-800">{t('原件正文过长，仅展示前 8,000 字。')}</p>
+                      )}
+                      {readbackQuery.data.citations && readbackQuery.data.citations.length > 0 && (
+                        <div className="space-y-1 border-t border-slate-200 pt-2">
+                          <p className="font-semibold text-slate-700">{t('引用的项目来源')}</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {readbackQuery.data.citations.map(code => {
+                              const match = graph.nodes.find(n => n.sourceCitation === code || n.code === code);
+                              return match ? (
+                                <button
+                                  key={code}
+                                  type="button"
+                                  onClick={() => focusOnNode(match.key)}
+                                  className="rounded bg-white px-2 py-0.5 font-mono text-[11px] text-cyan-800 ring-1 ring-slate-200 hover:bg-cyan-50"
+                                >{match.title}</button>
+                              ) : (
+                                <code key={code} className="rounded bg-white px-1.5 py-0.5 text-[11px] text-slate-600 ring-1 ring-slate-200">{code}</code>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                      {readbackQuery.data.evidence && readbackQuery.data.evidence.length > 0 && (
+                        <div className="space-y-1 border-t border-slate-200 pt-2">
+                          <p className="font-semibold text-slate-700">{t('实测证据记录')}</p>
+                          <ul className="space-y-1">
+                            {readbackQuery.data.evidence.map((ev, idx) => (
+                              <li key={`${ev.source}-${idx}`} className="rounded bg-white p-2 text-[11px] ring-1 ring-slate-200">
+                                <span className="font-mono text-slate-500">{ev.source}</span> · <span>{ev.outcome}</span>
+                                {ev.quote && <p className="mt-1 text-slate-700">{ev.quote}</p>}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
+              )}
 
               {/* Manual link editor form */}
               {addingLink && graph.canWrite && isLinkableEndpointKind(selectedNode.kind) && (
@@ -858,7 +950,15 @@ export function WikiKnowledgeGraph({
                 onChangeEditNote={setEditLinkNote}
                 onCancelEdit={() => setEditingLinkCode(null)}
                 onSaveEdit={code => updateLinkMutation.mutate({ linkCode: code, note: editLinkNote.trim() || null })}
-                onVerifyDrift={code => updateLinkMutation.mutate({ linkCode: code, verifyRevisions: true })}
+                onVerifyDrift={edge => {
+                  if (!edge.linkCode) return;
+                  updateLinkMutation.mutate({
+                    linkCode: edge.linkCode,
+                    verifyRevisions: true,
+                    ...(edge.sourceCurrentRevision !== undefined ? { expectedSourceRevision: edge.sourceCurrentRevision } : {}),
+                    ...(edge.targetCurrentRevision !== undefined ? { expectedTargetRevision: edge.targetCurrentRevision } : {}),
+                  });
+                }}
                 onDeleteLink={code => deleteLinkMutation.mutate(code)}
                 busy={updateLinkMutation.isPending || deleteLinkMutation.isPending}
               />
@@ -878,7 +978,15 @@ export function WikiKnowledgeGraph({
                 onChangeEditNote={setEditLinkNote}
                 onCancelEdit={() => setEditingLinkCode(null)}
                 onSaveEdit={code => updateLinkMutation.mutate({ linkCode: code, note: editLinkNote.trim() || null })}
-                onVerifyDrift={code => updateLinkMutation.mutate({ linkCode: code, verifyRevisions: true })}
+                onVerifyDrift={edge => {
+                  if (!edge.linkCode) return;
+                  updateLinkMutation.mutate({
+                    linkCode: edge.linkCode,
+                    verifyRevisions: true,
+                    ...(edge.sourceCurrentRevision !== undefined ? { expectedSourceRevision: edge.sourceCurrentRevision } : {}),
+                    ...(edge.targetCurrentRevision !== undefined ? { expectedTargetRevision: edge.targetCurrentRevision } : {}),
+                  });
+                }}
                 onDeleteLink={code => deleteLinkMutation.mutate(code)}
                 busy={updateLinkMutation.isPending || deleteLinkMutation.isPending}
               />
@@ -925,7 +1033,7 @@ function EdgeListSection({
   onChangeEditNote: (note: string) => void;
   onCancelEdit: () => void;
   onSaveEdit: (code: string) => void;
-  onVerifyDrift: (code: string) => void;
+  onVerifyDrift: (edge: ProjectWikiEdge) => void;
   onDeleteLink: (code: string) => void;
   busy: boolean;
 }) {
@@ -972,6 +1080,25 @@ function EdgeListSection({
                 {edge.excerpt && (
                   <p className="mt-1.5 border-l-2 border-slate-200 pl-2 text-[11px] text-slate-600">{edge.excerpt}</p>
                 )}
+                {edge.references && edge.references.length > 1 && (
+                  <details className="mt-1.5 text-[11px] text-slate-600">
+                    <summary className="cursor-pointer font-medium text-slate-700">
+                      {t('多处引用明细 ({count})', { count: edge.references.length })}
+                    </summary>
+                    <ul className="mt-1 space-y-1 pl-2">
+                      {edge.references.map((ref, idx) => (
+                        <li key={`${edge.id}:ref:${idx}`} className="border-l-2 border-slate-200 pl-2">
+                          <span>
+                            {ref.line !== undefined ? `L${ref.line}` : ''}
+                            {ref.anchor ? ` #${ref.anchor}` : ''}
+                            {ref.targetObservedRevision !== undefined ? ` (r${ref.targetObservedRevision})` : ''}
+                          </span>
+                          {ref.excerpt && <p className="text-slate-500">{ref.excerpt}</p>}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
                 {edge.note && !isEditing && (
                   <p className="mt-1.5 text-[11px] text-slate-700">{edge.note}</p>
                 )}
@@ -989,7 +1116,7 @@ function EdgeListSection({
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => onVerifyDrift(manualLinkCode)}
+                        onClick={() => onVerifyDrift(edge)}
                         className="font-semibold underline"
                       >{t('确认已核对')}</button>
                     )}

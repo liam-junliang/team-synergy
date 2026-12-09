@@ -10,6 +10,7 @@ import { ProjectMemorySummary } from './ProjectMemoryPanel';
 import { getMemoryCenter, memoryCenterKey, type MemoryCenterView } from './memoryCenterApi';
 import { setExperienceRecall, type ProjectMemoryManagementView } from './memoryManagementApi';
 import { agentWorkspacePath, requirementWorkspacePath } from './workspaceRouting';
+import { registerWorkspaceNavigationGuard } from './workspaceNavigation';
 
 export type MemoryCenterTab = 'overview' | 'projects' | 'personal' | 'experiences' | 'processing';
 const tabs: Array<{ id: MemoryCenterTab; label: string }> = [
@@ -145,8 +146,12 @@ export function MemoryCenterWorkbench({
       event.preventDefault();
       event.returnValue = '';
     };
+    const unregister = registerWorkspaceNavigationGuard(() => window.confirm(t('当前个人记忆草稿尚未保存，确定要离开吗？')));
     window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      unregister();
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
   }, [privateBusy]);
 
   const query = useQuery({ queryKey: memoryCenterKey(ownerCode), queryFn: () => getMemoryCenter(), retry: false, refetchInterval: 10000 });
