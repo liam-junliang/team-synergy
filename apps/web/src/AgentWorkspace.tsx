@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { fetchEnvelope, listProjects, listTeams, type AuthUser, type ProjectSummary } from './api';
-import { agentWorkspacePath, personalMemoryWorkspacePath, pluginWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { agentMemoryWorkspacePath, agentWorkspacePath, personalMemoryWorkspacePath, pluginWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 import { navigateWorkspace } from './workspaceNavigation';
 import { t } from './i18n';
 import { useLocale } from './useLocale';
@@ -14,6 +14,7 @@ import { clientConnectionUrls, cliLoginCommand, getPlatformClientConfig, PLATFOR
 import { RemoteMcpConnectionGuide } from './RemoteMcpConnectionGuide';
 import { McpConsentWorkspace } from './McpConsentWorkspace';
 import { PluginWorkbench } from './PluginWorkbench';
+import { MemoryCenterWorkbench } from './MemoryCenterWorkbench';
 
 export function AgentConnectionWorkspace({ user, project, projects }: { user: AuthUser; project?: ProjectSummary; projects?: ProjectSummary[] }) {
   const [mode, setMode] = useState<'remote' | 'local'>(() => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('setup') === 'capture' ? 'local' : 'remote');
@@ -169,6 +170,20 @@ export function AgentWorkspace({ route, user, guideProject }: { route: Workspace
           onOpenProjectDraft={({ code, revision }) => navigateWorkspace(pluginWorkspacePath(route, { view: 'project', code, revision }))} />
       </section>
     </main>;
+  }
+  if (route.agentTab === 'memory') {
+    return <MemoryCenterWorkbench
+      key={user.code}
+      ownerCode={user.code}
+      initialProject={route.projectCode}
+      initialTab={route.memoryView ?? (route.projectCode ? 'projects' : 'overview')}
+      initialNodeKey={route.memoryNode}
+      embeddedInAgent
+      onRouteChange={next => navigateWorkspace(agentMemoryWorkspacePath(
+        { projectCode: next.projectCode, teamCode: route.teamCode, agentReturnPath: route.agentReturnPath },
+        { view: next.tab, node: next.nodeKey },
+      ))}
+    />;
   }
   return <AgentLibraryWorkspace route={route} user={user} />;
 }

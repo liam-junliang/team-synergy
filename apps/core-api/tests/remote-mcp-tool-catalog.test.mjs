@@ -18,9 +18,9 @@ const registry = (options, captureEnabled = false, requireTurn = false) =>
   remoteMcpTools(db, { ...grant, ...options }, unavailable, origin, undefined, captureEnabled, undefined, requireTurn);
 const grouped = AgentToolModuleSchema.options;
 const readTurnTools = ['search_memory', 'read_memory_brief', 'read_memory_sources', 'read_project_material',
-  'recall_experiences', 'propose_experience', 'record_experience_outcome', 'finish_memory_read'];
+  'query_project_wiki_graph', 'recall_experiences', 'propose_experience', 'record_experience_outcome', 'finish_memory_read'];
 
-test('all eight remote turn tools advertise flat options and the nested compatibility form', () => {
+test('all nine remote turn tools advertise flat options and the nested compatibility form', () => {
   const tools = registry({ allowProjectExperienceWrite: true }, true);
   for (const name of readTurnTools) {
     const tool = tools.find(item => item.name === name);

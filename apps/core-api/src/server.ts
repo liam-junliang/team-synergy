@@ -16,6 +16,7 @@ import { registerDefectRoutes } from './routes/defects.js';
 import { registerUserRoutes } from './routes/users.js';
 import { registerRequirementRoutes } from './routes/requirements.js';
 import { registerMemoryCenterRoutes, registerMemoryRoutes } from './routes/memory.js';
+import { registerMemoryWikiGraphRoutes } from './routes/memory-wiki-graph.js';
 import { registerPersonalMemoryRoutes } from './routes/personal-memory.js';
 import { processNextMemoryCapture } from './memory-capture-queue.js';
 import { registerMemoryManagementRoutes } from './routes/memory-management.js';
@@ -240,6 +241,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   registerRequirementRoutes(app, db);
   registerMemoryManagementRoutes(app, db, memoryEngines);
   registerMemoryCenterRoutes(app, db, memoryEngines);
+  registerMemoryWikiGraphRoutes(app, db);
   // The owner can manage durable personal records while capture is paused.
   registerPersonalMemoryRoutes(app, db);
   // Native materials are automatically catalogued even without capture or an

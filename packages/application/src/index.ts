@@ -83,3 +83,5 @@ export { reconcileProjectMaterialIndexes } from './project-material-index.js';
 export { createProjectMaterialQueryUseCases } from './project-material-query.js';
 export { loadProjectMaterialCatalog, listCurrentProjectMaterialCandidates, type ProjectMaterialCandidate, type ProjectMaterialBodyLocator } from './project-material-catalog.js';
 export { readCurrentProjectMaterialCandidate, resolveCurrentProjectMaterialSource } from './project-material-body.js';
+export { extractMaterialWikiReferences, extractMaterialWikiReferencesDetailed } from './project-wiki-extraction.js';
+export { createProjectWikiGraphUseCases } from './project-wiki-graph.js';

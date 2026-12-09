@@ -14,7 +14,7 @@ type Print = (result: { ok: true; data: unknown }) => void;
 function localToolModule(name: string): AgentToolModule {
   if (name.includes('memory') || name.includes('memories') || name.includes('experience')) return 'memory';
   if (name.includes('skill')) return 'skills';
-  if (name.includes('material')) return 'materials';
+  if (name.includes('material') || name.includes('wiki_graph')) return 'materials';
   if (name.includes('code_')) return 'code';
   return 'projects';
 }
@@ -131,4 +131,24 @@ export function registerProjectMaterialCommands(docs: Command, print: Print) {
     .option('--limit <count>', '最多16000字符', Number).option('--start-line <count>', '起始行', Number)
     .option('--end-line <count>', '结束行', Number)
     .action((path, opts) => { const { project, ...input } = opts; return call('read_project_material', { ...input, path }, print, { requireMemoryTurn: false }, project); });
+  docs.command('graph').description('查询项目资料与共享记忆的 Wiki 关联知识图谱（1~2 跳正反向关联）')
+    .option('--project <code>', '明确项目编号，不要求本机绑定')
+    .option('--path <virtualPath>', '资料虚拟路径，例如 requirement/<20位编码>.md')
+    .option('--source <citation>', '20 位资料修订或记忆来源编码')
+    .option('--node <nodeKey>', '图谱节点键，例如 material:architecture:<编码>')
+    .option('--query <text>', '关键词定位锚点节点')
+    .option('--hops <count>', '遍历跳数 1 或 2', Number)
+    .option('--direction <dir>', 'out / in / both')
+    .option('--include-hierarchy', '包含目录/模块树骨架归属边')
+    .option('--limit <count>', '最多 60 个邻居节点', Number)
+    .action(opts => {
+      const { project, source, node, includeHierarchy, ...rest } = opts;
+      const input = {
+        ...rest,
+        ...(source ? { sourceCitation: source } : {}),
+        ...(node ? { nodeKey: node } : {}),
+        ...(includeHierarchy ? { includeHierarchy: true } : {}),
+      };
+      return call('query_project_wiki_graph', input, print, { requireMemoryTurn: false }, project);
+    });
 }

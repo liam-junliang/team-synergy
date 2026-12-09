@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { PublicCodeSchema } from './schemas.js';
 import { ExperienceSearchInput } from './memory-experiences.js';
+import { ProjectWikiGraphQueryBase } from './wiki-graph.js';
 
 const hostKey = z.string().regex(/^[a-zA-Z0-9._:-]{1,160}$/);
 export const MemoryBindingQuery = z.object({
@@ -157,11 +158,14 @@ export const MemoryReadTurnAction = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('material'), source: PublicCodeSchema,
     offset: z.number().int().nonnegative().max(100000000).optional(),
     limit: z.number().int().min(2).max(16000).optional() }).strict(),
+  z.object({ kind: z.literal('wiki_graph'), ...ProjectWikiGraphQueryBase.shape }).strict(),
   z.object({ kind: z.literal('finish'), reason: z.enum(['sufficient', 'clarify']) }).strict(),
 ]);
 export const MemoryReadTurnInput = MemoryReadTurnOptions.extend({ action: MemoryReadTurnAction })
   .refine(({ action }) => action.kind !== 'search' || !action.dateFrom || !action.dateTo ||
     Date.parse(action.dateFrom) <= Date.parse(action.dateTo), '起始时间不能晚于结束时间')
+  .refine(({ action }) => action.kind !== 'wiki_graph' || Boolean(action.path || action.sourceCitation || action.nodeKey || action.query),
+    '请提供 path、sourceCitation、nodeKey 或 query 之一以定位图谱锚点')
   .refine(({ receipt, action }) => action.kind !== 'finish' || Boolean(receipt), '结束轮次需要上一轮回执');
 export type MemoryReadTurnInputType = z.infer<typeof MemoryReadTurnInput>;
 export type MemoryReadTurnActionType = z.infer<typeof MemoryReadTurnAction>;

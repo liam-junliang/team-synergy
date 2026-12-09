@@ -3,7 +3,7 @@ import { DomainError } from '@team-synergy/domain';
 import { CodeGraphQuerySchema, CodeHostedAnalysisRequestSchema, PersonalMemoryEditInput, PersonalMemoryWithdrawInput, isIntakeSourcePath,
   ExperienceOutcomeInput, ExperienceProposeInput, ExperienceSearchInput, MemoryReadTurnToolOptions, normalizeMemoryReadTurnToolInput,
   ProjectMaterialListInput, ProjectMaterialGlobInput, ProjectMaterialGrepInput, ProjectMaterialReadInput,
-  PublicCodeSchema } from '@team-synergy/contracts';
+  ProjectWikiGraphQueryInput, PublicCodeSchema } from '@team-synergy/contracts';
 import { valueOf, type MemoryContext } from './memory.js';
 import { editPersonalMemory, readPersonalMemory, withdrawPersonalMemory } from './memory-personal.js';
 import { queryLocalCodeRun } from './code-understanding.js';
@@ -135,6 +135,8 @@ const catalog = [
     (context, args) => material(context, 'grep', args)),
   capability('read_project_material', '按三种定位方式之一读取：sourceCitation；目录返回的 path；同时提供 sourceKind 和 objectCode。不要只传 objectCode，也不要混传多种定位方式。优先沿用目录或 grep 返回的 sourceCitation，引用该修订编码而非管理编码。支持历史修订、字符/行范围；检查 current/version，历史内容不能作为当前共识。已有足够检索片段时无需补读，默认不读全文。', ProjectMaterialReadInput,
     (context, args) => material(context, 'read', args)),
+  capability('query_project_wiki_graph', '查询项目资料与共享记忆的 PG 原生 Wiki 关联知识图谱（1~2 跳正向引用、反向链接 Backlinks、业务证据链与人工关联边），零向量化开销。可按 path、sourceCitation、nodeKey 或 query 定位锚点；默认 includeHierarchy=false 只返回高价值逻辑引用与证据边。发现相关资料后按 sourceCitation 调用 read_project_material 读取正文。资料关联不代表方案已确认或已落实。', ProjectWikiGraphQueryInput,
+    (context, args) => context.client.request('POST', context.route + '/wiki-graph/query', args).then(valueOf)),
   capability('read_code_catalog', '查看当前项目已授权的仓库、分析运行和已选代码视图。代码图是固定版本的分析资料，不能代替当前源码或实际运行验证。', z.object({}).strict(),
     context => context.client.request('GET', codeBase(context) + '/context').then(valueOf)),
   capability('request_code_analysis', '请求服务器对已登记仓库的唯一主分支进行 UA/CodeGraph 分析；不读取成员本地文件。repository_codes 省略时更新所有仓库，重试须复用 idempotency_key。返回作业并用 get_code_analysis_status 查询；发布结果仍不等于实际部署验证。权限由平台 API 校验。', CodeHostedAnalysisRequestSchema,

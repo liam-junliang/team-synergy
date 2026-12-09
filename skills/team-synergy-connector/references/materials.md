@@ -31,3 +31,13 @@
 ```json
 {"projectCode":"00000000000000000001","sourceCitation":"00000000000000000002","startLine":20,"endLine":35}
 ```
+
+## `query_project_wiki_graph`
+
+查询当前项目资料与共享记忆的 PG 原生 Wiki 关联知识图谱（1~2 跳正向引用、反向链接 Backlinks、业务证据链与人工标注关联边），不依赖向量检索。`path`、`sourceCitation`、`nodeKey` 或 `query` 至少提供一项作为锚点；可选 `hops`（1 或 2，默认 1）、`direction`（`out` / `in` / `both`，默认 `both`）、`includeHierarchy`（默认 `false`，仅遍历横向逻辑边）、`relationTypes` 和 `limit`（1 至 60，默认 25）。
+
+返回按当前项目权限与有效修订实时裁剪后的 `seeds`、`neighbors` 与 `edges`。发现关联资料后，按其 `sourceCitation` 调用 `read_project_material` 读取正文；图谱关联不代表方案已确认或已实施。
+
+```json
+{"projectCode":"00000000000000000001","path":"requirement/00000000000000000002.md","hops":1,"direction":"both"}
+```

@@ -3,8 +3,9 @@ export type ProjectSection = (typeof PROJECT_SECTIONS)[number];
 export type WorkspaceView = 'teams' | 'account' | 'personal-memory' | 'agent' | 'admin' | ProjectSection;
 export type AdminSection = 'teams' | 'users' | 'settings' | 'plugins';
 export type PluginWorkspaceView = 'market' | 'my' | 'project';
+export type AgentMemoryView = 'overview' | 'projects' | 'personal' | 'experiences' | 'processing';
 export type ProjectWorkspaceTab = 'overview' | 'structure' | 'architecture' | 'intake';
-export const AGENT_WORKSPACE_TABS = ['connect', 'guide', 'skills', 'plugins'] as const;
+export const AGENT_WORKSPACE_TABS = ['connect', 'guide', 'skills', 'plugins', 'memory'] as const;
 export const MCP_CONSENT_PATH = '/agent/connect/authorize';
 type AgentWorkspaceTab = (typeof AGENT_WORKSPACE_TABS)[number];
 
@@ -36,6 +37,8 @@ export interface WorkspaceRoute {
   pluginRevision?: number;
   pluginSkillCode?: string;
   skillCode?: string;
+  memoryView?: AgentMemoryView;
+  memoryNode?: string;
   personalMemoryProject?: string;
   understandingRepository?: string;
   understandingRun?: string;
@@ -80,6 +83,14 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
     if (route.agentTab === 'skills') {
       const code = params.get('skill');
       if (code && /^[A-Za-z0-9_-]{1,80}$/.test(code)) route.skillCode = code;
+    }
+    if (route.agentTab === 'memory') {
+      const view = params.get('memory_view') ?? params.get('view');
+      if (view === 'overview' || view === 'projects' || view === 'personal' || view === 'experiences' || view === 'processing') {
+        route.memoryView = view;
+      }
+      const node = params.get('node');
+      if (node && /^[A-Za-z0-9:_-]{3,80}$/u.test(node)) route.memoryNode = node;
     }
     return route;
   }
@@ -200,6 +211,17 @@ export function pluginWorkspacePath(
   if (selection.skillCode) values.set('skill', selection.skillCode);
   if (selection.code) values.set('plugin', selection.code);
   if (selection.code && selection.revision) values.set('revision', String(selection.revision));
+  return values.size ? url + (url.includes('?') ? '&' : '?') + values.toString() : url;
+}
+
+export function agentMemoryWorkspacePath(
+  context: { projectCode?: string; teamCode?: string; agentReturnPath?: string } = {},
+  selection: { view?: AgentMemoryView; node?: string } = {},
+): string {
+  const url = agentWorkspacePath('memory', context);
+  const values = new URLSearchParams();
+  if (selection.view) values.set('memory_view', selection.view);
+  if (selection.node) values.set('node', selection.node);
   return values.size ? url + (url.includes('?') ? '&' : '?') + values.toString() : url;
 }
 

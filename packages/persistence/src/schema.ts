@@ -1970,6 +1970,65 @@ export const memoryExperienceEvents = pgTable('memory_experience_events', {
   index('idx_memory_experience_events_revision').on(t.revision_id),
 ]);
 
+/** Deterministic per-revision Wiki link extraction cache; PG-first, zero external engine dependency. */
+export const projectMaterialWikiExtractions = pgTable('project_material_wiki_extractions', {
+  id: identityId(),
+  project_id: bigint('project_id', { mode: 'bigint' }).notNull().references(() => projects.id),
+  source_kind: text('source_kind', { enum: ['project', 'requirement', 'architecture', 'testing'] }).notNull(),
+  object_code: varchar('object_code', { length: 20 }).notNull(),
+  revision: integer('revision').notNull(),
+  revision_code: varchar('revision_code', { length: 20 }).notNull(),
+  links_json: jsonb('links_json').$type<Array<{
+    targetKind: 'path' | 'code' | 'title' | 'route';
+    materialSourceKind?: 'project' | 'requirement' | 'architecture' | 'testing';
+    routeProjectCode?: string;
+    target: string;
+    anchor?: string;
+    line: number;
+    excerpt: string;
+    truncated?: boolean;
+  }>>().notNull().default([]),
+  extracted_at: timestamp('extracted_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  uniqueIndex('uq_project_material_wiki_extractions_revision').on(t.project_id, t.source_kind, t.revision_code),
+  index('idx_project_material_wiki_extractions_project').on(t.project_id, t.source_kind, t.object_code),
+  check('ck_project_material_wiki_extractions_kind', sql`${t.source_kind} IN ('project', 'requirement', 'architecture', 'testing')`),
+  check('ck_project_material_wiki_extractions_codes', sql`${t.object_code} ~ '^[0-9A-HJKMNP-TV-Z]{20}$' AND ${t.revision_code} ~ '^[0-9A-HJKMNP-TV-Z]{20}$'`),
+  check('ck_project_material_wiki_extractions_revision', sql`${t.revision} > 0`),
+  check('ck_project_material_wiki_extractions_links', sql`jsonb_typeof(${t.links_json}) = 'array' AND octet_length(${t.links_json}::text) <= 65536`),
+]);
+
+/** Member-curated typed Wiki knowledge links bound to stable object codes (survive revisions). */
+export const projectWikiLinks = pgTable('project_wiki_links', {
+  id: identityId(),
+  code: publicCode(),
+  project_id: bigint('project_id', { mode: 'bigint' }).notNull().references(() => projects.id),
+  source_kind: text('source_kind', { enum: ['material_project', 'material_requirement', 'material_architecture', 'material_testing', 'topic_decision', 'project_experience', 'project_digest'] }).notNull(),
+  source_code: varchar('source_code', { length: 20 }).notNull(),
+  target_kind: text('target_kind', { enum: ['material_project', 'material_requirement', 'material_architecture', 'material_testing', 'topic_decision', 'project_experience', 'project_digest'] }).notNull(),
+  target_code: varchar('target_code', { length: 20 }).notNull(),
+  relation_type: text('relation_type', { enum: ['depends_on', 'relates_to', 'elaborates', 'verifies', 'contradicts', 'supersedes'] }).notNull(),
+  note: text('note'),
+  source_observed_revision: integer('source_observed_revision'),
+  target_observed_revision: integer('target_observed_revision'),
+  created_by: bigint('created_by', { mode: 'bigint' }).notNull().references(() => users.id),
+  updated_by: bigint('updated_by', { mode: 'bigint' }).notNull().references(() => users.id),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  archived_at: timestamp('archived_at', { withTimezone: true }),
+}, t => [
+  ...codeConstraints('project_wiki_links', t),
+  uniqueIndex('uq_project_wiki_links_active').on(t.project_id, t.source_kind, t.source_code, t.target_kind, t.target_code, t.relation_type).where(sql`${t.archived_at} IS NULL`),
+  index('idx_project_wiki_links_project_active').on(t.project_id, t.id).where(sql`${t.archived_at} IS NULL`),
+  check('ck_project_wiki_links_source_kind', sql`${t.source_kind} IN ('material_project', 'material_requirement', 'material_architecture', 'material_testing', 'topic_decision', 'project_experience', 'project_digest')`),
+  check('ck_project_wiki_links_target_kind', sql`${t.target_kind} IN ('material_project', 'material_requirement', 'material_architecture', 'material_testing', 'topic_decision', 'project_experience', 'project_digest')`),
+  check('ck_project_wiki_links_codes', sql`${t.source_code} ~ '^[0-9A-HJKMNP-TV-Z]{20}$' AND ${t.target_code} ~ '^[0-9A-HJKMNP-TV-Z]{20}$'`),
+  check('ck_project_wiki_links_no_self_loop', sql`NOT (${t.source_kind} = ${t.target_kind} AND ${t.source_code} = ${t.target_code})`),
+  check('ck_project_wiki_links_relation', sql`${t.relation_type} IN ('depends_on', 'relates_to', 'elaborates', 'verifies', 'contradicts', 'supersedes')`),
+  check('ck_project_wiki_links_note', sql`${t.note} IS NULL OR char_length(${t.note}) <= 500`),
+  check('ck_project_wiki_links_revisions', sql`(${t.source_observed_revision} IS NULL OR ${t.source_observed_revision} > 0) AND (${t.target_observed_revision} IS NULL OR ${t.target_observed_revision} > 0)`),
+]);
+
 const pluginBytes = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => 'bytea' });
 
 export const agentPlugins = pgTable('agent_plugins', {

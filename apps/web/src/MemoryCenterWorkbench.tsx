@@ -1,13 +1,16 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { t, formatDateTime } from './i18n';
 import { useLocale } from './useLocale';
 import { PersonalMemoryWorkbench } from './PersonalMemoryWorkbench';
+import { PersonalMemoryGraph } from './PersonalMemoryGraph';
+import { WikiKnowledgeGraph } from './WikiKnowledgeGraph';
 import { ExperienceWorkbench } from './ExperienceWorkbench';
 import { ProjectMemorySummary } from './ProjectMemoryPanel';
 import { getMemoryCenter, memoryCenterKey, type MemoryCenterView } from './memoryCenterApi';
 import { setExperienceRecall, type ProjectMemoryManagementView } from './memoryManagementApi';
 import { agentWorkspacePath, requirementWorkspacePath } from './workspaceRouting';
+import { registerWorkspaceNavigationGuard } from './workspaceNavigation';
 
 export type MemoryCenterTab = 'overview' | 'projects' | 'personal' | 'experiences' | 'processing';
 const tabs: Array<{ id: MemoryCenterTab; label: string }> = [
@@ -97,36 +100,131 @@ export function ExperienceRecallPolicy({ ownerCode, policy }: { ownerCode: strin
   </section>;
 }
 
-export function MemoryCenterWorkbench({ ownerCode, initialProject }: { ownerCode: string; initialProject?: string }) {
+export function MemoryCenterWorkbench({
+  ownerCode,
+  initialProject,
+  initialTab,
+  initialNodeKey,
+  embeddedInAgent = false,
+  onRouteChange,
+}: {
+  ownerCode: string;
+  initialProject?: string;
+  initialTab?: MemoryCenterTab;
+  initialNodeKey?: string;
+  embeddedInAgent?: boolean;
+  onRouteChange?: (next: { projectCode?: string; tab?: MemoryCenterTab; nodeKey?: string }) => void;
+}) {
   useLocale();
   const [tab, setTab] = useState<MemoryCenterTab>(() => {
+    if (initialTab) return initialTab;
     if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('view') === 'processing') return 'processing';
     return initialProject ? 'personal' : 'overview';
   });
   const [project, setProject] = useState(initialProject ?? '');
+  const [projectMode, setProjectMode] = useState<'graph' | 'indexes'>('graph');
+  const [personalMode, setPersonalMode] = useState<'cards' | 'tree'>('cards');
+  const [selectedNodeKey, setSelectedNodeKey] = useState<string | undefined>(initialNodeKey);
   const [privateBusy, setPrivateBusy] = useState(false);
   const [projectExpanded, setProjectExpanded] = useState(true);
+
+  useEffect(() => {
+    if (privateBusy) return;
+    if (embeddedInAgent && initialProject !== undefined) setProject(initialProject);
+  }, [embeddedInAgent, initialProject, privateBusy]);
+  useEffect(() => {
+    if (privateBusy) return;
+    if (initialTab) setTab(initialTab);
+  }, [initialTab, privateBusy]);
+  useEffect(() => {
+    if (privateBusy) return;
+    setSelectedNodeKey(initialNodeKey);
+  }, [initialNodeKey, privateBusy]);
+  useEffect(() => {
+    if (!privateBusy || typeof window === 'undefined') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    const unregister = registerWorkspaceNavigationGuard(() => window.confirm(t('当前个人记忆草稿尚未保存，确定要离开吗？')));
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      unregister();
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [privateBusy]);
+
   const query = useQuery({ queryKey: memoryCenterKey(ownerCode), queryFn: () => getMemoryCenter(), retry: false, refetchInterval: 10000 });
   const detail = useQuery({ queryKey: memoryCenterKey(ownerCode, project), queryFn: () => getMemoryCenter(project),
     enabled: Boolean(project) && (tab === 'projects' || tab === 'experiences'), retry: false, refetchInterval: 10000 });
   const value = query.data?.ownerCode === ownerCode ? query.data : undefined;
   const selected = detail.data?.ownerCode === ownerCode && detail.data.selectedProject?.materials.projectCode === project ? detail.data.selectedProject : undefined;
-  const selectProject = value && <label className="flex flex-wrap items-center gap-3 text-sm text-slate-700"><span>{t('查看有权项目')}</span><select aria-label={t('查看有权项目')} value={project} onChange={event => setProject(event.target.value)} className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2"><option value="">{t('选择项目')}</option>{value.projects.map(item => <option key={item.code} value={item.code}>{item.name}</option>)}</select></label>;
-  return <main className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-6 lg:p-8"><div className="mx-auto max-w-6xl space-y-4">
-    <header className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-xs font-semibold text-cyan-700">{t('个人与项目空间')}</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">{t('记忆中心')}</h1>
-      <p className="mt-1 text-sm leading-6 text-slate-500">{t('项目共享来源按权限可见，个人记忆与采集事件仅本人可见。')}</p></div>
+
+  const handleSelectTab = (next: MemoryCenterTab) => {
+    setTab(next);
+    if (embeddedInAgent) onRouteChange?.({ projectCode: project || undefined, tab: next });
+  };
+  const handleSelectProject = (nextProject: string) => {
+    setProject(nextProject);
+    setSelectedNodeKey(undefined);
+    if (embeddedInAgent) onRouteChange?.({ projectCode: nextProject || undefined, tab });
+  };
+  const handleJumpToProjectNode = (targetProject: string, nodeKey: string) => {
+    setProject(targetProject);
+    setTab('projects');
+    setProjectMode('graph');
+    setSelectedNodeKey(nodeKey);
+    if (embeddedInAgent) onRouteChange?.({ projectCode: targetProject, tab: 'projects', nodeKey });
+  };
+
+  const selectProject = value && <label className="flex flex-wrap items-center gap-3 text-sm text-slate-700"><span>{t('查看有权项目')}</span><select aria-label={t('查看有权项目')} disabled={privateBusy} value={project} onChange={event => handleSelectProject(event.target.value)} className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2"><option value="">{t('选择项目')}</option>{value.projects.map(item => <option key={item.code} value={item.code}>{item.name}</option>)}</select></label>;
+  return <main className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-6 lg:p-8"><div className={`mx-auto space-y-4 ${embeddedInAgent ? 'max-w-[1440px]' : 'max-w-6xl'}`}>
+    <header className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-xs font-semibold text-cyan-700">{t(embeddedInAgent ? 'AGENT 集成 · 记忆与知识图谱' : '个人与项目空间')}</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">{t('记忆中心')}</h1>
+      <p className="mt-1 text-sm leading-6 text-slate-500">{t('项目资料 Wiki 知识图谱与共享来源按项目权限可见，个人记忆树与采集事件仅本人可见。')}</p></div>
       <div className="flex gap-3"><button type="button" disabled={query.isFetching} onClick={() => { void query.refetch(); if (project) void detail.refetch(); }} className="ui-context-action">{t('刷新')}</button><a href="/account" className="ui-context-action">{t('个人设置')}</a></div></header>
-    <MemoryCenterTabs selected={tab} onSelect={setTab} disabled={privateBusy} />
-    {tab === 'personal' ? <PersonalMemoryWorkbench ownerCode={ownerCode} initialProject={initialProject} embedded onBusyChange={setPrivateBusy} /> : query.isPending ? <p role="status" className={card}>{t('正在读取记忆中心…')}</p> : query.error || !value ?
+    <MemoryCenterTabs selected={tab} onSelect={handleSelectTab} disabled={privateBusy} />
+    {tab === 'personal' ? <div className="space-y-4">
+      <div role="group" aria-label={t('个人记忆视图模式')} className="inline-flex rounded-xl border border-slate-200 bg-white p-1 text-xs">
+        <button type="button" disabled={privateBusy} aria-pressed={personalMode === 'cards'} onClick={() => setPersonalMode('cards')}
+          className={`rounded-lg px-3 py-1.5 font-medium ${personalMode === 'cards' ? 'bg-cyan-50 text-cyan-900 ring-1 ring-inset ring-cyan-200' : 'text-slate-600 hover:bg-slate-50'}`}>{t('卡片管理')}</button>
+        <button type="button" disabled={privateBusy} aria-pressed={personalMode === 'tree'} onClick={() => setPersonalMode('tree')}
+          className={`rounded-lg px-3 py-1.5 font-medium ${personalMode === 'tree' ? 'bg-cyan-50 text-cyan-900 ring-1 ring-inset ring-cyan-200' : 'text-slate-600 hover:bg-slate-50'}`}>{t('个人记忆树图')}</button>
+      </div>
+      {personalMode === 'tree'
+        ? <PersonalMemoryGraph ownerCode={ownerCode} onJumpToProjectNode={handleJumpToProjectNode} />
+        : <PersonalMemoryWorkbench ownerCode={ownerCode} initialProject={embeddedInAgent ? undefined : initialProject} embedded onBusyChange={setPrivateBusy} />}
+    </div> : query.isPending ? <p role="status" className={card}>{t('正在读取记忆中心…')}</p> : query.error || !value ?
       <div role="alert" className={card}><p className="text-sm text-rose-800">{t('记忆中心暂时无法读取，请重试。')}</p><button className="ui-context-action mt-3" onClick={() => void query.refetch()}>{t('重试')}</button></div> :
-      tab === 'overview' ? <MemoryCenterOverview value={value} onSelect={setTab} /> : tab === 'experiences' ? <div className="space-y-4">
+      tab === 'overview' ? <MemoryCenterOverview value={value} onSelect={handleSelectTab} /> : tab === 'experiences' ? <div className="space-y-4">
         {selectProject}
         {selected && !detail.error && <ExperienceRecallPolicy key={`${ownerCode}:${project}:recall`} ownerCode={ownerCode} policy={selected.materials} />}
         {value.projects.some(item => item.code === project) ? <ExperienceWorkbench key={`${ownerCode}:${project}`} ownerCode={ownerCode} projectCode={project} writeEnabled={value.serviceEnabled} />
           : <p className={card}>{t('选择一个有权项目查看经验。')}</p>}
       </div> : tab === 'projects' ? <div className="space-y-4">
-        {selectProject}
-        {!project ? <p className={card}>{t(value.projects.length ? '选择一个有权项目查看资料索引与共享来源。' : '当前没有可读取的项目。')}</p> : detail.isPending ? <p role="status" className={card}>{t('正在读取项目记忆…')}</p> : detail.error || !selected ? <p role="alert" className={card}>{t('所选项目不可读取，请核对当前权限。')}</p> : <>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {selectProject}
+          {project && (
+            <div role="group" aria-label={t('项目记忆子视图')} className="inline-flex rounded-xl border border-slate-200 bg-white p-1 text-xs">
+              <button type="button" aria-pressed={projectMode === 'graph'} onClick={() => setProjectMode('graph')}
+                className={`rounded-lg px-3 py-1.5 font-medium ${projectMode === 'graph' ? 'bg-cyan-50 text-cyan-900 ring-1 ring-inset ring-cyan-200' : 'text-slate-600 hover:bg-slate-50'}`}>{t('Wiki 知识图谱')}</button>
+              <button type="button" aria-pressed={projectMode === 'indexes'} onClick={() => setProjectMode('indexes')}
+                className={`rounded-lg px-3 py-1.5 font-medium ${projectMode === 'indexes' ? 'bg-cyan-50 text-cyan-900 ring-1 ring-inset ring-cyan-200' : 'text-slate-600 hover:bg-slate-50'}`}>{t('资料索引与共享来源')}</button>
+            </div>
+          )}
+        </div>
+        {!project ? <p className={card}>{t(value.projects.length ? '选择一个有权项目查看项目资料 Wiki 知识图谱与共享来源。' : '当前没有可读取的项目。')}</p> : projectMode === 'graph' ? (
+          <WikiKnowledgeGraph
+            key={`${ownerCode}:${project}`}
+            ownerCode={ownerCode}
+            projectCode={project}
+            initialNodeKey={selectedNodeKey}
+            onSelectNodeKey={key => {
+              setSelectedNodeKey(key);
+              if (embeddedInAgent) onRouteChange?.({ projectCode: project, tab: 'projects', nodeKey: key });
+            }}
+            onOpenExperiences={() => handleSelectTab('experiences')}
+          />
+        ) : detail.isPending ? <p role="status" className={card}>{t('正在读取项目记忆…')}</p> : detail.error || !selected ? <p role="alert" className={card}>{t('所选项目不可读取，请核对当前权限。')}</p> : <>
           <ProjectMemorySummary value={selected.materials} expanded={projectExpanded} pending={detail.isFetching} onToggle={() => setProjectExpanded(expanded => !expanded)} onRefresh={() => void detail.refetch()} />
           <section aria-label={t('项目共享来源')} className={card}><h2 className="text-sm font-semibold text-slate-900">{t('项目共享来源')}</h2><p className="mt-2 text-xs leading-5 text-slate-500">{t('讨论记录不是团队决定，确认方案也不证明已实施。已落实事实须核对原始任务、测试或发布证据。')}</p>
             {selected.shared.length ? <ul className="mt-3 divide-y divide-slate-100">{selected.shared.map(row => <li key={row.source} className="py-3"><details><summary className="cursor-pointer text-sm text-slate-700"><span className="mr-2 rounded bg-slate-100 px-2 py-1 text-xs">{t(row.state === 'confirmed' ? '已确认方案' : '讨论记录')}</span><span className="break-all font-mono text-xs">{row.source}</span></summary><p className="mt-3 whitespace-pre-wrap break-words text-sm leading-6 text-slate-700">{row.text}</p>{row.requirementCode && <a className="ui-context-action mt-2 inline-block" href={requirementWorkspacePath(project, { tab: 'topics' })}>{t('查看业务来源')}{row.sourceRevision ? ` · r${row.sourceRevision}` : ''}</a>}</details></li>)}</ul> : <p className="mt-4 text-sm text-slate-500">{t('暂无可读取的共享记忆来源。已有资料索引仍可单独查阅。')}</p>}
