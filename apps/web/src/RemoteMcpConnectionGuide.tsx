@@ -91,6 +91,32 @@ export function RemoteMcpConnectionGuide({ accountCode, projects, onLocalSetup }
             <li><strong>{t('返回 Agent 验证')}</strong><p>{t('同意后，浏览器会将授权结果返回给 Agent。可以在新会话里问「我能访问哪些 TeamSynergy 项目？」来验证。')}</p></li>
           </ol>
           <p className="text-xs leading-5 text-slate-600">{t('个人记忆读取需单独授权。连接后的会话采集仍保持关闭。')}</p>
+          <details className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+            <summary className="cursor-pointer text-sm font-semibold text-slate-900">{t('主流 Agent 宿主配置模板')}</summary>
+            <p className="mt-2 text-xs leading-5 text-slate-600">{t('以下模板均基于远程 HTTP MCP 与浏览器 OAuth 授权，粘贴后按宿主提示在浏览器完成登录确认即可。')}</p>
+            <div className="mt-3 space-y-3">
+              <div>
+                <p className="mb-1 text-xs font-semibold text-slate-800">Claude Code</p>
+                <CopyCommand command={`claude mcp add --transport http teamsynergy ${endpoint}`} copyLabel={t('复制 Claude Code 命令')} />
+              </div>
+              <div>
+                <p className="mb-1 text-xs font-semibold text-slate-800">Codex</p>
+                <CopyCommand command={`codex mcp add teamsynergy --url ${endpoint}`} copyLabel={t('复制 Codex 命令')} />
+              </div>
+              <div>
+                <p className="mb-1 text-xs font-semibold text-slate-800">Cursor <span className="font-normal text-slate-500">(.cursor/mcp.json)</span></p>
+                <CopyCommand command={JSON.stringify({ mcpServers: { teamsynergy: { url: endpoint } } }, null, 2)} copyLabel={t('复制 Cursor 配置')} />
+              </div>
+              <div>
+                <p className="mb-1 text-xs font-semibold text-slate-800">Antigravity <span className="font-normal text-slate-500">(mcp_config.json)</span></p>
+                <CopyCommand command={JSON.stringify({ mcpServers: { teamsynergy: { serverUrl: endpoint } } }, null, 2)} copyLabel={t('复制 Antigravity 配置')} />
+              </div>
+              <div>
+                <p className="mb-1 text-xs font-semibold text-slate-800">{t('通用远程 HTTP MCP（mcp.json）')}</p>
+                <CopyCommand command={JSON.stringify({ servers: { teamsynergy: { type: 'http', url: endpoint } } }, null, 2)} copyLabel={t('复制通用配置')} />
+              </div>
+            </div>
+          </details>
         </div> : <div className="mt-4 flex flex-wrap items-center gap-3 rounded-lg bg-slate-50 px-4 py-3">
           <p role="status" className="text-sm text-slate-700">{t('此站点尚未启用 HTTP Connector。')}</p>
           <button type="button" className="ui-button ui-button-secondary" onClick={onLocalSetup}>{t('打开本地接入')}</button>

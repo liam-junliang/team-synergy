@@ -270,6 +270,8 @@ test('local connection guide supplies CLI tools without legacy MCP setup or devi
   assert.match(html, /Call tools through the CLI/);
   assert.doesNotMatch(html, /stdio|mcpServers|tsp mcp|tsp agent connect|Manual CLI and MCP/);
   assert.match(html, /tsp tools list/);
+  assert.match(html, /tsp auth whoami\ntsp auth status\ntsp doctor/);
+  assert.match(html, /tsp project list\ntsp task list --assigned-to me\ntsp docs index --project P --limit 10/);
   assert.match(html, /tsp tools call read_code_catalog --project P/);
   assert.match(html, /get_connection_context/);
   assert.match(html, /list_projects/);
@@ -325,6 +327,12 @@ test('Agent connection defaults to HTTP Connector and offers local setup when th
   assert.match(remote, /aria-pressed="true"[^>]*>HTTP Connector \(recommended\)<\/button>/);
   assert.match(remote, /https:\/\/workspace\.example\/agent\/mcp/);
   assert.match(remote, /Add TeamSynergy Connector/);
+  assert.match(remote, /Comparison of connection methods/);
+  assert.match(remote, /Configuration templates for popular agent hosts/);
+  assert.match(remote, /claude mcp add --transport http teamsynergy https:\/\/workspace\.example\/agent\/mcp/);
+  assert.match(remote, /codex mcp add teamsynergy --url https:\/\/workspace\.example\/agent\/mcp/);
+  assert.match(remote, /Antigravity/);
+  assert.match(remote, /Generic remote HTTP MCP/);
   assert.ok(remote.includes('Connector service version 0.2.0'));
   assert.ok(remote.includes('Deployed commit 121212121212'));
   assert.ok(remote.includes('Tool catalog revision abababababab'));
@@ -379,7 +387,9 @@ test('local capture install requires an explicit check for the active account an
   assert.match(clear, /服务与项目权限检查通过/);
   assert.match(clear, /tsp auth whoami\ntsp project current<\/code>/);
   assert.match(clear, /<code>tsp memory native install --harness codex<\/code>/);
-  assert.match(clear, /href="\/account\/memory\?view=processing"/);
+  assert.match(clear, /href="\/agent\/memory\?project=P&amp;memory_view=processing"/);
+  assert.doesNotMatch(clear, /href="\/account\/memory/);
+  assert.match(clear, /Antigravity/);
 });
 
 test('both manuals describe remote HTTP authorization and explicit local capture without legacy MCP setup', () => {

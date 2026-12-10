@@ -58,6 +58,9 @@ test('CLI installer only offers available release artifacts and never source-bui
   assert.match(html, /Windows/); assert.match(html, /macOS/); assert.match(html, /Linux/);
   assert.match(html, /https:\/\/platform.example\/api\/cli\/install.ps1/);
   assert.match(html, /ExecutionPolicy Bypass/); assert.match(html, /x64/);
+  assert.match(html, /Windows 安装路径与当前终端立即生效/);
+  assert.match(html, /\$env:LOCALAPPDATA\\TeamSynergy\\cli\\bin/);
+  assert.match(html, /tsp\.ps1/);
   assert.doesNotMatch(html, /pnpm install|npm link|git clone|--token/);
   const missing = render(installer.CliInstaller, { apiUrl: 'https://platform.example/api' }, [[['cli-release'], { ...release, artifacts: [] }]]);
   assert.match(missing, /此平台尚未发布安装包/); assert.doesNotMatch(missing, /Invoke-WebRequest|curl|install.ps1/);
