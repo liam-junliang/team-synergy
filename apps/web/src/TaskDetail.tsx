@@ -235,7 +235,23 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow =
   useLocale();
   const meta = STATUS_META[task.status] ?? { label: task.status, color: 'bg-slate-200 text-slate-700' };
   const acceptance = task.acceptance ?? [];
-  const requirementAcceptance = task.requirement_acceptance_criteria ?? [];
+  const linkedRequirements = task.linked_requirements?.length
+    ? task.linked_requirements
+    : (task.requirement_code || task.requirement_title || task.requirement_body)
+      ? [{
+        requirement_code: task.requirement_code ?? '',
+        title: task.requirement_title ?? task.requirement_code ?? t('未绑定需求'),
+        body: task.requirement_body ?? null,
+        revision: task.source_requirement_revision ?? null,
+        current_revision: task.source_requirement_revision ?? 0,
+        source_changed: false,
+        acceptance_criteria: task.requirement_acceptance_criteria ?? [],
+        open_questions: task.requirement_open_questions ?? [],
+        document_code: task.requirement_document_code ?? null,
+      }]
+      : [];
+  const requirementAcceptance = linkedRequirements.flatMap((item) => item.acceptance_criteria ?? []);
+  const requirementOpenQuestions = linkedRequirements.flatMap((item) => item.open_questions ?? []);
   const validationSeams = task.validation_seams ?? [];
   const scopePaths = task.scope?.writable_paths ?? [];
   const runs = task.runs ?? [];
@@ -245,7 +261,9 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow =
   const assignee = memberName(task.assignee_code);
   const featureLabel = featureName(task.feature_code);
   const projectLabel = projectName;
-  const requirementLabel = task.requirement_title ?? task.requirement_code ?? t('未绑定需求');
+  const requirementLabel = linkedRequirements.length > 1
+    ? t('{count} 条关联需求', { count: linkedRequirements.length })
+    : (linkedRequirements[0]?.title ?? task.requirement_title ?? task.requirement_code ?? t('未绑定需求'));
 
   return (
     <div className="space-y-5 p-4 sm:p-6">
@@ -262,7 +280,11 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow =
                 </code>
                 <EntityChip title={projectLabel || t('项目')} code={task.project_code} tone="cyan" />
                 <EntityChip title={featureLabel || 'Feature'} code={task.feature_code} tone="slate" />
-                <EntityChip title={requirementLabel} code={task.requirement_code ?? '—'} tone="amber" />
+                {linkedRequirements.length > 1
+                  ? linkedRequirements.map((req) => (
+                    <EntityChip key={req.requirement_code} title={req.title} code={req.requirement_code} tone="amber" />
+                  ))
+                  : <EntityChip title={requirementLabel} code={task.requirement_code ?? '—'} tone="amber" />}
                 {task.defect_code && <EntityChip title="Defect" code={task.defect_code} tone="rose" />}
               </div>
             </div>
@@ -379,7 +401,7 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow =
               <dl className="mt-3 grid grid-cols-2 gap-3 text-xs text-slate-600">
                 <OverviewItem label="Project" value={projectLabel || task.project_code} />
                 <OverviewItem label="Feature" value={featureLabel || task.feature_code} />
-                <OverviewItem label="Requirement" value={task.requirement_title ?? task.requirement_code ?? t('未绑定')} />
+                <OverviewItem label="Requirement" value={linkedRequirements.length > 1 ? requirementLabel : (task.requirement_title ?? task.requirement_code ?? t('未绑定'))} />
                 <OverviewItem label="View" value={task.derived_view || '—'} />
               </dl>
             </div>
@@ -391,67 +413,128 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow =
         id="requirement-heading"
         title={t("关联需求")}
         subtitle={t("需求正文、需求验收与待决问题")}
-        count={t("{value0} 个需求验收 · {value1} 个待决问题", { value0: requirementAcceptance.length, value1: task.requirement_open_questions.length })}
+        count={linkedRequirements.length > 1
+          ? t("{value0} 条需求 · {value1} 个需求验收", { value0: linkedRequirements.length, value1: requirementAcceptance.length })
+          : t("{value0} 个需求验收 · {value1} 个待决问题", { value0: requirementAcceptance.length, value1: requirementOpenQuestions.length })}
       >
-        <div className="grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(280px,0.85fr)]">
-          <div className="min-w-0 space-y-4">
-            <div>
-              <h4 className="text-sm font-semibold text-slate-900 [overflow-wrap:anywhere]">
-                {task.requirement_title ?? t('未绑定需求')}
-              </h4>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {task.requirement_code && <EntityChip title={t("需求点")} code={task.requirement_code} tone="cyan" />}
-                {task.requirement_document_code && <EntityChip title={t("需求文档")} code={task.requirement_document_code} tone="slate" />}
-                {task.project_document_code && <EntityChip title={t("项目文档")} code={task.project_document_code} tone="slate" />}
+        {linkedRequirements.length > 1 ? (
+          <div className="space-y-4">
+            {linkedRequirements.map((req, reqIndex) => (
+              <div key={req.requirement_code || reqIndex} className="rounded-xl border border-slate-200 bg-slate-50/50 p-4">
+                <div className="grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(280px,0.85fr)]">
+                  <div className="min-w-0 space-y-3">
+                    <div>
+                      <h4 className="text-sm font-semibold text-slate-900 [overflow-wrap:anywhere]">
+                        {reqIndex + 1}. {req.title}
+                      </h4>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {req.requirement_code && <EntityChip title={t("需求点")} code={req.requirement_code} tone="cyan" />}
+                        {req.revision !== null && <EntityChip title={t("版本")} code={`r${req.revision}`} tone="amber" />}
+                        {req.document_code && <EntityChip title={t("需求文档")} code={req.document_code} tone="slate" />}
+                      </div>
+                    </div>
+                    {req.body ? (
+                      <div className="rounded-xl border border-slate-200 bg-white p-3">
+                        <MarkdownDocument content={req.body} />
+                      </div>
+                    ) : (
+                      <EmptyState label={t("暂无需求正文")} />
+                    )}
+                  </div>
+                  <div className="space-y-4 min-w-0">
+                    <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+                      <h5 className="text-xs font-bold uppercase tracking-[0.12em] text-slate-400">{t("需求验收")}</h5>
+                      {req.acceptance_criteria.length === 0 ? (
+                        <div className="mt-2"><EmptyState label={t("暂无需求验收")} /></div>
+                      ) : (
+                        <ul className="mt-2.5 space-y-2">
+                          {req.acceptance_criteria.map((criterion) => (
+                            <li key={criterion.id} className="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
+                              <code className="block text-[10px] font-semibold text-cyan-700">{criterion.id}</code>
+                              <div className="mt-1 text-xs leading-5 text-slate-700 [overflow-wrap:anywhere]">{criterion.text}</div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                    {req.open_questions.length > 0 && (
+                      <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+                        <h5 className="text-xs font-bold uppercase tracking-[0.12em] text-slate-400">{t("待决问题")}</h5>
+                        <ul className="mt-2 space-y-1.5">
+                          {req.open_questions.map((question, qIndex) => (
+                            <li key={`${qIndex}-${question}`} className="rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs leading-5 text-slate-700 [overflow-wrap:anywhere]">
+                              {question}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
-
-            {task.requirement_body ? (
-              <div className="rounded-xl border border-slate-200 bg-white p-3">
-                <MarkdownDocument content={task.requirement_body} />
-              </div>
-            ) : (
-              <EmptyState label={t("暂无需求正文")} />
-            )}
+            ))}
           </div>
+        ) : (
+          <div className="grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(280px,0.85fr)]">
+            <div className="min-w-0 space-y-4">
+              <div>
+                <h4 className="text-sm font-semibold text-slate-900 [overflow-wrap:anywhere]">
+                  {task.requirement_title ?? t('未绑定需求')}
+                </h4>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {task.requirement_code && <EntityChip title={t("需求点")} code={task.requirement_code} tone="cyan" />}
+                  {task.requirement_document_code && <EntityChip title={t("需求文档")} code={task.requirement_document_code} tone="slate" />}
+                  {task.project_document_code && <EntityChip title={t("项目文档")} code={task.project_document_code} tone="slate" />}
+                </div>
+              </div>
 
-          <div className="space-y-4 min-w-0">
-            <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4">
-              <h4 className="text-xs font-bold uppercase tracking-[0.12em] text-slate-400">{t("需求验收")}</h4>
-              {requirementAcceptance.length === 0 ? (
-                <div className="mt-3">
-                  <EmptyState label={t("暂无需求验收")} />
+              {task.requirement_body ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <MarkdownDocument content={task.requirement_body} />
                 </div>
               ) : (
-                <ul className="mt-3 space-y-2.5">
-                  {requirementAcceptance.map((criterion) => (
-                    <li key={criterion.id} className="rounded-xl border border-slate-200 bg-white p-3">
-                      <code className="block text-[10px] font-semibold text-cyan-700">{criterion.id}</code>
-                      <div className="mt-1 text-sm leading-5 text-slate-700 [overflow-wrap:anywhere]">{criterion.text}</div>
-                    </li>
-                  ))}
-                </ul>
+                <EmptyState label={t("暂无需求正文")} />
               )}
             </div>
 
-            <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4">
-              <h4 className="text-xs font-bold uppercase tracking-[0.12em] text-slate-400">{t("待决问题")}</h4>
-              {task.requirement_open_questions.length === 0 ? (
-                <div className="mt-3">
-                  <EmptyState label={t("暂无待决问题")} />
-                </div>
-              ) : (
-                <ul className="mt-3 space-y-2">
-                  {task.requirement_open_questions.map((question, index) => (
-                    <li key={`${index}-${question}`} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm leading-5 text-slate-700 [overflow-wrap:anywhere]">
-                      {question}
-                    </li>
-                  ))}
-                </ul>
-              )}
+            <div className="space-y-4 min-w-0">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4">
+                <h4 className="text-xs font-bold uppercase tracking-[0.12em] text-slate-400">{t("需求验收")}</h4>
+                {requirementAcceptance.length === 0 ? (
+                  <div className="mt-3">
+                    <EmptyState label={t("暂无需求验收")} />
+                  </div>
+                ) : (
+                  <ul className="mt-3 space-y-2.5">
+                    {requirementAcceptance.map((criterion) => (
+                      <li key={criterion.id} className="rounded-xl border border-slate-200 bg-white p-3">
+                        <code className="block text-[10px] font-semibold text-cyan-700">{criterion.id}</code>
+                        <div className="mt-1 text-sm leading-5 text-slate-700 [overflow-wrap:anywhere]">{criterion.text}</div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4">
+                <h4 className="text-xs font-bold uppercase tracking-[0.12em] text-slate-400">{t("待决问题")}</h4>
+                {requirementOpenQuestions.length === 0 ? (
+                  <div className="mt-3">
+                    <EmptyState label={t("暂无待决问题")} />
+                  </div>
+                ) : (
+                  <ul className="mt-3 space-y-2">
+                    {requirementOpenQuestions.map((question, index) => (
+                      <li key={`${index}-${question}`} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm leading-5 text-slate-700 [overflow-wrap:anywhere]">
+                        {question}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </Section>
 
       <div className="grid gap-5 xl:grid-cols-3">

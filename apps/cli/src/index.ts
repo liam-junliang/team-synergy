@@ -607,6 +607,49 @@ async function fetchHandoffContext(api: ReturnType<typeof createApiClient>, proj
   return { folders, documents };
 }
 
+async function collectLinkedRequirementDocuments(
+  api: ReturnType<typeof requireApiClient>,
+  current: Record<string, unknown>,
+): Promise<{ related: RemoteRequirementDocument | null; relatedList: RemoteRequirementDocument[] }> {
+  const docCodes = new Set<string>();
+  const reqCodesNeedingLookup = new Set<string>();
+  if (Array.isArray(current.linked_requirements) && current.linked_requirements.length > 0) {
+    for (const item of current.linked_requirements) {
+      if (!item || typeof item !== 'object') continue;
+      const record = item as Record<string, unknown>;
+      if (typeof record.document_code === 'string' && record.document_code) {
+        docCodes.add(record.document_code);
+      } else if (record.document_code === undefined && typeof record.requirement_code === 'string' && record.requirement_code) {
+        reqCodesNeedingLookup.add(record.requirement_code);
+      }
+    }
+  } else {
+    const requirementCode = typeof current.requirement_code === 'string' && current.requirement_code
+      ? current.requirement_code
+      : typeof current.requirement_id === 'string' && current.requirement_id
+        ? current.requirement_id
+        : null;
+    if (requirementCode) reqCodesNeedingLookup.add(requirementCode);
+  }
+  if (typeof current.requirement_document_code === 'string' && current.requirement_document_code) {
+    docCodes.add(current.requirement_document_code);
+  }
+  for (const requirementCode of reqCodesNeedingLookup) {
+    const requirement = unwrapApiResult(await api.getRequirement(requirementCode));
+    const documentCode = typeof requirement.document_code === 'string' && requirement.document_code
+      ? requirement.document_code
+      : typeof requirement.document_id === 'string' && requirement.document_id
+        ? requirement.document_id
+        : null;
+    if (documentCode) docCodes.add(documentCode);
+  }
+  const relatedList: RemoteRequirementDocument[] = [];
+  for (const documentCode of docCodes) {
+    relatedList.push(unwrapApiResult(await api.getRequirementDocument(documentCode)) as unknown as RemoteRequirementDocument);
+  }
+  return { related: relatedList[0] ?? null, relatedList };
+}
+
 async function runClaim(taskCode: string, profileRaw: string, repo: string): Promise<ClaimOutcome> {
   const profile = parseEnum(ProfileSchema, profileRaw);
   if (!profile) {
@@ -639,23 +682,7 @@ async function runClaim(taskCode: string, profileRaw: string, repo: string): Pro
   const requirementDocuments = unwrapApiResult(await api.listRequirementDocuments(projectCode)) as unknown as RemoteRequirementDocumentSummary[];
   const handoffContext = await fetchHandoffContext(api, projectCode);
   handoffContext.home = projectHome;
-  let relatedRequirementDocument: RemoteRequirementDocument | null = null;
-  const requirementId = typeof current.requirement_code === 'string' && current.requirement_code
-    ? current.requirement_code
-    : typeof current.requirement_id === 'string' && current.requirement_id
-      ? current.requirement_id
-      : null;
-  if (requirementId) {
-    const requirement = unwrapApiResult(await api.getRequirement(requirementId));
-    const documentId = typeof requirement.document_code === 'string' && requirement.document_code
-      ? requirement.document_code
-      : typeof requirement.document_id === 'string' && requirement.document_id
-        ? requirement.document_id
-        : null;
-    if (documentId) {
-      relatedRequirementDocument = unwrapApiResult(await api.getRequirementDocument(documentId)) as unknown as RemoteRequirementDocument;
-    }
-  }
+  const requirementDocContext = await collectLinkedRequirementDocuments(api, current);
   const baseSnapshot = typeof current.base_snapshot === 'number' ? current.base_snapshot : 0;
   let serverClaimed = false;
   try {
@@ -690,7 +717,7 @@ async function runClaim(taskCode: string, profileRaw: string, repo: string): Pro
       claimedTask,
       { workspaceRoot, runCode, principalCode: principalCode(), skillContext },
       projectDocument,
-      { documents: requirementDocuments, related: relatedRequirementDocument },
+      { documents: requirementDocuments, ...requirementDocContext },
       handoffContext,
     );
     try {
@@ -753,23 +780,7 @@ async function attachExistingWorkspace(taskCode: string, profileRaw: string, wor
   const requirementDocuments = unwrapApiResult(await api.listRequirementDocuments(projectCode)) as unknown as RemoteRequirementDocumentSummary[];
   const handoffContext = await fetchHandoffContext(api, projectCode);
   handoffContext.home = projectHome;
-  let relatedRequirementDocument: RemoteRequirementDocument | null = null;
-  const requirementCode = typeof current.requirement_code === 'string' && current.requirement_code
-    ? current.requirement_code
-    : typeof current.requirement_id === 'string' && current.requirement_id
-      ? current.requirement_id
-      : null;
-  if (requirementCode) {
-    const requirement = unwrapApiResult(await api.getRequirement(requirementCode));
-    const documentCode = typeof requirement.document_code === 'string' && requirement.document_code
-      ? requirement.document_code
-      : typeof requirement.document_id === 'string' && requirement.document_id
-        ? requirement.document_id
-        : null;
-    if (documentCode) {
-      relatedRequirementDocument = unwrapApiResult(await api.getRequirementDocument(documentCode)) as unknown as RemoteRequirementDocument;
-    }
-  }
+  const requirementDocContext = await collectLinkedRequirementDocuments(api, current);
   const baseSnapshot = typeof current.base_snapshot === 'number' ? current.base_snapshot : 0;
   const stateRoot = path.join(workspaceRoot, '.agent', 'runs', runCode, 'project-state');
   const claimed = unwrapApiResult(await api.claimTask(taskCode, {
@@ -787,7 +798,7 @@ async function attachExistingWorkspace(taskCode: string, profileRaw: string, wor
       { ...current, ...claimed } as RemoteTaskShape,
       { workspaceRoot, stateRoot, runCode, principalCode: principalCode(), executionMode: 'external_shared', skillContext },
       projectDocument,
-      { documents: requirementDocuments, related: relatedRequirementDocument },
+      { documents: requirementDocuments, ...requirementDocContext },
       handoffContext,
     );
   } catch (error) {
@@ -1062,7 +1073,8 @@ task
   .requiredOption('--acceptance <json>', '验收标准 JSON：[{"id":"AC-1","text":"..."}]')
   .option('--brief <markdown>', '完整执行简报（Markdown）')
   .option('--brief-file <path>', '从本地 Markdown 文件读取完整执行简报')
-  .option('--requirement <requirement_code>', '关联稳定需求条目编码')
+  .option('--requirement <requirement_code>', '关联单条稳定需求条目编码（向下兼容）')
+  .option('--requirements <requirement_codes>', '关联多条稳定需求条目编码，逗号分隔')
   .option('--defect <defect_code>', '修复任务所关联的缺陷编码（--source defect-fix）')
   .option('--baseline <baseline_code>', '按指定冻结需求基线创建任务（仅 Owner）')
   .option('--depends-on <codes>', '依赖任务编码，逗号分隔')
@@ -1071,7 +1083,7 @@ task
   .action(
     async (
       opts: { feature: string; title: string; profile: string; source: string; acceptance: string;
-        brief?: string; briefFile?: string; requirement?: string; defect?: string; baseline?: string; dependsOn?: string; validationSeams?: string; scope?: string },
+        brief?: string; briefFile?: string; requirement?: string; requirements?: string; defect?: string; baseline?: string; dependsOn?: string; validationSeams?: string; scope?: string },
     ) => {
       try {
         if (opts.brief && opts.briefFile) {
@@ -1081,14 +1093,18 @@ task
         if (!profile) throw new DomainError('invalid_profile', `非法 Profile：${opts.profile}`);
         const source = parseEnum(TaskSourceSchema, opts.source);
         if (!source) throw new DomainError('invalid_source', `非法来源：${opts.source}`);
+        const requirementCodes = opts.requirements !== undefined
+          ? opts.requirements.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+          : undefined;
         const api = requireApiClient();
         const result = await api.createTask({
           feature_code: opts.feature,
           title: opts.title,
-          brief: opts.briefFile ? readFileSync(path.resolve(opts.briefFile), 'utf8') : opts.brief,
+          brief: opts.briefFile ? readTextInputFile(opts.briefFile) : opts.brief,
           profile,
           source,
           requirement_code: opts.requirement,
+          requirement_codes: requirementCodes,
           defect_code: opts.defect,
           baseline_code: opts.baseline,
           acceptance: parseAcceptanceJson(opts.acceptance),
@@ -1113,6 +1129,7 @@ task
   .option('--brief <markdown>', '完整执行简报（Markdown）')
   .option('--brief-file <path>', '从本地 Markdown 文件读取完整执行简报')
   .option('--acceptance <json>', '验收标准 JSON 数组')
+  .option('--requirements <requirement_codes>', '更新关联的需求条目编码，逗号分隔（传空字符串可清空）')
   .option('--validation-seams <json>', '验证接缝 JSON 数组')
   .option('--scope <json>', '范围 JSON：{"writable_paths":[...]}')
   .action(async (taskCode: string, opts: {
@@ -1120,6 +1137,7 @@ task
     brief?: string;
     briefFile?: string;
     acceptance?: string;
+    requirements?: string;
     validationSeams?: string;
     scope?: string;
   }) => {
@@ -1127,18 +1145,22 @@ task
       if (opts.brief && opts.briefFile) {
         throw new DomainError('task_brief_conflict', '--brief 与 --brief-file 不能同时使用');
       }
-      if (![opts.title, opts.brief, opts.briefFile, opts.acceptance, opts.validationSeams, opts.scope].some((value) => value !== undefined)) {
+      if (![opts.title, opts.brief, opts.briefFile, opts.acceptance, opts.requirements, opts.validationSeams, opts.scope].some((value) => value !== undefined)) {
         throw new DomainError('task_contract_update_empty', '至少提供一个需要修改的任务契约字段');
       }
       const api = requireApiClient();
       const current = unwrapApiResult(await api.getTask(taskCode));
+      const requirementCodes = opts.requirements !== undefined
+        ? opts.requirements.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+        : undefined;
       const result = await api.updateTaskContract(taskCode, {
         base_snapshot: typeof current.base_snapshot === 'number' ? current.base_snapshot : 0,
         title: opts.title ?? String(current.title ?? ''),
-        brief: opts.briefFile ? readFileSync(path.resolve(opts.briefFile), 'utf8') : (opts.brief ?? current.brief ?? ''),
+        brief: opts.briefFile ? readTextInputFile(opts.briefFile) : (opts.brief ?? current.brief ?? ''),
         acceptance: opts.acceptance ? parseAcceptanceJson(opts.acceptance) : (Array.isArray(current.acceptance) ? current.acceptance : []),
         validation_seams: opts.validationSeams ? parseStringArrayJson(opts.validationSeams) : current.validation_seams,
         scope: opts.scope ? JSON.parse(opts.scope) : current.scope,
+        ...(requirementCodes !== undefined ? { requirement_codes: requirementCodes } : {}),
       });
       printResult(result);
       if (!result.ok) process.exitCode = 1;

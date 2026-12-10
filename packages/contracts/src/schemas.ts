@@ -72,6 +72,7 @@ export const TaskContractSchema = z.object({
   dependencies: z.array(PublicCodeSchema).default([]),
   assignee_principal_code: PublicCodeSchema.optional(),
   requirement_code: PublicCodeSchema.optional(),
+  requirement_codes: z.array(PublicCodeSchema).optional(),
   requirement_baseline_code: PublicCodeSchema.optional(),
   defect_code: PublicCodeSchema.optional(),
 });

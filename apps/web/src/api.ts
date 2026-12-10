@@ -143,10 +143,24 @@ export interface AuditEvent {
   base_snapshot: number;
 }
 
+export interface TaskLinkedRequirement {
+  requirement_code: string;
+  title: string;
+  body: string | null;
+  revision: number | null;
+  current_revision: number;
+  source_changed: boolean;
+  acceptance_criteria: Array<{ id: string; text: string }>;
+  open_questions: string[];
+  document_code: string | null;
+}
+
 export interface TaskDetail extends TaskSummary {
   source_requirement_revision: number | null;
   project_code: string;
   project_document_code: string | null;
+  requirement_codes: string[];
+  linked_requirements: TaskLinkedRequirement[];
   requirement_document_code: string | null;
   requirement_title: string | null;
   requirement_body: string | null;
@@ -496,6 +510,8 @@ type RawTaskStatus = RawTaskSummary & {
   project_code?: string;
   project_id?: string;
   project_document_code?: string | null;
+  requirement_codes?: string[];
+  linked_requirements?: TaskLinkedRequirement[];
   requirement_document_code?: string | null;
   requirement_title?: string | null;
   requirement_body?: string | null;
@@ -1161,6 +1177,7 @@ export interface DesignPrototypeInput {
 export interface CreateTaskInput {
   feature_code: string;
   requirement_code?: string;
+  requirement_codes?: string[];
   defect_code?: string;
   title: string;
   brief?: string;
@@ -1717,11 +1734,31 @@ function normalizeTaskArtifact(artifact: RawTaskArtifact): TaskArtifact {
 
 function normalizeTaskStatus(task: RawTaskStatus): TaskDetail {
   const summary = normalizeTask(task);
+  const linkedRequirements = Array.isArray(task.linked_requirements)
+    ? task.linked_requirements
+    : (summary.requirement_code || task.requirement_title || task.requirement_body)
+      ? [{
+        requirement_code: summary.requirement_code ?? '',
+        title: task.requirement_title ?? summary.requirement_code ?? '',
+        body: task.requirement_body ?? null,
+        revision: task.source_requirement_revision ?? null,
+        current_revision: task.source_requirement_revision ?? 0,
+        source_changed: false,
+        acceptance_criteria: task.requirement_acceptance_criteria ?? [],
+        open_questions: task.requirement_open_questions ?? [],
+        document_code: optionalCode(task.requirement_document_code),
+      }]
+      : [];
+  const requirementCodes = Array.isArray(task.requirement_codes)
+    ? task.requirement_codes
+    : linkedRequirements.map((item) => item.requirement_code).filter(Boolean);
   return {
     ...summary,
     source_requirement_revision: task.source_requirement_revision ?? null,
     project_code: codeFrom(task.project_code, task.project_id),
     project_document_code: optionalCode(task.project_document_code),
+    requirement_codes: requirementCodes,
+    linked_requirements: linkedRequirements,
     requirement_document_code: optionalCode(task.requirement_document_code),
     requirement_title: task.requirement_title ?? null,
     requirement_body: task.requirement_body ?? null,
@@ -1875,6 +1912,7 @@ export interface UpdateTaskContractInput {
   acceptance: Array<{ id: string; text: string }>;
   validation_seams: string[];
   scope: { writable_paths: string[] } | null;
+  requirement_codes?: string[];
 }
 
 export function updateTaskContract(taskCode: string, input: UpdateTaskContractInput): Promise<TaskDetail> {

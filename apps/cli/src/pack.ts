@@ -26,6 +26,18 @@ export interface RenderPackResult {
 }
 
 /** 纯数据渲染：远程模式（HTTP）下从任务详情对象渲染（与 db 版同结构） */
+export interface RemoteLinkedRequirement {
+  requirement_code: string;
+  title: string;
+  body?: string | null;
+  revision?: number | null;
+  current_revision?: number;
+  source_changed?: boolean;
+  acceptance_criteria?: Array<{ id: string; text: string }>;
+  open_questions?: string[];
+  document_code?: string | null;
+}
+
 export interface RemoteTaskShape {
   code?: string;
   task_code?: string;
@@ -45,6 +57,8 @@ export interface RemoteTaskShape {
   title: string;
   brief?: string | null;
   requirement_code?: string | null;
+  requirement_codes?: string[];
+  linked_requirements?: RemoteLinkedRequirement[];
   requirement_title?: string | null;
   requirement_body?: string | null;
   requirement_baseline?: RequirementBaseline | null;
@@ -142,6 +156,7 @@ export interface RemoteRequirementDocument extends RemoteRequirementDocumentSumm
 export interface RequirementDocumentContext {
   documents: RemoteRequirementDocumentSummary[];
   related: RemoteRequirementDocument | null;
+  relatedList?: RemoteRequirementDocument[];
 }
 
 export interface RemoteHandoffFolder {
@@ -232,25 +247,67 @@ export function renderContextPackFromTask(task: RemoteTaskShape, input: {
       `- 范围：${baseline.scope}`, `- 内容哈希：${baseline.content_hash}`,
       '- 按以下冻结版本执行；最新需求变化不自动改变本任务目标。', '', '```json', JSON.stringify(baseline, null, 2), '```', '');
   }
-  if (task.requirement_code || task.requirement_title || task.requirement_body) {
-    lines.push('## 关联需求点');
-    if (task.requirement_code) lines.push(`- Requirement Code: \`${task.requirement_code}\``);
-    if (task.requirement_title) lines.push(`- 标题：${task.requirement_title}`);
-    if (task.requirement_body) {
-      lines.push('');
-      lines.push(task.requirement_body.trim());
-    }
-    if (task.requirement_acceptance_criteria?.length) {
-      lines.push('');
-      lines.push('### 需求验收标准');
-      for (const criterion of task.requirement_acceptance_criteria) {
-        lines.push(`- ${criterion.id}: ${criterion.text}`);
+  const linkedRequirements: RemoteLinkedRequirement[] = task.linked_requirements?.length
+    ? task.linked_requirements
+    : (task.requirement_code || task.requirement_title || task.requirement_body)
+      ? [{
+        requirement_code: task.requirement_code ?? '',
+        title: task.requirement_title ?? '',
+        body: task.requirement_body ?? null,
+        acceptance_criteria: task.requirement_acceptance_criteria ?? [],
+        open_questions: task.requirement_open_questions ?? [],
+      }]
+      : [];
+  if (linkedRequirements.length === 1) {
+    const [req] = linkedRequirements;
+    if (req) {
+      lines.push('## 关联需求点');
+      if (req.requirement_code) lines.push(`- Requirement Code: \`${req.requirement_code}\``);
+      if (req.title) lines.push(`- 标题：${req.title}`);
+      if (req.revision !== undefined && req.revision !== null) lines.push(`- 修订版本：r${req.revision}`);
+      if (req.document_code) lines.push(`- 所属需求文档：\`${req.document_code}\``);
+      if (req.body) {
+        lines.push('');
+        lines.push(req.body.trim());
       }
-    }
-    if (task.requirement_open_questions?.length) {
+      if (req.acceptance_criteria?.length) {
+        lines.push('');
+        lines.push('### 需求验收标准');
+        for (const criterion of req.acceptance_criteria) {
+          lines.push(`- ${criterion.id}: ${criterion.text}`);
+        }
+      }
+      if (req.open_questions?.length) {
+        lines.push('');
+        lines.push('### 待澄清问题');
+        for (const question of req.open_questions) lines.push(`- ${question}`);
+      }
       lines.push('');
-      lines.push('### 待澄清问题');
-      for (const question of task.requirement_open_questions) lines.push(`- ${question}`);
+    }
+  } else if (linkedRequirements.length > 1) {
+    lines.push(`## 关联需求点（共 ${linkedRequirements.length} 条）`);
+    for (const [index, req] of linkedRequirements.entries()) {
+      lines.push('');
+      lines.push(`### ${index + 1}. ${req.title || req.requirement_code}${req.requirement_code ? `（\`${req.requirement_code}\`）` : ''}`);
+      if (req.requirement_code) lines.push(`- Requirement Code: \`${req.requirement_code}\``);
+      if (req.revision !== undefined && req.revision !== null) lines.push(`- 修订版本：r${req.revision}`);
+      if (req.document_code) lines.push(`- 所属需求文档：\`${req.document_code}\``);
+      if (req.body?.trim()) {
+        lines.push('');
+        lines.push(req.body.trim());
+      }
+      if (req.acceptance_criteria?.length) {
+        lines.push('');
+        lines.push('#### 需求验收标准');
+        for (const criterion of req.acceptance_criteria) {
+          lines.push(`- ${criterion.id}: ${criterion.text}`);
+        }
+      }
+      if (req.open_questions?.length) {
+        lines.push('');
+        lines.push('#### 待澄清问题');
+        for (const question of req.open_questions) lines.push(`- ${question}`);
+      }
     }
     lines.push('');
   }
@@ -287,13 +344,23 @@ export function renderContextPackFromTask(task: RemoteTaskShape, input: {
     lines.push(projectDocument.content.trim());
     lines.push('');
   }
+  const relatedDocs: RemoteRequirementDocument[] = [];
+  const seenRelatedCodes = new Set<string>();
+  for (const candidate of [...(requirementContext.relatedList ?? []), ...(requirementContext.related ? [requirementContext.related] : [])]) {
+    const code = documentCode(candidate);
+    if (!code || seenRelatedCodes.has(code)) continue;
+    seenRelatedCodes.add(code);
+    relatedDocs.push(candidate);
+  }
   lines.push('## 需求文档索引');
   lines.push('- 全部模块索引：`.agent/project-state/requirements/index.md`');
-  if (requirementContext.related) {
-    const relatedCode = documentCode(requirementContext.related);
-    lines.push(`- 当前任务相关文档编码：\`${relatedCode}\` · ${requirementContext.related.title}`);
-    lines.push(`- 相关文档完整副本：\`.agent/project-state/requirements/${safeDocumentFileName(relatedCode)}.md\``);
-    lines.push(`- 摘要：${requirementContext.related.summary}`);
+  if (relatedDocs.length > 0) {
+    for (const relatedDoc of relatedDocs) {
+      const relatedCode = documentCode(relatedDoc);
+      lines.push(`- 当前任务相关文档编码：\`${relatedCode}\` · ${relatedDoc.title}`);
+      lines.push(`- 相关文档完整副本：\`.agent/project-state/requirements/${safeDocumentFileName(relatedCode)}.md\``);
+      lines.push(`- 摘要：${relatedDoc.summary}`);
+    }
   } else {
     lines.push('- 当前任务未关联具体需求文档；执行前按模块和关键词检查索引。');
   }
@@ -337,9 +404,10 @@ export function renderContextPackFromTask(task: RemoteTaskShape, input: {
   const requirementsDir = path.join(packDir, 'requirements');
   mkdirSync(requirementsDir, { recursive: true });
   const requirementsIndexPath = path.join(requirementsDir, 'index.md');
-  const requirementDocumentPath = requirementContext.related
-    ? path.join(requirementsDir, `${safeDocumentFileName(documentCode(requirementContext.related))}.md`)
-    : null;
+  const requirementDocumentPaths = relatedDocs.map((relatedDoc) => (
+    path.join(requirementsDir, `${safeDocumentFileName(documentCode(relatedDoc))}.md`)
+  ));
+  const requirementDocumentPath = requirementDocumentPaths[0] ?? null;
   const designDir = path.join(packDir, 'design');
   mkdirSync(designDir, { recursive: true });
   const designIndexPath = path.join(designDir, 'index.md');
@@ -360,9 +428,10 @@ export function renderContextPackFromTask(task: RemoteTaskShape, input: {
     : `# ${projectDocument.title}\n\n${projectDocument.content.trim() || (home ? '（项目首页尚未配置项目说明）' : '（项目 Owner 尚未维护正文）')}\n`;
   writeFileSync(projectDocumentPath, projectDocumentFile, 'utf8');
   writeFileSync(requirementsIndexPath, renderRequirementIndex(requirementContext.documents), 'utf8');
-  if (requirementDocumentPath && requirementContext.related) {
-    writeFileSync(requirementDocumentPath, renderRequirementDocument(requirementContext.related), 'utf8');
-  }
+  relatedDocs.forEach((relatedDoc, index) => {
+    const targetPath = requirementDocumentPaths[index];
+    if (targetPath) writeFileSync(targetPath, renderRequirementDocument(relatedDoc), 'utf8');
+  });
   writeFileSync(designIndexPath, renderDesignIndex(designPrototypes), 'utf8');
   designPrototypes.forEach((prototype, index) => {
     if (prototype.content_kind === 'url' || prototype.content_kind === 'file') {

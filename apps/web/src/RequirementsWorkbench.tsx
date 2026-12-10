@@ -182,15 +182,19 @@ export function RequirementsWorkbench({ projectCode, documentCode, initialTab = 
   const createTaskMutation = useMutation({
     mutationFn: ({ requirement, input }: {
       requirement: Requirement;
-      input: { title: string; profile: 'planner' | 'builder' | 'verifier'; acceptance: RequirementAcceptanceCriterion[] };
+      input: { title: string; profile: 'planner' | 'builder' | 'verifier'; acceptance: RequirementAcceptanceCriterion[]; requirement_codes: string[] };
     }) => {
       if (!requirement.feature_code) {
         throw new Error(t("该需求项尚未绑定 Feature，无法直接拆成任务"));
       }
+      const codes = input.requirement_codes.length ? input.requirement_codes : [requirement.code];
       return createTask({
-        ...input,
+        title: input.title,
+        profile: input.profile,
+        acceptance: input.acceptance,
         feature_code: requirement.feature_code,
-        requirement_code: requirement.code,
+        requirement_code: codes[0],
+        requirement_codes: codes,
         source: 'requirement',
       });
     },
@@ -317,6 +321,7 @@ export function RequirementsWorkbench({ projectCode, documentCode, initialTab = 
       {canManage && taskDialog && (
         <RequirementTaskDialog
           requirement={taskDialog}
+          requirements={requirements}
           pending={createTaskMutation.isPending}
           error={createTaskMutation.error}
           onClose={() => setTaskDialog(null)}
@@ -696,22 +701,24 @@ function RequirementEntryDialog({ initialDocument, documents, features, pending,
   );
 }
 
-function RequirementTaskDialog({ requirement, pending, error, onClose, onSubmit }: {
+function RequirementTaskDialog({ requirement, requirements, pending, error, onClose, onSubmit }: {
   requirement: Requirement;
+  requirements: Requirement[];
   pending: boolean;
   error: Error | null;
   onClose: () => void;
-  onSubmit: (input: { title: string; profile: 'planner' | 'builder' | 'verifier'; acceptance: RequirementAcceptanceCriterion[] }) => void;
+  onSubmit: (input: { title: string; profile: 'planner' | 'builder' | 'verifier'; acceptance: RequirementAcceptanceCriterion[]; requirement_codes: string[] }) => void;
 }) {
   const [title, setTitle] = useState(requirement.title);
   const [profile, setProfile] = useState<'planner' | 'builder' | 'verifier'>('builder');
+  const [selectedCodes, setSelectedCodes] = useState<string[]>([requirement.code]);
   const [criteria, setCriteria] = useState<RequirementAcceptanceCriterion[]>(requirement.acceptance_criteria.length ? requirement.acceptance_criteria : [{ id: 'AC-1', text: '' }]);
   const [copied, setCopied] = useState(false);
-  const agentCommand = agentTaskCommand(requirement);
+  const agentCommand = agentTaskCommand(requirement, selectedCodes);
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    onSubmit({ title, profile, acceptance: criteria.filter((item) => item.text.trim()) });
+    onSubmit({ title, profile, acceptance: criteria.filter((item) => item.text.trim()), requirement_codes: selectedCodes });
   }
 
   return (
@@ -721,6 +728,36 @@ function RequirementTaskDialog({ requirement, pending, error, onClose, onSubmit 
         <section className="rounded-xl border border-slate-200 bg-slate-950 p-4 text-slate-100"><div className="flex items-start justify-between gap-3"><div><h3 className="text-sm font-bold">{t("交给 Agent 拆解")}</h3><p className="mt-1 text-xs text-slate-400">{t("先 show 获取完整需求项，再按拆解结果创建一个或多个 Task。")}</p></div><button type="button" onClick={() => void navigator.clipboard.writeText(agentCommand).then(() => setCopied(true))} className="ui-button ui-button-compact border-white/10 bg-white/10 text-white shadow-none hover:bg-white/20">{copied ? t("已复制") : t("复制指令")}</button></div><pre className="mt-3 overflow-x-auto whitespace-pre-wrap text-xs leading-5 text-cyan-200">{agentCommand}</pre></section>
         <div className="grid gap-4 sm:grid-cols-[1fr]"><Field label={t("任务标题")}><input autoFocus required value={title} onChange={(event) => setTitle(event.target.value)} className="form-control" /></Field></div>
         <Field label="Agent Profile"><select value={profile} onChange={(event) => setProfile(event.target.value as typeof profile)} className="form-control bg-white"><option value="planner">{t("planner · 规划与拆解")}</option><option value="builder">{t("builder · 实现")}</option><option value="verifier">{t("verifier · 独立验证")}</option></select></Field>
+        {requirements.length > 1 && (
+          <fieldset className="rounded-xl border border-slate-200 p-3.5">
+            <legend className="px-1 text-xs font-semibold text-slate-700">{t("关联需求（可多选）")}</legend>
+            <div className="mt-2 max-h-36 space-y-1.5 overflow-y-auto">
+              {requirements.map((item) => {
+                const checked = selectedCodes.includes(item.code);
+                return (
+                  <label key={item.code} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1 text-xs text-slate-700 hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 accent-cyan-700"
+                      checked={checked}
+                      onChange={(event) => {
+                        setSelectedCodes((codes) => (
+                          event.target.checked
+                            ? [...codes, item.code]
+                            : codes.filter((code) => code !== item.code)
+                        ));
+                      }}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="font-medium text-slate-800">{item.title}</span>
+                      <code className="ml-1.5 text-[10px] text-slate-400">{item.code}</code>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+        )}
         <EditableList title={t("任务验收标准")} onAdd={() => setCriteria((items) => [...items, { id: `AC-${items.length + 1}`, text: '' }])}>{criteria.map((criterion, index) => <div key={index} className="grid gap-2 sm:grid-cols-[90px_1fr_auto]"><input value={criterion.id} onChange={(event) => setCriteria((items) => items.map((item, itemIndex) => itemIndex === index ? { ...item, id: event.target.value } : item))} className="form-control font-mono" /><input value={criterion.text} onChange={(event) => setCriteria((items) => items.map((item, itemIndex) => itemIndex === index ? { ...item, text: event.target.value } : item))} className="form-control" /><RemoveButton onClick={() => setCriteria((items) => items.filter((_, itemIndex) => itemIndex !== index))} /></div>)}</EditableList>
         {error && <ErrorMessage prefix={t("任务创建失败")} error={error} />}
       </div>
@@ -732,11 +769,13 @@ function inferSummary(content: string, fallback: string): string {
   return content.split(/\n\s*\n/).map((part) => part.replace(/^#{1,6}\s+.+$/gm, '').replace(/^[-*]\s+/gm, '').trim()).find(Boolean)?.slice(0, 240) || fallback;
 }
 
-function agentTaskCommand(requirement: Requirement): string {
+function agentTaskCommand(requirement: Requirement, selectedCodes: string[] = [requirement.code]): string {
   const acceptance = JSON.stringify(requirement.acceptance_criteria.length ? requirement.acceptance_criteria : [{ id: 'AC-1', text: t("根据需求补充可验证标准") }]);
   const safeTitle = requirement.title.replaceAll('"', '\\"');
   const featureArg = requirement.feature_code ? ` --feature ${requirement.feature_code}` : '';
-  return `tsp requirement show ${requirement.code}\ntsp task create <TASK-CODE>${featureArg} --title "${safeTitle}" --profile builder --source requirement --requirement ${requirement.code} --acceptance '${acceptance}'`;
+  const codes = selectedCodes.length ? selectedCodes : [requirement.code];
+  const reqArg = codes.length > 1 ? ` --requirements ${codes.join(',')}` : ` --requirement ${codes[0]}`;
+  return `tsp requirement show ${requirement.code}\ntsp task create${featureArg} --title "${safeTitle}" --profile builder --source requirement${reqArg} --acceptance '${acceptance}'`;
 }
 
 function PlusToolIcon() {

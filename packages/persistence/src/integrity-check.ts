@@ -96,6 +96,7 @@ const parents = {
   system_agent_jobs: 'project_id:projects document_id:project_documents requester_id:users applied_by:users',
   system_settings: 'updated_by:users',
   task_dependencies: 'task_id:tasks depends_on_task_id:tasks',
+  task_requirements: 'task_id:tasks requirement_id:requirements source_requirement_revision_id:requirement_revisions',
   task_handovers: 'task_id:tasks source_run_id:runs target_principal_id:users source_device_id:devices context_snapshot_id:context_snapshots target_run_id:runs target_device_id:devices published_by:users supersedes_handover_id:task_handovers',
   task_web_reviews: 'task_id:tasks artifact_id:artifacts submission_event_id:audit_events reviewer_principal_id:users evidence_id:evidences',
   task_web_submissions: 'task_id:tasks artifact_id:artifacts evidence_id:evidences author_principal_id:users registrar_principal_id:users',
@@ -191,7 +192,7 @@ for (const [table, column, target, targetProjectJoin] of [
   const targetProject = targetProjectJoin ? 'tf.project_id' : 'p.project_id';
   scopeRules.push(rule(`${table}.${column}.same_project`, `SELECT count(*)::text AS count FROM ${table} s ${source} JOIN ${target} p ON p.id=s.${column} ${targetProjectJoin} WHERE ${sourceProject}<>${targetProject}`, `${table}.${column}`));
 }
-for (const [table, column, referenceColumn, target] of [['tasks','source_requirement_revision_id','requirement_id','requirement_revisions'],['requirement_baseline_items','requirement_revision_id','requirement_id','requirement_revisions']]) {
+for (const [table, column, referenceColumn, target] of [['tasks','source_requirement_revision_id','requirement_id','requirement_revisions'],['task_requirements','source_requirement_revision_id','requirement_id','requirement_revisions'],['requirement_baseline_items','requirement_revision_id','requirement_id','requirement_revisions']]) {
   scopeRules.push(rule(`${table}.${column}.same_requirement`, `SELECT count(*)::text AS count FROM ${table} s JOIN ${target} p ON p.id=s.${column} WHERE s.${referenceColumn} IS DISTINCT FROM p.requirement_id`, `${table}.${column}`));
 }
 
@@ -214,7 +215,7 @@ for (const [table,column,target] of [
   ['requirement_topic_entries','topic_id','requirement_topics'],['requirement_topic_ideas','topic_id','requirement_topics'],
   ['requirement_topic_documents','topic_id','requirement_topics'],['design_prototype_requirements','prototype_id','design_prototypes'],
   ['defects','feature_id','features'],['requirement_revisions','requirement_id','requirements'],
-  ['requirement_baseline_items','baseline_id','requirement_baselines'],['task_dependencies','task_id','tasks'],
+  ['requirement_baseline_items','baseline_id','requirement_baselines'],['task_dependencies','task_id','tasks'],['task_requirements','task_id','tasks'],
   ['workspaces','run_id','runs'],['task_handovers','task_id','tasks'],['evidences','task_id','tasks'],['agent_sessions','run_id','runs'],
   ['task_web_submissions','task_id','tasks'],['task_web_reviews','task_id','tasks'],
   ['context_graph_snapshots','graph_id','context_graphs'],['context_nodes','snapshot_id','context_graph_snapshots'],

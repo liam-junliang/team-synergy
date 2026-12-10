@@ -533,6 +533,13 @@
       "when": 1795047120000,
       "tag": "0076_project_wiki_graph",
       "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "7",
+      "when": 1795047180000,
+      "tag": "0077_task_requirements",
+      "breakpoints": true
     }
   ]
 }

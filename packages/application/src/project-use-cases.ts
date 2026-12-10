@@ -20,7 +20,6 @@ import {
   findProjectMilestoneByCode,
   findProjectModuleByCode,
   findProjectByCode,
-  findRequirementByCode,
   findRunByCode,
   findTaskByCode,
   findUserByCode,
@@ -30,6 +29,11 @@ import { assertFeatureScheduleWithinMilestone, normalizeScheduleDate } from './s
 import { loadRequirementBaseline } from './baseline-use-cases.js';
 import { assertProjectAccess, effectiveProjectMember, isProjectManager, resolveProjectAccess, type AccessDb } from './project-access.js';
 import { assertNativeReviewAvailable } from './task-web-review-guard.js';
+import {
+  normalizeTaskRequirementCodes,
+  resolveTaskRequirementsForProject,
+  type ResolvedTaskRequirement,
+} from './task-requirements.js';
 
 async function usersByIds(db: Db, ids: bigint[]) {
   if (ids.length === 0) return new Map<bigint, typeof schema.users.$inferSelect>();
@@ -366,6 +370,7 @@ export function createProjectUseCases(db: Db) {
     profile: Profile;
     source: TaskSource;
     requirementCode?: string;
+    requirementCodes?: string[];
     requirementBaselineCode?: string;
     defectCode?: string;
     acceptance: Array<{ id: string; text: string }>;
@@ -392,30 +397,15 @@ export function createProjectUseCases(db: Db) {
         }));
       }
 
-      let requirementId: bigint | null = null;
-      let sourceRequirementRevisionId: bigint | null = null;
-      let sourceDocumentRevisionId: bigint | null = null;
-      if (cmd.requirementCode) {
-        const requirement = await findRequirementByCode(db, cmd.requirementCode);
-        if (!requirement) return fail(new DomainError('requirement_not_found', `需求不存在：${cmd.requirementCode}`));
-        await assertRequirementInProject(db, requirement, feature.project_id);
-        requirementId = requirement.id;
-        const [sourceRequirementRevision] = await db.select().from(schema.requirementRevisions).where(and(
-          eq(schema.requirementRevisions.requirement_id, requirement.id),
-          eq(schema.requirementRevisions.revision, requirement.current_revision),
-        )).limit(1);
-        sourceRequirementRevisionId = sourceRequirementRevision?.id ?? null;
-        if (requirement.document_id !== null) {
-          const [document] = await db.select().from(schema.requirementDocuments).where(eq(schema.requirementDocuments.id, requirement.document_id)).limit(1);
-          if (document) {
-            const [sourceDocumentRevision] = await db.select().from(schema.requirementDocumentRevisions).where(and(
-              eq(schema.requirementDocumentRevisions.document_id, document.id),
-              eq(schema.requirementDocumentRevisions.revision, document.current_revision),
-            )).limit(1);
-            sourceDocumentRevisionId = sourceDocumentRevision?.id ?? null;
-          }
-        }
-      }
+      const requestedRequirementCodes = normalizeTaskRequirementCodes(cmd.requirementCode, cmd.requirementCodes) ?? [];
+      const resolvedRequirements: ResolvedTaskRequirement[] = await resolveTaskRequirementsForProject(
+        db,
+        feature.project_id,
+        requestedRequirementCodes,
+      );
+      let requirementId: bigint | null = resolvedRequirements[0]?.requirement.id ?? null;
+      let sourceRequirementRevisionId: bigint | null = resolvedRequirements[0]?.sourceRequirementRevisionId ?? null;
+      let sourceDocumentRevisionId: bigint | null = resolvedRequirements[0]?.sourceDocumentRevisionId ?? null;
 
       let defectId: bigint | null = null;
       if (cmd.source === 'defect-fix') {
@@ -468,6 +458,7 @@ export function createProjectUseCases(db: Db) {
           }
         }
         let requirementBaselineId: bigint | null = null;
+        const txRequirements = resolvedRequirements.map((item) => ({ ...item }));
         if (cmd.requirementBaselineCode) {
           const [project] = await tx.select().from(schema.projects).where(eq(schema.projects.id, feature.project_id)).for('share').limit(1);
           const [activePrincipal] = await tx.select().from(schema.users).where(eq(schema.users.id, principal.id)).for('share').limit(1);
@@ -478,9 +469,9 @@ export function createProjectUseCases(db: Db) {
           const loaded = await loadRequirementBaseline(tx, project.id, cmd.requirementBaselineCode);
           if (!loaded) throw new DomainError('baseline_not_found', '需求基线不存在或不属于此项目');
           requirementBaselineId = loaded.row.id;
-          if (requirementId !== null) {
-            const [requirement] = await tx.select().from(schema.requirements).where(eq(schema.requirements.id, requirementId)).for('share').limit(1);
-            const item = loaded.baseline.requirements.find(item => item.requirement_code === requirement?.code);
+          for (const resolvedItem of txRequirements) {
+            const [requirement] = await tx.select().from(schema.requirements).where(eq(schema.requirements.id, resolvedItem.requirement.id)).for('share').limit(1);
+            const item = loaded.baseline.requirements.find(entry => entry.requirement_code === requirement?.code);
             if (!requirement || !item) throw new DomainError('baseline_requirement_missing', '基线未包含此任务关联的需求');
             const [reqFeature] = requirement.feature_id === null ? [] : await tx.select().from(schema.features).where(eq(schema.features.id, requirement.feature_id)).limit(1);
             const [reqModule] = requirement.module_id === null ? [] : await tx.select().from(schema.projectModules).where(eq(schema.projectModules.id, requirement.module_id)).limit(1);
@@ -490,14 +481,20 @@ export function createProjectUseCases(db: Db) {
               throw new DomainError('requirement_cross_project', '任务关联的需求不能跨项目');
             }
             const [revision] = await tx.select().from(schema.requirementRevisions).where(and(
-              eq(schema.requirementRevisions.requirement_id, requirementId), eq(schema.requirementRevisions.code, item.revision_code),
+              eq(schema.requirementRevisions.requirement_id, requirement.id), eq(schema.requirementRevisions.code, item.revision_code),
             )).limit(1);
             if (!revision) throw new DomainError('baseline_revision_mismatch', '需求基线引用的修订不存在');
-            sourceRequirementRevisionId = revision.id;
+            resolvedItem.sourceRequirementRevisionId = revision.id;
+          }
+          const primary = txRequirements[0];
+          if (primary) {
+            requirementId = primary.requirement.id;
+            sourceRequirementRevisionId = primary.sourceRequirementRevisionId;
             // Baselines freeze requirement revisions, not today's requirement-document head.
             sourceDocumentRevisionId = null;
           }
         }
+        const createdAt = now();
         await tx.insert(schema.tasks).values({
           code: taskCode,
           feature_id: feature.id,
@@ -515,10 +512,19 @@ export function createProjectUseCases(db: Db) {
           validation_seams: cmd.validationSeams ? JSON.stringify(cmd.validationSeams) : null,
           scope: cmd.scope ? JSON.stringify(cmd.scope) : null,
           base_snapshot: 0,
-          created_at: now(),
+          created_at: createdAt,
         });
         const [task] = await tx.select().from(schema.tasks).where(eq(schema.tasks.code, taskCode)).limit(1);
         if (!task) throw new DomainError('internal_error', '任务创建失败');
+        for (const [index, resolvedItem] of txRequirements.entries()) {
+          await tx.insert(schema.taskRequirements).values({
+            task_id: task.id,
+            requirement_id: resolvedItem.requirement.id,
+            source_requirement_revision_id: resolvedItem.sourceRequirementRevisionId,
+            sort_order: index,
+            created_at: createdAt,
+          });
+        }
         for (const dependency of dependencyTasks) {
           await tx.insert(schema.taskDependencies).values({
             task_id: task.id,
@@ -535,6 +541,7 @@ export function createProjectUseCases(db: Db) {
             feature_code: feature.code,
             source: cmd.source,
             defect_code: cmd.defectCode ?? null,
+            requirement_codes: txRequirements.map((item) => item.requirement.code),
             requirement_baseline_code: cmd.requirementBaselineCode ?? null,
             acceptance_count: cmd.acceptance.length,
           },
