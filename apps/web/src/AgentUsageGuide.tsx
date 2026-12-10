@@ -44,14 +44,14 @@ export function buildConciseAgentGuidePrompt(locale: Locale, projectCode?: strin
       '   - CLI: `tsp doctor`, `tsp auth whoami` (add `--timing` for per-stage latency)',
       '2. Read materials & Wiki knowledge graph:',
       `   - Connector: \`list_project_materials {"projectCode":"${code}","limit":10}\`, \`query_project_wiki_graph {"projectCode":"${code}","query":"KEYWORD"}\``,
-      `   - CLI: \`tsp docs index --project ${code} --limit 10\`, \`tsp docs graph --project ${code}\``,
+      `   - CLI: \`tsp docs index --project ${code} --limit 10\`, \`tsp docs graph --project ${code} --query KEYWORD\``,
       '3. Claim/attach & deliver tasks:',
       `   - List: \`tsp task list --project ${code} --assigned-to me\``,
       '   - New worktree: `tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"`',
       '   - Existing worktree: `tsp task attach TASK_CODE --profile builder --workspace .`',
       '   - Submit: `tsp task submit TASK_CODE --run-code BUILDER_RUN ...`',
       '4. Revise requirement docs & requirements:',
-      '   - Doc: `tsp requirement-doc revise DOC_CODE --body-file doc.md --change-summary "SUMMARY"`',
+      '   - Doc: `tsp requirement-doc revise DOC_CODE --body-file doc.md --change "SUMMARY"`',
       '   - Item (partial update): `tsp requirement update REQ_CODE --body-file req.md`',
       '5. Independent verification:',
       '   - `tsp task claim TASK_CODE --profile verifier --repo "REVIEW_REPO_PATH"` -> `tsp task verify TASK_CODE ...`',
@@ -66,14 +66,14 @@ export function buildConciseAgentGuidePrompt(locale: Locale, projectCode?: strin
     '   - CLI：`tsp doctor`、`tsp auth whoami`（排查耗时可加 `--timing`）',
     '2. 查项目资料与 Wiki 知识图谱：',
     `   - Connector：\`list_project_materials {"projectCode":"${code}","limit":10}\`、\`query_project_wiki_graph {"projectCode":"${code}","query":"KEYWORD"}\``,
-    `   - CLI：\`tsp docs index --project ${code} --limit 10\`、\`tsp docs graph --project ${code}\``,
+    `   - CLI：\`tsp docs index --project ${code} --limit 10\`、\`tsp docs graph --project ${code} --query KEYWORD\``,
     '3. 领任务与交付：',
     `   - 列表：\`tsp task list --project ${code} --assigned-to me\``,
     '   - 新建工作树：`tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"`',
     '   - 挂载已有工作区：`tsp task attach TASK_CODE --profile builder --workspace .`',
     '   - 提交证据：`tsp task submit TASK_CODE --run-code BUILDER_RUN ...`',
     '4. 修订需求文档与需求条目：',
-    '   - 文档：`tsp requirement-doc revise DOC_CODE --body-file doc.md --change-summary "变更说明"`',
+    '   - 文档：`tsp requirement-doc revise DOC_CODE --body-file doc.md --change "变更说明"`',
     '   - 条目（支持部分字段更新）：`tsp requirement update REQ_CODE --body-file req.md`',
     '5. 独立验收与记忆中心：',
     '   - 验收：`tsp task claim TASK_CODE --profile verifier --repo "REVIEW_REPO_PATH"` → `tsp task verify TASK_CODE ...`',
@@ -197,7 +197,7 @@ export function AgentUsageGuide({ route, project }: { route: WorkspaceRoute; pro
                   <tbody className="divide-y divide-cyan-200/50 text-slate-700">
                     <tr>
                       <td className="py-2 pr-3 font-medium whitespace-nowrap">{t('查资料 / Wiki 图谱')}</td>
-                      <td className="py-2 pr-3"><code className="break-all text-cyan-900">{`tsp docs graph --project ${displayProjectCode}`}</code></td>
+                      <td className="py-2 pr-3"><code className="break-all text-cyan-900">{`tsp docs graph --project ${displayProjectCode} --query KEYWORD`}</code></td>
                       <td className="py-2">{t('定位文档与关联关系；Connector 可用 query_project_wiki_graph。')}</td>
                     </tr>
                     <tr>

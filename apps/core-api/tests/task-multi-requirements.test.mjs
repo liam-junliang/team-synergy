@@ -166,7 +166,7 @@ test('POST /tasks and PATCH /tasks/:code/contract support ordered multi-requirem
   assert.equal(crossRes.json().ok, false);
   assert.equal(crossRes.json().error.code, 'requirement_cross_project');
 
-  // Reject invalid requirement_codes type
+  // Reject invalid requirement_codes type and > 50 items
   const badRes = await f.app.inject({
     method: 'POST',
     url: '/tasks',
@@ -182,6 +182,22 @@ test('POST /tasks and PATCH /tasks/:code/contract support ordered multi-requirem
   });
   assert.equal(badRes.json().ok, false);
   assert.equal(badRes.json().error.code, 'validation_failed');
+
+  const overLimitRes = await f.app.inject({
+    method: 'POST',
+    url: '/tasks',
+    headers: { 'x-principal-code': f.owner.code },
+    payload: {
+      feature_code: f.feature.code,
+      title: 'Too many requirements',
+      profile: 'builder',
+      source: 'requirement',
+      requirement_codes: Array.from({ length: 51 }, (_, i) => publicCode(90_000 + i)),
+      acceptance: [{ id: 'AC-1', text: 'Should fail' }],
+    },
+  });
+  assert.equal(overLimitRes.json().ok, false);
+  assert.equal(overLimitRes.json().error.code, 'validation_failed');
 
   // Create task linked to [reqA, reqB, reqA] (deduped in order)
   const createRes = await f.app.inject({
@@ -281,6 +297,30 @@ test('POST /tasks and PATCH /tasks/:code/contract support ordered multi-requirem
   // Database integrity check passes with 0 orphans
   const integrity = await checkDatabaseIntegrity(f.db);
   assert.equal(integrity.total_orphans, 0);
+
+  // Updating secondary requirement reqC (via change_proposed) flips top-level requirement_source_changed to true
+  const proposeC = (await f.app.inject({
+    method: 'POST',
+    url: `/requirements/${f.reqC}/transition`,
+    headers: { 'x-principal-code': f.owner.code },
+    payload: { to: 'change_proposed' },
+  })).json();
+  assert.equal(proposeC.ok, true);
+  const reqCUpdate = (await f.app.inject({
+    method: 'PATCH',
+    url: `/requirements/${f.reqC}`,
+    headers: { 'x-principal-code': f.owner.code },
+    payload: { body: 'Updated body for Requirement C' },
+  })).json();
+  assert.equal(reqCUpdate.ok, true);
+  const driftedDetail = (await f.app.inject({
+    method: 'GET',
+    url: `/tasks/${taskCode}`,
+    headers: { 'x-principal-code': f.owner.code },
+  })).json().data;
+  assert.equal(driftedDetail.linked_requirements[0].source_changed, false);
+  assert.equal(driftedDetail.linked_requirements[1].source_changed, true);
+  assert.equal(driftedDetail.requirement_source_changed, true);
 
   // Clearing requirement_codes with [] removes links cleanly
   const clearRes = (await f.app.inject({

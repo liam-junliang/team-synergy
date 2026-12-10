@@ -141,8 +141,8 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
     if (!profile) return invalidEnumResult('invalid_profile', 'Profile', body.profile, ProfileSchema.options);
     const source = parseEnum(TaskSourceSchema, body.source);
     if (!source) return invalidEnumResult('invalid_source', '任务来源', body.source, TaskSourceSchema.options);
-    if (body.requirement_codes !== undefined && (!Array.isArray(body.requirement_codes) || body.requirement_codes.some((item) => typeof item !== 'string'))) {
-      return { ok: false as const, error: { code: 'validation_failed', message: 'requirement_codes 必须为需求编码字符串数组' } };
+    if (body.requirement_codes !== undefined && (!Array.isArray(body.requirement_codes) || body.requirement_codes.some((item) => typeof item !== 'string') || body.requirement_codes.length > 50)) {
+      return { ok: false as const, error: { code: 'validation_failed', message: 'requirement_codes 必须为不超过 50 条的需求编码字符串数组' } };
     }
 
     return await projectUc.createTask({
@@ -165,8 +165,8 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
 
   app.patch<{ Params: { task_code: string }; Body: Record<string, unknown> }>('/tasks/:task_code/contract', async (request) => {
     const body = request.body ?? {};
-    if (body.requirement_codes !== undefined && (!Array.isArray(body.requirement_codes) || body.requirement_codes.some((item) => typeof item !== 'string'))) {
-      return { ok: false as const, error: { code: 'validation_failed', message: 'requirement_codes 必须为需求编码字符串数组' } };
+    if (body.requirement_codes !== undefined && (!Array.isArray(body.requirement_codes) || body.requirement_codes.some((item) => typeof item !== 'string') || body.requirement_codes.length > 50)) {
+      return { ok: false as const, error: { code: 'validation_failed', message: 'requirement_codes 必须为不超过 50 条的需求编码字符串数组' } };
     }
     return await taskService.updateTaskContract({
       taskCode: request.params.task_code,

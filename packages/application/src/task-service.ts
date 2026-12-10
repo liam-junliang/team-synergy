@@ -904,7 +904,7 @@ export function createTaskService(db: Db) {
         requirement_document_code: requirementDocument?.code ?? null,
         source_requirement_revision: requirementRevision?.revision ?? null,
         source_document_revision: sourceDocumentRevision?.revision ?? null,
-        requirement_source_changed: Boolean(requirement && requirementRevision && requirement.current_revision !== requirementRevision.revision),
+        requirement_source_changed: linkedRequirements.some((item) => item.source_changed),
         requirement_document_source_changed: Boolean(requirementDocument && sourceDocumentRevision && requirementDocument.current_revision !== sourceDocumentRevision.revision),
         requirement_title: primaryLinked?.title ?? null,
         requirement_body: primaryLinked?.body ?? null,

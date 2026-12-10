@@ -554,6 +554,7 @@ function TaskDetailModal({ taskId, projectCode, onClose, viewerCode }: {
     onSuccess: (updated) => {
       queryClient.setQueryData(['task', taskId], updated);
       void queryClient.invalidateQueries({ queryKey: ['tasks', projectCode] });
+      void queryClient.invalidateQueries({ queryKey: ['requirements', projectCode] });
       void queryClient.invalidateQueries({ queryKey: ['task-history', taskId] });
       void queryClient.invalidateQueries({ queryKey: ['task-web-workflow', taskId] });
       void queryClient.invalidateQueries({ queryKey: ['project-task-workflow', projectCode] });

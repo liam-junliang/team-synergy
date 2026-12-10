@@ -55,7 +55,7 @@ read_project_material  {"projectCode":"PROJECT_CODE","sourceCitation":"SOURCE_CI
 query_project_wiki_graph  {"projectCode":"PROJECT_CODE","query":"KEYWORD"}
 ```
 
-For local CLI workflows, specify the project and use `tsp docs index`, `tsp docs glob`, `tsp docs grep`, `tsp docs read`, or `tsp docs graph --project PROJECT_CODE` (to inspect the project Wiki knowledge graph).
+For local CLI workflows, specify the project and use `tsp docs index`, `tsp docs glob`, `tsp docs grep`, `tsp docs read`, or `tsp docs graph --project PROJECT_CODE --query KEYWORD` (to inspect the project Wiki knowledge graph; `--path`, `--source`, or `--node` can also set the anchor).
 
 ### Archive durable material and link individual evidence
 
@@ -73,7 +73,7 @@ Use `list_project_features`, `list_project_materials`, and the code tools to loo
 tsp feature list --project PROJECT_CODE
 tsp requirement show REQUIREMENT_CODE
 tsp requirement update REQUIREMENT_CODE --body-file req.md
-tsp requirement-doc revise DOC_CODE --body-file doc.md --change-summary "CHANGE_SUMMARY"
+tsp requirement-doc revise DOC_CODE --body-file doc.md --change "CHANGE_SUMMARY"
 tsp design list --project PROJECT_CODE
 tsp design show PROTOTYPE_CODE
 tsp architecture list --project PROJECT_CODE

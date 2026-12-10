@@ -135,23 +135,25 @@ test('Agent usage guide links and renders the corresponding Markdown manual inde
   assert.match(localized, /Auto-fill example commands with the current project code/);
   assert.match(localized, /Copy quick brief for Agent/);
   assert.match(localized, /30-second scenario cheat sheet/);
-  assert.match(localized, /tsp docs graph --project 19Q4K7PDARXQ9JHW6R6F/);
+  assert.match(localized, /tsp docs graph --project 19Q4K7PDARXQ9JHW6R6F --query KEYWORD/);
   assert.match(localized, /list_project_materials  \{&quot;projectCode&quot;:&quot;19Q4K7PDARXQ9JHW6R6F&quot;,&quot;limit&quot;:10\}/);
   assert.match(localized, /Start with the HTTP Connector/);
   assert.match(localized, /Confirm it through the connection tools before use/);
   assert.match(localized, /<button[^>]*>Copy<\/button>/);
   for (const command of [
     'read_connector_skill', 'search_tools', 'tsp tools call get_connection_context', 'read_project_material', 'read_memory_sources', 'query_code_graph',
-    'query_project_wiki_graph', 'tsp docs graph', 'tsp requirement-doc revise', 'tsp requirement update', 'tsp doctor', 'tsp task attach TASK_CODE --profile builder --workspace .',
+    'query_project_wiki_graph', 'tsp docs graph --project 19Q4K7PDARXQ9JHW6R6F --query KEYWORD', 'tsp requirement-doc revise DOC_CODE --body-file doc.md --change', 'tsp requirement update', 'tsp doctor', 'tsp task attach TASK_CODE --profile builder --workspace .',
     'create_task_draft', 'record_test_execution', 'submit_task_evidence', 'artifact.uri', 'artifact.content_hash',
     'tsp.cmd task create', 'tsp task assign', 'tsp task claim TASK_CODE --profile builder',
     'tsp task submit', 'tsp task claim TASK_CODE --profile verifier', 'tsp task verify', 'tsp task close',
   ]) assert.ok(localized.includes(command), command);
-  assert.doesNotMatch(localized, /Copy instructions|Loading the usage guide/);
-  assert.equal(guide.applyGuideProjectCode('tsp docs graph --project PROJECT_CODE', 'P123'), 'tsp docs graph --project P123');
-  assert.equal(guide.applyGuideProjectCode('tsp docs graph --project PROJECT_CODE'), 'tsp docs graph --project PROJECT_CODE');
-  assert.match(guide.buildConciseAgentGuidePrompt('zh-CN', 'P123'), /tsp docs graph --project P123[\s\S]*tsp task attach[\s\S]*\/agent\/memory/);
-  assert.match(guide.buildConciseAgentGuidePrompt('en-US'), /tsp docs graph --project PROJECT_CODE[\s\S]*tsp task attach[\s\S]*\/agent\/memory/);
+  assert.doesNotMatch(localized, /Copy instructions|Loading the usage guide|--change-summary/);
+  assert.equal(guide.applyGuideProjectCode('tsp docs graph --project PROJECT_CODE --query KEYWORD', 'P123'), 'tsp docs graph --project P123 --query KEYWORD');
+  assert.equal(guide.applyGuideProjectCode('tsp docs graph --project PROJECT_CODE --query KEYWORD'), 'tsp docs graph --project PROJECT_CODE --query KEYWORD');
+  assert.match(guide.buildConciseAgentGuidePrompt('zh-CN', 'P123'), /tsp docs graph --project P123 --query KEYWORD[\s\S]*tsp task attach[\s\S]*--change[\s\S]*\/agent\/memory/);
+  assert.match(guide.buildConciseAgentGuidePrompt('en-US'), /tsp docs graph --project PROJECT_CODE --query KEYWORD[\s\S]*tsp task attach[\s\S]*--change[\s\S]*\/agent\/memory/);
+  assert.doesNotMatch(guide.buildConciseAgentGuidePrompt('zh-CN', 'P123'), /--change-summary/);
+  assert.doesNotMatch(guide.buildConciseAgentGuidePrompt('en-US'), /--change-summary/);
   const shell = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(shell, /rel="help" href="\/agent\/guide\.zh-CN\.md"/);
   assert.match(shell, /rel="help" href="\/agent\/guide\.en-US\.md"/);

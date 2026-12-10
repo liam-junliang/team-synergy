@@ -16,6 +16,8 @@ export interface TaskRequirementLinkRow {
   sort_order: number;
 }
 
+export const MAX_TASK_LINKED_REQUIREMENTS = 50;
+
 export function normalizeTaskRequirementCodes(
   requirementCode?: string | null,
   requirementCodes?: string[],
@@ -25,7 +27,11 @@ export function normalizeTaskRequirementCodes(
     ...(typeof requirementCode === 'string' && requirementCode.trim() ? [requirementCode.trim()] : []),
     ...(requirementCodes ?? []).map((code) => code.trim()).filter(Boolean),
   ];
-  return [...new Set(raw)];
+  const deduped = [...new Set(raw)];
+  if (deduped.length > MAX_TASK_LINKED_REQUIREMENTS) {
+    throw new DomainError('validation_failed', `单个任务最多关联 ${MAX_TASK_LINKED_REQUIREMENTS} 条需求`);
+  }
+  return deduped;
 }
 
 export async function assertTaskRequirementInProject(

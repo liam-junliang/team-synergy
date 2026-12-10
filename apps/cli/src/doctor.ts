@@ -143,10 +143,10 @@ export function registerDoctorCommand(
 
         const effectiveCredentialSource = explicitToken
           ? tokenSource
-          : authConfig
-            ? 'device_profile'
-            : explicitPrincipal
-              ? (process.env.TSP_PRINCIPAL_CODE?.trim() ? 'TSP_PRINCIPAL_CODE' : 'ACP_PRINCIPAL_CODE')
+          : explicitPrincipal
+            ? (process.env.TSP_PRINCIPAL_CODE?.trim() ? 'TSP_PRINCIPAL_CODE' : 'ACP_PRINCIPAL_CODE')
+            : authConfig
+              ? 'device_profile'
               : 'none';
 
         const issues: DoctorIssue[] = [];

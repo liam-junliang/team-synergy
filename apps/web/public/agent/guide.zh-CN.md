@@ -55,7 +55,7 @@ read_project_material  {"projectCode":"PROJECT_CODE","sourceCitation":"SOURCE_CI
 query_project_wiki_graph  {"projectCode":"PROJECT_CODE","query":"KEYWORD"}
 ```
 
-本机 CLI 对应 `tsp docs index`、`tsp docs glob`、`tsp docs grep`、`tsp docs read` 与 `tsp docs graph --project PROJECT_CODE`（查看项目资料与 Wiki 知识图谱关联），指定目标项目后执行。
+本机 CLI 对应 `tsp docs index`、`tsp docs glob`、`tsp docs grep`、`tsp docs read` 与 `tsp docs graph --project PROJECT_CODE --query KEYWORD`（查看项目资料与 Wiki 知识图谱关联，也可用 `--path` / `--source` / `--node` 指定锚点），指定目标项目后执行。
 
 ### 归档长期资料，关联单次证据
 
@@ -73,7 +73,7 @@ query_project_wiki_graph  {"projectCode":"PROJECT_CODE","query":"KEYWORD"}
 tsp feature list --project PROJECT_CODE
 tsp requirement show REQUIREMENT_CODE
 tsp requirement update REQUIREMENT_CODE --body-file req.md
-tsp requirement-doc revise DOC_CODE --body-file doc.md --change-summary "CHANGE_SUMMARY"
+tsp requirement-doc revise DOC_CODE --body-file doc.md --change "CHANGE_SUMMARY"
 tsp design list --project PROJECT_CODE
 tsp design show PROTOTYPE_CODE
 tsp architecture list --project PROJECT_CODE

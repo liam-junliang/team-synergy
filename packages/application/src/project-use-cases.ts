@@ -398,14 +398,6 @@ export function createProjectUseCases(db: Db) {
       }
 
       const requestedRequirementCodes = normalizeTaskRequirementCodes(cmd.requirementCode, cmd.requirementCodes) ?? [];
-      const resolvedRequirements: ResolvedTaskRequirement[] = await resolveTaskRequirementsForProject(
-        db,
-        feature.project_id,
-        requestedRequirementCodes,
-      );
-      let requirementId: bigint | null = resolvedRequirements[0]?.requirement.id ?? null;
-      let sourceRequirementRevisionId: bigint | null = resolvedRequirements[0]?.sourceRequirementRevisionId ?? null;
-      let sourceDocumentRevisionId: bigint | null = resolvedRequirements[0]?.sourceDocumentRevisionId ?? null;
 
       let defectId: bigint | null = null;
       if (cmd.source === 'defect-fix') {
@@ -458,7 +450,14 @@ export function createProjectUseCases(db: Db) {
           }
         }
         let requirementBaselineId: bigint | null = null;
-        const txRequirements = resolvedRequirements.map((item) => ({ ...item }));
+        const txRequirements: ResolvedTaskRequirement[] = await resolveTaskRequirementsForProject(
+          tx,
+          feature.project_id,
+          requestedRequirementCodes,
+        );
+        let requirementId: bigint | null = txRequirements[0]?.requirement.id ?? null;
+        let sourceRequirementRevisionId: bigint | null = txRequirements[0]?.sourceRequirementRevisionId ?? null;
+        let sourceDocumentRevisionId: bigint | null = txRequirements[0]?.sourceDocumentRevisionId ?? null;
         if (cmd.requirementBaselineCode) {
           const [project] = await tx.select().from(schema.projects).where(eq(schema.projects.id, feature.project_id)).for('share').limit(1);
           const [activePrincipal] = await tx.select().from(schema.users).where(eq(schema.users.id, principal.id)).for('share').limit(1);
