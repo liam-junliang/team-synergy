@@ -7,6 +7,7 @@ import { memoryTurnGuidance, PublicCodeSchema } from '@team-synergy/contracts';
 import { createApiClient, type ApiResult } from './api-client.js';
 import { localDeviceFingerprint, readAuthConfig } from './auth-store.js';
 import { normalizeApiUrl } from './device-identity.js';
+import { configuredApiUrl } from './env.js';
 import { identifyBoundProject } from './project-binding.js';
 import { experienceWriteFlags } from './agent-experience-options.js';
 
@@ -24,8 +25,9 @@ function resolveMemoryContext(requestTimeoutMs: number, explicitProjectCode?: st
   const project = explicitProjectCode === undefined ? identifyBoundProject(process.cwd()) : null;
   if (!project && explicitProjectCode === undefined) throw new DomainError('project_binding_required', '请先在工作区绑定项目');
   const api = normalizeApiUrl(auth.api_url);
+  const envApi = configuredApiUrl();
   if ((project && normalizeApiUrl(project.binding.api_url) !== api) ||
-      (process.env.ACP_API_URL && normalizeApiUrl(process.env.ACP_API_URL) !== api)) {
+      (envApi && normalizeApiUrl(envApi) !== api)) {
     throw new DomainError('memory_api_mismatch', '工作区 API 地址与本机登录地址不一致');
   }
   const root = realpathSync.native(project ? path.dirname(path.dirname(project.path)) : process.cwd());
@@ -60,7 +62,8 @@ export function personalMemoryContext(requestTimeoutMs = 12000) {
   const auth = readAuthConfig();
   if (!auth?.device_token) throw new DomainError('login_required', '请先登录 tsp');
   const api = normalizeApiUrl(auth.api_url);
-  if (process.env.ACP_API_URL && normalizeApiUrl(process.env.ACP_API_URL) !== api) {
+  const envApi = configuredApiUrl();
+  if (envApi && normalizeApiUrl(envApi) !== api) {
     throw new DomainError('memory_api_mismatch', 'API 地址与本机登录地址不一致');
   }
   const client = createApiClient({ baseUrl: api, deviceToken: auth.device_token, redirect: 'error', requestTimeoutMs });

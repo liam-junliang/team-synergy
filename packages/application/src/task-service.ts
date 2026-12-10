@@ -283,8 +283,9 @@ export function createTaskService(db: Db) {
       .innerJoin(schema.features, eq(schema.features.id, schema.tasks.feature_id)).where(condition);
     const total = countRow?.total ?? 0;
     const joinedRows = await db.select({ task: schema.tasks, featureCode: schema.features.code,
-      assigneeCode: schema.users.code, defectCode: schema.defects.code }).from(schema.tasks)
+      projectCode: schema.projects.code, assigneeCode: schema.users.code, defectCode: schema.defects.code }).from(schema.tasks)
       .innerJoin(schema.features, eq(schema.features.id, schema.tasks.feature_id))
+      .innerJoin(schema.projects, eq(schema.projects.id, schema.features.project_id))
       .leftJoin(schema.users, eq(schema.users.id, schema.tasks.assignee_principal_id))
       .leftJoin(schema.defects, eq(schema.defects.id, schema.tasks.defect_id))
       .where(condition).orderBy(desc(schema.tasks.created_at), desc(schema.tasks.id)).limit(limit).offset(offset);
@@ -309,8 +310,9 @@ export function createTaskService(db: Db) {
       }
     }
 
-    const data = joinedRows.map(({ task, featureCode, assigneeCode, defectCode }) => ({
+    const data = joinedRows.map(({ task, featureCode, projectCode, assigneeCode, defectCode }) => ({
       task_code: task.code,
+      project_code: projectCode,
       feature_code: featureCode,
       defect_code: defectCode,
       title: task.title,

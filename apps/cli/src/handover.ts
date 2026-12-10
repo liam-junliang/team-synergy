@@ -9,6 +9,7 @@ import { DomainError } from '@team-synergy/domain';
 import { preflightHandoverWorkspace, publishHandoverWorkspace, restoreHandoverWorkspace, verifyHandoverWorkspace, type HandoverWorkspaceManifest } from '@team-synergy/integrations';
 import { createApiClient, type ApiResult } from './api-client.js';
 import { authDirectory, localDeviceFingerprint, matchesLocalDeviceFingerprint, readAuthConfig } from './auth-store.js';
+import { configuredApiUrl, configuredDeviceToken } from './env.js';
 import { identifyBoundProject } from './project-binding.js';
 import { readRepositoryRegistry } from './project-workspace.js';
 import { PROJECT_HOME_ROLES, renderDesignSourceReference, type ProjectHomeRole } from './pack.js';
@@ -80,8 +81,8 @@ function renderContinuationPack(code: string, context: DownloadedContext, summar
 }
 function client() {
   const bound = identifyBoundProject(process.cwd());
-  const baseUrl = process.env.ACP_API_URL || readAuthConfig()?.api_url || bound?.binding.api_url;
-  if (!baseUrl) throw new DomainError('api_required', '请先登录或绑定项目并设置 ACP_API_URL');
+  const baseUrl = configuredApiUrl() || readAuthConfig()?.api_url || bound?.binding.api_url;
+  if (!baseUrl) throw new DomainError('api_required', '请先登录或绑定项目并设置 TSP_API_URL（或 ACP_API_URL）');
   return createApiClient({ baseUrl });
 }
 async function mutate<T>(code: string, operation: string, body: unknown = {}, method: 'POST' | 'PUT' = 'POST', route?: string): Promise<T> {
@@ -186,8 +187,8 @@ export function registerHandoverCommands(program: Command, task: Command): void 
     const briefPath = renderContinuationPack(code, stored.context, stored.context.summary, { note: '激活时服务端再次检查当前来源版本' }, skills);
     const activated = state.activated ?? await mutate<NonNullable<LocalState['activated']>>(code, 'activate', { version: (await detail(code)).version, attempt_code: state.attempt_code, context_snapshot_hash: state.context_snapshot_hash });
     const auth = readAuthConfig();
-    const token = process.env.ACP_DEVICE_TOKEN || process.env.ACP_TOKEN || auth?.device_token;
-    const apiUrl = (process.env.ACP_API_URL || auth?.api_url || identifyBoundProject(process.cwd())?.binding.api_url || '').replace(/\/+$/, '');
+    const token = configuredDeviceToken() || auth?.device_token;
+    const apiUrl = (configuredApiUrl() || auth?.api_url || identifyBoundProject(process.cwd())?.binding.api_url || '').replace(/\/+$/, '');
     const fingerprint = token ? localDeviceFingerprint(apiUrl, token) : undefined;
     if (state.activated && (state.api_url !== apiUrl || !token || !matchesLocalDeviceFingerprint(apiUrl, token, state.credential_fingerprint))) throw new DomainError('handover_device_conflict', '本地交接激活记录属于其他服务或设备');
     if (activated.lease.expires_at && Date.parse(activated.lease.expires_at) <= Date.now() + 5000) activated.lease = unwrap(await client().request('POST', `/runs/${encodeURIComponent(activated.run_code)}/lease`, { execution_epoch: activated.execution_epoch }));
@@ -195,7 +196,7 @@ export function registerHandoverCommands(program: Command, task: Command): void 
     state.credential_fingerprint = fingerprint;
     state.activated = activated; save(code, state);
     if (options.agentCommand) { state.keys['agent-start'] ??= randomUUID(); save(code, state); }
-    const started = options.agentCommand ? agentd(['start', '--run', activated.run_code, '--workspace', state.workspace_path, '--agent-command', options.agentCommand, '--prompt', briefPath, '--start-key', state.keys['agent-start'] ?? ''], { ACP_RUN_LEASE_TOKEN: activated.lease.lease_token, ACP_EXECUTION_EPOCH: String(activated.execution_epoch) }) : undefined;
+    const started = options.agentCommand ? agentd(['start', '--run', activated.run_code, '--workspace', state.workspace_path, '--agent-command', options.agentCommand, '--prompt', briefPath, '--start-key', state.keys['agent-start'] ?? ''], { TSP_RUN_LEASE_TOKEN: activated.lease.lease_token, TSP_EXECUTION_EPOCH: String(activated.execution_epoch), ACP_RUN_LEASE_TOKEN: activated.lease.lease_token, ACP_EXECUTION_EPOCH: String(activated.execution_epoch) }) : undefined;
     return { run_code: activated.run_code, workspace_code: activated.workspace_code, execution_epoch: activated.execution_epoch, workspace_path: state.workspace_path, context_path: contextPath, brief_path: briefPath, ...(started ? { session: started } : {}) };
   }));
   const context = program.command('context').description('读取固定版本共享上下文和版本漂移');

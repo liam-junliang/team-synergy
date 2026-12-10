@@ -4,6 +4,7 @@ import { DomainError } from '@team-synergy/domain';
 import { createApiClient } from './api-client.js';
 import { localDeviceFingerprint, readAuthConfig } from './auth-store.js';
 import { normalizeApiUrl } from './device-identity.js';
+import { configuredApiUrl } from './env.js';
 import { identifyBoundProject } from './project-binding.js';
 import { memoryContext, valueOf } from './memory.js';
 
@@ -30,7 +31,8 @@ export function createAgentConnection(options: { projectCode?: string; lockProje
     const identity = createHash('sha256').update(JSON.stringify([api, auth.user_code,
       localDeviceFingerprint(api, auth.device_token), auth.device_token])).digest('hex');
     if (accountIdentity && identity !== accountIdentity) throw new DomainError('memory_binding_changed', '登录身份已变化，请重启 Agent 工具连接');
-    if (process.env.ACP_API_URL && normalizeApiUrl(process.env.ACP_API_URL) !== api) {
+    const envApi = configuredApiUrl();
+    if (envApi && normalizeApiUrl(envApi) !== api) {
       throw new DomainError('memory_api_mismatch', 'API 地址与本机登录地址不一致');
     }
     accountIdentity ??= identity;
