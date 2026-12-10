@@ -118,6 +118,32 @@ try {
   if (platform !== 'win32') await fs.chmod(path.join(payload, 'runtime/node'), 0o755);
   for (const [command, app] of [['tsp', 'cli'], ['agentd', 'agentd']]) {
     await fs.writeFile(path.join(payload, `${command}.cmd`), `@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0apps\\${app}\\dist\\index.js" %*\r\n`);
+    await fs.writeFile(path.join(payload, `${command}.ps1`), command === 'tsp'
+      ? [
+          "$ErrorActionPreference = 'Stop'",
+          '$tspParts = New-Object System.Collections.Generic.List[string]',
+          'for ($i = 0; $i -lt $args.Count; $i++) {',
+          '  $tspItem = $args[$i]',
+          "  $tspVal = if ($tspItem -is [System.Array]) { ($tspItem | ForEach-Object { [string]$_ }) -join ',' } else { [string]$tspItem }",
+          '  $tspParts.Add((ConvertTo-Json -Compress -InputObject $tspVal))',
+          '}',
+          '$tspPrev = $env:TSP_ARGV_JSON',
+          'try {',
+          "  $env:TSP_ARGV_JSON = '[' + ($tspParts -join ',') + ']'",
+          `  & (Join-Path $PSScriptRoot "runtime\\node.exe") (Join-Path $PSScriptRoot "apps\\${app}\\dist\\index.js")`,
+          '  exit $LASTEXITCODE',
+          '} finally {',
+          '  if ($null -eq $tspPrev) { Remove-Item Env:TSP_ARGV_JSON -ErrorAction SilentlyContinue }',
+          '  else { $env:TSP_ARGV_JSON = $tspPrev }',
+          '}',
+          '',
+        ].join('\r\n')
+      : [
+          "$ErrorActionPreference = 'Stop'",
+          `& (Join-Path $PSScriptRoot "runtime\\node.exe") (Join-Path $PSScriptRoot "apps\\${app}\\dist\\index.js") @args`,
+          'exit $LASTEXITCODE',
+          '',
+        ].join('\r\n'));
     await fs.writeFile(path.join(payload, command), `#!/bin/sh\nTSP_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$TSP_ROOT/runtime/node" "$TSP_ROOT/apps/${app}/dist/index.js" "$@"\n`, { mode: 0o755 });
   }
   const version = JSON.parse(await fs.readFile(path.join(root, 'apps/cli/package.json'), 'utf8')).version;

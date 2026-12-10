@@ -14,6 +14,7 @@ import { designPrototypeContentMetadata, designPrototypeRevisionColumns } from '
 import { collectProjectStandardsDocuments } from './project-standards.js';
 import { assertProjectAccess, effectiveProjectMember, isProjectManager } from './project-access.js';
 import { copyRunSkills, resolveRunSkillManifest } from './skills-run.js';
+import { listTaskRequirementLinks } from './task-requirements.js';
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type Task = typeof schema.tasks.$inferSelect;
@@ -111,11 +112,12 @@ async function compileContext(tx: Tx, access: Access) {
         pinned_revision: item.revision, current_revision: head?.current_revision ?? -1 });
     }
   }
-  if (task.requirement_id) {
-    const [head] = await tx.select().from(schema.requirements).where(eq(schema.requirements.id, task.requirement_id)).limit(1);
+  const requirementLinks = await listTaskRequirementLinks(tx, task);
+  for (const link of requirementLinks) {
+    const [head] = await tx.select().from(schema.requirements).where(eq(schema.requirements.id, link.requirement_id)).limit(1);
     if (!head) throw new DomainError('context_source_missing', '任务需求已不可用');
-    const [revision] = await tx.select().from(schema.requirementRevisions).where(task.source_requirement_revision_id
-      ? and(eq(schema.requirementRevisions.id, task.source_requirement_revision_id), eq(schema.requirementRevisions.requirement_id, head.id))
+    const [revision] = await tx.select().from(schema.requirementRevisions).where(link.source_requirement_revision_id
+      ? and(eq(schema.requirementRevisions.id, link.source_requirement_revision_id), eq(schema.requirementRevisions.requirement_id, head.id))
       : and(eq(schema.requirementRevisions.requirement_id, head.id), eq(schema.requirementRevisions.revision, head.current_revision))).limit(1);
     if (!revision) throw new DomainError('context_source_missing', '任务固定需求版本不存在');
     if (revision.revision !== head.current_revision) baselineConflicts.push({ source: `requirement:${head.code}`, pinned_revision: revision.revision, current_revision: head.current_revision });

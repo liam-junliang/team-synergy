@@ -100,7 +100,7 @@ async function fixture() {
   await db.insert(schema.devices).values({ code: code(8), principal_id: IDS.user, credential_hash: createHash('sha256').update(deviceToken).digest('hex'), created_at: '2026-01-01T00:00:00.000Z' });
   let app = await buildServer({ db, logger: false });
   const apiUrl = await app.listen({ host: '127.0.0.1', port: 0 });
-  const env = { ...process.env, TSP_DATABASE_URL: 'postgres://invalid:invalid@127.0.0.1:1/must_not_connect', ACP_API_URL: apiUrl, ACP_DEVICE_TOKEN: deviceToken, AGENTCTL_HOME: path.join(root, 'auth'), AGENTD_HOME: path.join(root, 'journal'), AGENTD_WATCHDOG_INTERVAL_MS: '250' };
+  const env = { ...process.env, TSP_DATABASE_URL: 'postgres://invalid:invalid@127.0.0.1:1/must_not_connect', TSP_API_URL: '', TSP_DEVICE_TOKEN: '', TSP_TOKEN: '', TSP_HOME: '', TSP_RUN_LEASE_TOKEN: '', TSP_EXECUTION_EPOCH: '', ACP_API_URL: apiUrl, ACP_DEVICE_TOKEN: deviceToken, AGENTCTL_HOME: path.join(root, 'auth'), AGENTD_HOME: path.join(root, 'journal'), AGENTD_WATCHDOG_INTERVAL_MS: '250' };
   const invoke = (entry, args, overrides = {}, workingDirectory = repo) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [entry, ...args], {
       cwd: workingDirectory,
@@ -194,7 +194,7 @@ test('a proxy restart is a transient transport failure while explicit auth revoc
 
 test('tsp commands and a detached agentd share one rotation, survive API restart, and stop on device revocation', { timeout: 25_000 }, async () => {
   const f = await fixture();
-  const local = { ACP_DEVICE_TOKEN: '', ACP_TOKEN: '', ACP_DEVICE_SESSION_CODE: '' };
+  const local = { TSP_DEVICE_TOKEN: '', TSP_TOKEN: '', ACP_DEVICE_TOKEN: '', ACP_TOKEN: '', ACP_DEVICE_SESSION_CODE: '' };
   const directory = path.join(f.root, 'auth');
   const readProfile = () => JSON.parse(readFileSync(path.join(directory, 'auth.json'), 'utf8'));
   const bindToken = 'isolated-agentd-renewal-fixture';
@@ -284,6 +284,7 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
     const env = {
       ...process.env,
       TSP_DATABASE_URL: 'postgres://invalid:invalid@127.0.0.1:1/must_not_connect',
+      TSP_API_URL: '', TSP_DEVICE_TOKEN: undefined, TSP_TOKEN: undefined, TSP_HOME: '',
       ACP_API_URL: f.apiUrl, ACP_DEVICE_TOKEN: undefined, ACP_TOKEN: undefined, ACP_DEVICE_SESSION_CODE: undefined,
       AGENTCTL_HOME: authDir, AGENTD_HOME: path.join(f.root, 'journal'),
       AGENTD_WATCHDOG_INTERVAL_MS: '250',

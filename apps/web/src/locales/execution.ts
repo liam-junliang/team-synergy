@@ -651,7 +651,10 @@ const messages: Record<string, string> = {
   "{source}：任务固定修订 {pinned}，当前为修订 {current}。": "{source}: task revision {pinned}, current revision {current}.",
   "{source}在准备交接后发生了变化。": "{source} changed after handover preparation.",
   "正在查看历史版本 r{revision}，图源、预览与说明均来自该版本。": "Viewing revision r{revision}. Source, preview, and notes are from this revision.",
-  "账号 {account} 正在使用临时初始密码。完成修改后才能进入团队和项目。": "Account {account} is using a temporary initial password. Set a new password to access teams and projects."
+  "账号 {account} 正在使用临时初始密码。完成修改后才能进入团队和项目。": "Account {account} is using a temporary initial password. Set a new password to access teams and projects.",
+  "{count} 条关联需求": "{count} linked requirements",
+  "{value0} 条需求 · {value1} 个需求验收": "{value0} requirements · {value1} requirement criteria",
+  "关联需求（可多选）": "Linked requirements (multi-select)"
 };
 
 export default messages;

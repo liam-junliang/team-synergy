@@ -32,7 +32,7 @@ const tokenPattern = /^[a-f0-9]{64}$/;
 const renewEarlyMs = 5 * 60_000;
 
 export function deviceSessionDirectory(): string {
-  return path.resolve(process.env.AGENTCTL_HOME || path.join(homedir(), '.agentctl'));
+  return path.resolve(process.env.TSP_HOME?.trim() || process.env.AGENTCTL_HOME?.trim() || path.join(homedir(), '.agentctl'));
 }
 
 export function readDeviceProfile(directory = deviceSessionDirectory()): DeviceProfile | null {

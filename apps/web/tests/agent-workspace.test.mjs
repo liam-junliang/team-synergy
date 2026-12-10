@@ -132,16 +132,28 @@ test('Agent usage guide links and renders the corresponding Markdown manual inde
   assert.match(localized, /aria-label="Contents"/);
   assert.match(localized, /href="\/agent\/guide\.en-US\.md"[^>]*>Read Markdown<\/a>/);
   assert.match(localized, /Candidate project from this page[^<]*<\/span><code[^>]*>19Q4K7PDARXQ9JHW6R6F<\/code>/);
+  assert.match(localized, /Auto-fill example commands with the current project code/);
+  assert.match(localized, /Copy quick brief for Agent/);
+  assert.match(localized, /30-second scenario cheat sheet/);
+  assert.match(localized, /tsp docs graph --project 19Q4K7PDARXQ9JHW6R6F --query KEYWORD/);
+  assert.match(localized, /list_project_materials  \{&quot;projectCode&quot;:&quot;19Q4K7PDARXQ9JHW6R6F&quot;,&quot;limit&quot;:10\}/);
   assert.match(localized, /Start with the HTTP Connector/);
   assert.match(localized, /Confirm it through the connection tools before use/);
   assert.match(localized, /<button[^>]*>Copy<\/button>/);
   for (const command of [
     'read_connector_skill', 'search_tools', 'tsp tools call get_connection_context', 'read_project_material', 'read_memory_sources', 'query_code_graph',
+    'query_project_wiki_graph', 'tsp docs graph --project 19Q4K7PDARXQ9JHW6R6F --query KEYWORD', 'tsp requirement-doc revise DOC_CODE --body-file doc.md --change', 'tsp requirement update', 'tsp doctor', 'tsp task attach TASK_CODE --profile builder --workspace .',
     'create_task_draft', 'record_test_execution', 'submit_task_evidence', 'artifact.uri', 'artifact.content_hash',
     'tsp.cmd task create', 'tsp task assign', 'tsp task claim TASK_CODE --profile builder',
     'tsp task submit', 'tsp task claim TASK_CODE --profile verifier', 'tsp task verify', 'tsp task close',
   ]) assert.ok(localized.includes(command), command);
-  assert.doesNotMatch(localized, /Copy instructions|Loading the usage guide/);
+  assert.doesNotMatch(localized, /Copy instructions|Loading the usage guide|--change-summary/);
+  assert.equal(guide.applyGuideProjectCode('tsp docs graph --project PROJECT_CODE --query KEYWORD', 'P123'), 'tsp docs graph --project P123 --query KEYWORD');
+  assert.equal(guide.applyGuideProjectCode('tsp docs graph --project PROJECT_CODE --query KEYWORD'), 'tsp docs graph --project PROJECT_CODE --query KEYWORD');
+  assert.match(guide.buildConciseAgentGuidePrompt('zh-CN', 'P123'), /tsp docs graph --project P123 --query KEYWORD[\s\S]*tsp task attach[\s\S]*--change[\s\S]*\/agent\/memory/);
+  assert.match(guide.buildConciseAgentGuidePrompt('en-US'), /tsp docs graph --project PROJECT_CODE --query KEYWORD[\s\S]*tsp task attach[\s\S]*--change[\s\S]*\/agent\/memory/);
+  assert.doesNotMatch(guide.buildConciseAgentGuidePrompt('zh-CN', 'P123'), /--change-summary/);
+  assert.doesNotMatch(guide.buildConciseAgentGuidePrompt('en-US'), /--change-summary/);
   const shell = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(shell, /rel="help" href="\/agent\/guide\.zh-CN\.md"/);
   assert.match(shell, /rel="help" href="\/agent\/guide\.en-US\.md"/);
@@ -270,6 +282,8 @@ test('local connection guide supplies CLI tools without legacy MCP setup or devi
   assert.match(html, /Call tools through the CLI/);
   assert.doesNotMatch(html, /stdio|mcpServers|tsp mcp|tsp agent connect|Manual CLI and MCP/);
   assert.match(html, /tsp tools list/);
+  assert.match(html, /tsp auth whoami\ntsp auth status\ntsp doctor/);
+  assert.match(html, /tsp project list\ntsp task list --assigned-to me\ntsp docs index --project P --limit 10/);
   assert.match(html, /tsp tools call read_code_catalog --project P/);
   assert.match(html, /get_connection_context/);
   assert.match(html, /list_projects/);
@@ -325,6 +339,12 @@ test('Agent connection defaults to HTTP Connector and offers local setup when th
   assert.match(remote, /aria-pressed="true"[^>]*>HTTP Connector \(recommended\)<\/button>/);
   assert.match(remote, /https:\/\/workspace\.example\/agent\/mcp/);
   assert.match(remote, /Add TeamSynergy Connector/);
+  assert.match(remote, /Comparison of connection methods/);
+  assert.match(remote, /Configuration templates for popular agent hosts/);
+  assert.match(remote, /claude mcp add --transport http teamsynergy https:\/\/workspace\.example\/agent\/mcp/);
+  assert.match(remote, /codex mcp add teamsynergy --url https:\/\/workspace\.example\/agent\/mcp/);
+  assert.match(remote, /Antigravity/);
+  assert.match(remote, /Generic remote HTTP MCP/);
   assert.ok(remote.includes('Connector service version 0.2.0'));
   assert.ok(remote.includes('Deployed commit 121212121212'));
   assert.ok(remote.includes('Tool catalog revision abababababab'));
@@ -379,7 +399,9 @@ test('local capture install requires an explicit check for the active account an
   assert.match(clear, /服务与项目权限检查通过/);
   assert.match(clear, /tsp auth whoami\ntsp project current<\/code>/);
   assert.match(clear, /<code>tsp memory native install --harness codex<\/code>/);
-  assert.match(clear, /href="\/account\/memory\?view=processing"/);
+  assert.match(clear, /href="\/agent\/memory\?project=P&amp;memory_view=processing"/);
+  assert.doesNotMatch(clear, /href="\/account\/memory/);
+  assert.match(clear, /Antigravity/);
 });
 
 test('both manuals describe remote HTTP authorization and explicit local capture without legacy MCP setup', () => {
@@ -391,6 +413,13 @@ test('both manuals describe remote HTTP authorization and explicit local capture
     assert.match(manual, /tsp project current\r?\ntsp memory native install --harness HARNESS\r?\ntsp memory native doctor --harness HARNESS/);
     assert.match(manual, /tsp memory native uninstall --harness HARNESS/);
     assert.match(manual, /\/hooks/);
+    assert.match(manual, /\/agent\/memory/);
+    assert.match(manual, /tsp task attach TASK_CODE --profile builder --workspace \./);
+    assert.match(manual, /query_project_wiki_graph/);
+    assert.match(manual, /tsp requirement-doc revise/);
+    assert.match(manual, /tsp doctor/);
+    assert.match(manual, /--timing/);
+    assert.doesNotMatch(manual, /账号的「我的记忆」|account's My Memory page/);
     assert.match(manual, locale === 'zh-CN' ? /配置连接不会自动开启会话采集/ : /Configuring a connection does not enable session capture/);
   }
 });
@@ -429,6 +458,10 @@ test('new UI messages have English translations and keep user-authored names unc
   for (const name of ['AgentWorkspace.tsx', 'RemoteMcpConnectionGuide.tsx', 'McpConsentWorkspace.tsx', 'McpPermissionFields.tsx', 'SkillsWorkbench.tsx', 'SkillDialogs.tsx', 'SkillShared.tsx', 'skills.ts']) {
     const source = readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8');
     for (const match of source.matchAll(/'([^'\n]*[\u4e00-\u9fff][^'\n]*)'/g)) assert.ok(i18n.englishMessages[match[1]], `missing ${match[1]}`);
+  }
+  const guideSource = readFileSync(new URL('../src/AgentUsageGuide.tsx', import.meta.url), 'utf8');
+  for (const match of guideSource.matchAll(/\bt\(\s*'([^'\n]*[\u4e00-\u9fff][^'\n]*)'/g)) {
+    assert.ok(i18n.englishMessages[match[1]], `missing AgentUsageGuide translation: ${match[1]}`);
   }
   i18n.setLocale('en-US', false);
   const html = render(workbench.SkillContentReader, { skill: { ...detail, name: '项目专属技能' }, busy: false, onEdit() {}, onAction() {}, onInstall() {} });

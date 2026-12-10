@@ -8,7 +8,7 @@ import LanguageSwitcher from './LanguageSwitcher';
 import { ProjectSwitcher } from './ProjectSwitcher';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Component, lazy, Suspense, useCallback, useEffect, useState, type CSSProperties, type ReactNode } from 'react';
-import { cancelTask, getProject, listFeatures, listMembers, listTasks, getTask, logoutWebSession, restoreWebSession, taskHistory, updateTaskContract, type AuthUser, type Feature, type Member, type TaskDetail as TaskDetailData, type TaskSummary, type UpdateTaskContractInput } from './api';
+import { cancelTask, getProject, listFeatures, listMembers, listRequirements, listTasks, getTask, logoutWebSession, restoreWebSession, taskHistory, updateTaskContract, type AuthUser, type Feature, type Member, type TaskDetail as TaskDetailData, type TaskSummary, type UpdateTaskContractInput } from './api';
 import { ApiError } from './apiError';
 import { DialogLayer } from './DialogLayer';
 import { STATUS_META, BOARD_COLUMNS, PROFILE_META, SOURCE_META, isStale } from './status';
@@ -448,6 +448,15 @@ function TaskContractEditor({ task, onCancel, onSave, saving, error }: {
   const [acceptance, setAcceptance] = useState(task.acceptance.length > 0 ? task.acceptance : [{ id: 'AC-1', text: '' }]);
   const [validationSeams, setValidationSeams] = useState(task.validation_seams.join('\n'));
   const [writablePaths, setWritablePaths] = useState((task.scope?.writable_paths ?? []).join('\n'));
+  const [requirementCodes, setRequirementCodes] = useState<string[]>(() => (
+    task.requirement_codes?.length ? [...task.requirement_codes] : (task.requirement_code ? [task.requirement_code] : [])
+  ));
+  const [requirementsTouched, setRequirementsTouched] = useState(false);
+  const projectRequirements = useQuery({
+    queryKey: ['requirements', task.project_code],
+    queryFn: () => listRequirements(task.project_code),
+    enabled: Boolean(task.project_code),
+  });
   const canSave = title.trim().length > 0 && acceptance.length > 0 && acceptance.every((item) => item.id.trim() && item.text.trim());
   return (
     <form
@@ -463,6 +472,7 @@ function TaskContractEditor({ task, onCancel, onSave, saving, error }: {
           acceptance: acceptance.map((item) => ({ id: item.id.trim(), text: item.text.trim() })),
           validation_seams: validationSeams.split('\n').map((item) => item.trim()).filter(Boolean),
           scope: writablePaths.trim() ? { writable_paths: writablePaths.split('\n').map((item) => item.trim()).filter(Boolean) } : null,
+          ...(requirementsTouched ? { requirement_codes: requirementCodes } : {}),
         });
       }}
     >
@@ -472,6 +482,37 @@ function TaskContractEditor({ task, onCancel, onSave, saving, error }: {
           </label>
           <label className="block text-xs font-semibold text-slate-600">{t("执行简报")}<textarea value={brief} onChange={(event) => setBrief(event.target.value)} rows={10} className="mt-2 w-full resize-y rounded-xl border border-slate-200 px-3 py-2.5 font-mono text-xs leading-6 text-slate-700 outline-none focus:border-cyan-500 focus:ring-2 focus:ring-cyan-100" />
           </label>
+          <fieldset className="rounded-xl border border-slate-200 p-3.5">
+            <legend className="px-1 text-xs font-semibold text-slate-600">{t("关联需求（可多选）")}</legend>
+            {projectRequirements.data?.length ? (
+              <div className="mt-2 max-h-40 space-y-1.5 overflow-y-auto">
+                {projectRequirements.data.map((req) => {
+                  const checked = requirementCodes.includes(req.code);
+                  return (
+                    <label key={req.code} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1 text-xs text-slate-700 hover:bg-slate-50">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 accent-cyan-700"
+                        checked={checked}
+                        onChange={(event) => {
+                          setRequirementsTouched(true);
+                          setRequirementCodes((codes) => (
+                            event.target.checked ? [...codes, req.code] : codes.filter((code) => code !== req.code)
+                          ));
+                        }}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="font-medium text-slate-800">{req.title}</span>
+                        <code className="ml-1.5 text-[10px] text-slate-400">{req.code}</code>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="mt-1 text-xs text-slate-400">{t("暂无可关联需求。")}</p>
+            )}
+          </fieldset>
         </div>
         <div className="space-y-4">
           <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -513,6 +554,7 @@ function TaskDetailModal({ taskId, projectCode, onClose, viewerCode }: {
     onSuccess: (updated) => {
       queryClient.setQueryData(['task', taskId], updated);
       void queryClient.invalidateQueries({ queryKey: ['tasks', projectCode] });
+      void queryClient.invalidateQueries({ queryKey: ['requirements', projectCode] });
       void queryClient.invalidateQueries({ queryKey: ['task-history', taskId] });
       void queryClient.invalidateQueries({ queryKey: ['task-web-workflow', taskId] });
       void queryClient.invalidateQueries({ queryKey: ['project-task-workflow', projectCode] });

@@ -55,6 +55,7 @@ const taskDraft = z.strictObject({
   profile: ProfileSchema.default('builder'),
   source: TaskSourceSchema.default('ad-hoc'),
   requirement_code: PublicCodeSchema.optional(),
+  requirement_codes: z.array(PublicCodeSchema).max(50).optional(),
   defect_code: PublicCodeSchema.optional(),
   acceptance: z.array(z.strictObject({ id: text(64), text: text(2000) })).min(1).max(30)
     .refine(items => new Set(items.map(item => item.id)).size === items.length, '验收项编号不可重复'),
@@ -429,6 +430,9 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       const item = result.data;
       return withTaskLink(actor.projectCode, {
         task_code: item.task_code, feature_code: item.feature_code, requirement_code: item.requirement_code,
+        requirement_codes: item.requirement_codes,
+        linked_requirements: item.linked_requirements.map(({ requirement_code, title, revision, document_code }) =>
+          ({ requirement_code, title, revision, document_code })),
         requirement_baseline_code: item.requirement_baseline_code, source_requirement_revision: item.source_requirement_revision,
         defect_code: item.defect_code, title: item.title, brief: item.brief, profile: item.profile, status: item.status,
         assignee_principal_code: item.assignee_principal_code, acceptance: item.acceptance, validation_seams: item.validation_seams,
@@ -473,6 +477,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       const result = await projects.createTask({
         principalCode: actor.principalCode, featureCode: args.feature_code, title: args.title, brief: args.brief,
         source: args.source, profile: args.profile, acceptance: args.acceptance, requirementCode: args.requirement_code,
+        requirementCodes: args.requirement_codes,
         defectCode: args.defect_code, dependsOnCodes: args.depends_on_codes, idempotencyKey: args.idempotency_key,
       });
       return withTaskLink(actor.projectCode, dataOf<object>(result));

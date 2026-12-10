@@ -130,6 +130,46 @@ if not defined TSP_CURRENT exit /b 1
 "@
     [IO.File]::WriteAllText((Join-Path $stage "$command.cmd"), $shim, [Text.Encoding]::ASCII)
     Move-Atomic (Join-Path $stage "$command.cmd") (Join-Path $bin "$command.cmd")
+    # Native PowerShell shim avoids cmd.exe %* argument splitting on JSON/spaces/--flag payloads
+    # and bypasses Windows PowerShell 5.1 native-command quote stripping via TSP_ARGV_JSON for tsp.
+    if ($command -eq 'tsp') {
+      $psShim = @"
+`$ErrorActionPreference = 'Stop'
+`$tspRoot = Split-Path -Parent `$PSScriptRoot
+`$tspPointer = Join-Path `$tspRoot '.tsp-current'
+if (-not [IO.File]::Exists(`$tspPointer)) { exit 1 }
+`$tspCurrent = ([IO.File]::ReadAllLines(`$tspPointer) | Select-Object -First 1)
+if (-not `$tspCurrent -or `$tspCurrent -cnotmatch '^([0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{16})-[a-zA-Z0-9]{8}`$') { exit 1 }
+`$tspParts = New-Object System.Collections.Generic.List[string]
+for (`$i = 0; `$i -lt `$args.Count; `$i++) {
+  `$tspItem = `$args[`$i]
+  `$tspVal = if (`$tspItem -is [System.Array]) { (`$tspItem | ForEach-Object { [string]`$_ }) -join ',' } else { [string]`$tspItem }
+  `$tspParts.Add((ConvertTo-Json -Compress -InputObject `$tspVal))
+}
+`$tspPrev = `$env:TSP_ARGV_JSON
+try {
+  `$env:TSP_ARGV_JSON = '[' + (`$tspParts -join ',') + ']'
+  & (Join-Path `$tspRoot "versions\`$tspCurrent\runtime\node.exe") (Join-Path `$tspRoot "versions\`$tspCurrent\apps\$application\dist\index.js")
+  exit `$LASTEXITCODE
+} finally {
+  if (`$null -eq `$tspPrev) { Remove-Item Env:TSP_ARGV_JSON -ErrorAction SilentlyContinue }
+  else { `$env:TSP_ARGV_JSON = `$tspPrev }
+}
+"@
+    } else {
+      $psShim = @"
+`$ErrorActionPreference = 'Stop'
+`$tspRoot = Split-Path -Parent `$PSScriptRoot
+`$tspPointer = Join-Path `$tspRoot '.tsp-current'
+if (-not [IO.File]::Exists(`$tspPointer)) { exit 1 }
+`$tspCurrent = ([IO.File]::ReadAllLines(`$tspPointer) | Select-Object -First 1)
+if (-not `$tspCurrent -or `$tspCurrent -cnotmatch '^([0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{16})-[a-zA-Z0-9]{8}`$') { exit 1 }
+& (Join-Path `$tspRoot "versions\`$tspCurrent\runtime\node.exe") (Join-Path `$tspRoot "versions\`$tspCurrent\apps\$application\dist\index.js") @args
+exit `$LASTEXITCODE
+"@
+    }
+    [IO.File]::WriteAllText((Join-Path $stage "$command.ps1"), $psShim, [Text.UTF8Encoding]::new($false))
+    Move-Atomic (Join-Path $stage "$command.ps1") (Join-Path $bin "$command.ps1")
   }
   @{ product = 'team-synergy-cli'; release = $artifact.release; directory = $installedRelease; api_url = $BaseUrl } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'marker.json') -Encoding UTF8
   Move-Atomic (Join-Path $stage 'marker.json') $marker
@@ -140,8 +180,18 @@ if not defined TSP_CURRENT exit /b 1
     [Environment]::SetEnvironmentVariable('Path', ($bin + ';' + $remainingPath).TrimEnd(';'), 'User')
     if (@($env:Path -split ';') -notcontains $bin) { $env:Path = $bin + ';' + $env:Path }
   }
-  Write-Output "Team Synergy CLI installed: $bin\tsp.cmd"
-  if (-not $ExpectedCurrent) { Write-Output "Open a new terminal, then authorize this client: tsp auth login --api $BaseUrl" }
+  Write-Output "Team Synergy CLI installed: $bin\tsp.cmd ($bin\tsp.ps1)"
+  if (-not $NoModifyPath) {
+    $escapedBin = $bin.Replace("'", "''")
+    Write-Output "Refresh PATH in current PowerShell without restarting: `$env:Path = '$escapedBin;' + `$env:Path"
+  }
+  try {
+    $policy = Get-ExecutionPolicy
+    if ($policy -eq 'Restricted' -or $policy -eq 'AllSigned') {
+      Write-Output "Note: PowerShell ExecutionPolicy is $policy. Run 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned' to use tsp.ps1, or invoke tsp.cmd directly."
+    }
+  } catch { }
+  if (-not $ExpectedCurrent) { Write-Output "Authorize this client: tsp auth login --api $BaseUrl (then verify with: tsp doctor)" }
 } finally {
   $lock.Dispose()
   if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stage)) -ne $InstallDir) { throw 'Unsafe stage cleanup.' }

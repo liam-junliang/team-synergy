@@ -5,6 +5,7 @@ import { DomainError } from '@team-synergy/domain';
 import { INTAKE_SKILL_VERSION, PublicCodeSchema, evaluateIntakeQuality, type IntakeBundle, type IntakeContext } from '@team-synergy/contracts';
 import type { ApiResult, createApiClient } from './api-client.js';
 import { readAuthConfig } from './auth-store.js';
+import { configuredApiUrl } from './env.js';
 import { enterpriseDossierPlan, enterpriseTemplate, ENTERPRISE_ARTIFACTS, parseIntakeProfile } from './intake-enterprise.js';
 import { assertIntakeRegularPath, intakeBinding, intakeNamespace, intakeRepository, normalizeIntakeScopes, readIntakeBundle } from './intake-source.js';
 import { assertIntakeOutputOutsideMaterials, parseIntakeMaterials, scanIntakeInputs, validateIntakeInputs, writeIntakeLocalSources, type IntakeLocalSources } from './intake-materials.js';
@@ -33,7 +34,7 @@ function unwrap<T>(result: ApiResult<T>): T {
   return result.data;
 }
 function binding(project?: string) {
-  return intakeBinding(process.cwd(), project, process.env.ACP_API_URL?.trim() || readAuthConfig()?.api_url);
+  return intakeBinding(process.cwd(), project, configuredApiUrl() || readAuthConfig()?.api_url);
 }
 
 export function registerIntakeCommands(program: Command, context: Context): void {

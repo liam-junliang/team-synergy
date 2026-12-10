@@ -1116,6 +1116,29 @@ export const taskDependencies = pgTable(
   ],
 );
 
+export const taskRequirements = pgTable(
+  'task_requirements',
+  {
+    id: identityId(),
+    task_id: bigint('task_id', { mode: 'bigint' }).notNull(),
+    requirement_id: bigint('requirement_id', { mode: 'bigint' }).notNull(),
+    source_requirement_revision_id: bigint('source_requirement_revision_id', { mode: 'bigint' }),
+    sort_order: integer('sort_order').notNull().default(0),
+    created_at: isoTimestamp('created_at').notNull().default(sql`now()`),
+  },
+  (t) => [
+    foreignKey({ name: 'fk_task_requirements_task', columns: [t.task_id], foreignColumns: [tasks.id] }).onDelete('no action').onUpdate('no action'),
+    foreignKey({ name: 'fk_task_requirements_requirement', columns: [t.requirement_id], foreignColumns: [requirements.id] }).onDelete('no action').onUpdate('no action'),
+    foreignKey({ name: 'fk_task_requirements_source_revision', columns: [t.source_requirement_revision_id], foreignColumns: [requirementRevisions.id] }).onDelete('no action').onUpdate('no action'),
+    uniqueIndex('uq_task_requirements_task_requirement').on(t.task_id, t.requirement_id),
+    index('idx_task_requirements_task_order').on(t.task_id, t.sort_order, t.id),
+    index('idx_task_requirements_requirement').on(t.requirement_id),
+    index('idx_task_requirements_source_revision').on(t.source_requirement_revision_id),
+    check('ck_task_requirements_sort_order', sql`${t.sort_order} >= 0`),
+    check('ck_task_requirements_created_at_finite', sql`isfinite(${t.created_at}) and ${t.created_at} >= '0001-01-01T00:00:00Z'::timestamptz and ${t.created_at} < '10000-01-01T00:00:00Z'::timestamptz`),
+  ],
+);
+
 export const workspaces = pgTable(
   'workspaces',
   {

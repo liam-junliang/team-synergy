@@ -87,7 +87,7 @@ async function createFixture() {
     status: 'active',
   });
 
-  const fixture = { app, db, owner, builder, other, feature };
+  const fixture = { app, db, owner, builder, other, project, feature };
   fixtures.push(fixture);
   return fixture;
 }
@@ -130,7 +130,7 @@ afterEach(async () => {
 });
 
 test('GET /tasks returns public-code task fields from the migrated PostgreSQL database', async () => {
-  const { app, db, builder, feature } = await createFixture();
+  const { app, db, builder, feature, project } = await createFixture();
   const task = await seedTask(db, feature, builder);
 
   const response = await app.inject({ method: 'GET', url: '/tasks', headers: { 'x-principal-code': builder.code } });
@@ -141,6 +141,7 @@ test('GET /tasks returns public-code task fields from the migrated PostgreSQL da
     page: 1, total: 1, has_more: false,
     data: [{
       task_code: task.code,
+      project_code: project.code,
       title: 'Expose task routes',
       brief: '',
       status: 'assigned',

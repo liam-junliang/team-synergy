@@ -844,3 +844,55 @@ test('handover preparation retains its device and signed grant across session lo
   const denied = await ctx.handovers.ackStop({ identity: ctx.identities.source, handover_code: prepared.handover_code, preparation_grant: prepared.preparation_grant, stopped: true, assurance: 'manual_confirmation' });
   assert.equal(rejected(denied, 'revoked preparation').code, 'handover_forbidden');
 });
+
+test('handover context compiles all linked task_requirements and detects drift on secondary requirements', async () => {
+  const ctx = await seededDb();
+  const secondReq = await insertRequirement(ctx.db, {
+    featureId: ctx.feature.id,
+    title: 'Secondary linked requirement',
+    ownerPrincipalId: ctx.users.owner.id,
+  });
+  const [secondRev1] = await ctx.db.insert(schema.requirementRevisions).values({
+    requirement_id: secondReq.id,
+    revision: 1,
+    summary: 'Secondary requirement v1',
+    acceptance_criteria: JSON.stringify([{ id: 'SEC-1', text: 'Secondary criterion' }]),
+    created_at: new Date().toISOString(),
+  }).returning();
+  await ctx.db.insert(schema.taskRequirements).values([
+    {
+      task_id: ctx.task.id,
+      requirement_id: ctx.requirement.id,
+      source_requirement_revision_id: ctx.task.source_requirement_revision_id,
+      sort_order: 0,
+      created_at: new Date().toISOString(),
+    },
+    {
+      task_id: ctx.task.id,
+      requirement_id: secondReq.id,
+      source_requirement_revision_id: secondRev1.id,
+      sort_order: 1,
+      created_at: new Date().toISOString(),
+    },
+  ]);
+
+  // Advance secondary requirement to revision 2 so it drifts relative to the task's pinned revision
+  await ctx.db.insert(schema.requirementRevisions).values({
+    requirement_id: secondReq.id,
+    revision: 2,
+    summary: 'Secondary requirement v2',
+    acceptance_criteria: JSON.stringify([{ id: 'SEC-1', text: 'Updated criterion' }]),
+    created_at: new Date().toISOString(),
+  });
+  await ctx.db.update(schema.requirements).set({ current_revision: 2 }).where(eq(schema.requirements.id, secondReq.id));
+
+  const prepared = await prepare(ctx);
+  const [snapshot] = await ctx.db.select().from(schema.contextSnapshots)
+    .where(eq(schema.contextSnapshots.code, prepared.context_snapshot_code)).limit(1);
+  assert.ok(snapshot);
+  const manifest = JSON.parse(snapshot.manifest);
+  const reqSources = manifest.sources.filter((s) => s.kind === 'requirement');
+  assert.deepEqual(reqSources.map((s) => s.code), [ctx.requirement.code, secondReq.code]);
+  assert.equal(reqSources[1].content, 'Secondary requirement v1');
+  assert.equal(manifest.baseline_conflicts.some((c) => c.source === `requirement:${secondReq.code}` && c.pinned_revision === 1 && c.current_revision === 2), true);
+});

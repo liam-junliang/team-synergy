@@ -20,6 +20,15 @@ import {
 import { createApiClient, apiUrlConfigured } from './api-client.js';
 import { authFilePath, clearCurrentAuthConfig, readAuthConfig, saveAuthConfig } from './auth-store.js';
 import { identifyExistingCliDevice, normalizeApiUrl, readOrCreateDeviceIdentity } from './device-identity.js';
+import { registerDoctorCommand } from './doctor.js';
+import {
+  configuredApiUrl,
+  configuredDeviceToken,
+  configuredDeviceTokenSource,
+  configuredPrincipalCode,
+  configuredWorkspacesDir,
+} from './env.js';
+import { enableCliTiming, flushCliTimingReport } from './timing.js';
 import { loginThroughBrowser, type CliLoginResult } from './browser-auth.js';
 import { DeviceSessionError, localDeviceSession, secureDeviceRenewalEndpoint } from '@team-synergy/contracts/device-session';
 import { collectHandoffUploadPlan } from './handoff-upload.js';
@@ -45,6 +54,7 @@ import {
   EvidenceTypeSchema,
   ProfileSchema,
   PUBLIC_CODE_BYTE_LENGTH,
+  PublicCodeSchema,
   TaskSourceSchema,
   TaskStartReviewCommandSchema,
   TaskStatusSchema,
@@ -76,6 +86,7 @@ program
   .name('tsp')
   .description('Team Synergy CLI — 项目事实的通用操作入口')
   .version(cliVersion().version)
+  .option('--timing', '在 stderr 输出请求各阶段耗时（鉴权 / HTTP / 解析 / 总耗时），亦可用 TSP_TIMING=1 开启')
   .exitOverride();
 
 program.command('version').description('查看 CLI 版本、安装包标识与源码提交').action(() => {
@@ -91,13 +102,14 @@ program.command('update')
     printResult({ ok: true, data: await runCliUpdate(options, readAuthConfig()?.api_url) });
   });
 
-program.hook('preAction', async (_program, command) => {
-  if (!['update', 'version', 'mcp', 'agentd'].includes(command.name())) await notifyCliUpdate();
+program.hook('preAction', async (rootProgram, command) => {
+  if (rootProgram.opts<{ timing?: boolean }>().timing) enableCliTiming(true);
+  if (!['update', 'version', 'mcp', 'agentd', 'doctor'].includes(command.name())) await notifyCliUpdate();
 });
 
 // ---- 全局配置：身份、数据库、仓库与工作区根 ----
 function principalCode(): string {
-  return process.env.ACP_PRINCIPAL_CODE?.trim()
+  return configuredPrincipalCode()
     || readAuthConfig()?.user_code
     || '';
 }
@@ -131,23 +143,25 @@ function failResult(e: unknown): CliErrorResult {
 
 function requireApiClient() {
   if (!apiUrlConfigured()) {
-    throw new DomainError('api_required', '需要配置 ACP_API_URL 或先执行 tsp auth login 生成本机 auth.json', {
-      env: 'ACP_API_URL',
+    throw new DomainError('api_required', '需要配置 TSP_API_URL（兼容 ACP_API_URL）或先执行 tsp auth login 生成本机 auth.json', {
+      env: 'TSP_API_URL',
+      legacy_env: 'ACP_API_URL',
       auth_file: authFilePath(),
     });
   }
-  const explicitPrincipal = process.env.ACP_PRINCIPAL_CODE?.trim();
+  const explicitPrincipal = configuredPrincipalCode();
   return createApiClient({
-    baseUrl: process.env.ACP_API_URL ?? '',
+    baseUrl: configuredApiUrl(),
     ...(explicitPrincipal ? { principalCode: explicitPrincipal } : {}),
   });
 }
 
 function requireAuthApiUrl(): string {
-  const configured = process.env.ACP_API_URL?.trim() || readAuthConfig()?.api_url || '';
+  const configured = configuredApiUrl() || readAuthConfig()?.api_url || '';
   if (!configured) {
-    throw new DomainError('api_required', '需要配置 ACP_API_URL 或先执行 tsp auth login 生成本机 auth.json', {
-      env: 'ACP_API_URL',
+    throw new DomainError('api_required', '需要配置 TSP_API_URL（兼容 ACP_API_URL）或先执行 tsp auth login 生成本机 auth.json', {
+      env: 'TSP_API_URL',
+      legacy_env: 'ACP_API_URL',
       auth_file: authFilePath(),
     });
   }
@@ -210,6 +224,59 @@ function parseStringArrayJson(raw: string): string[] {
     throw new DomainError('invalid_json_array', '参数必须是字符串 JSON 数组');
   }
   return parsed.map((item) => item.trim()).filter(Boolean);
+}
+
+function readTextInputFile(filePath: string): string {
+  try {
+    return readFileSync(path.resolve(filePath), 'utf8').replace(/^\uFEFF/, '');
+  } catch (error) {
+    throw new DomainError('input_file_unreadable', `无法读取输入文件：${filePath}（${error instanceof Error ? error.message : String(error)}）`);
+  }
+}
+
+function readJsonObjectFile(filePath: string): Record<string, unknown> {
+  const raw = readTextInputFile(filePath);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new DomainError('input_file_invalid_json', `输入文件不是合法 JSON：${filePath}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new DomainError('input_file_invalid_json', `输入文件必须是 JSON 对象：${filePath}`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function parseIntOption(raw: string, flag: string, min: number, max: number): number {
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new DomainError('validation_failed', `${flag} 必须是 ${min} 到 ${max} 的整数`);
+  }
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new DomainError('validation_failed', `${flag} 必须是 ${min} 到 ${max} 的整数`);
+  }
+  return value;
+}
+
+function compactTaskSummary(item: Record<string, unknown>): Record<string, unknown> {
+  const acceptance = Array.isArray(item.acceptance) ? item.acceptance : [];
+  return {
+    task_code: item.task_code,
+    ...(item.project_code !== undefined ? { project_code: item.project_code } : {}),
+    feature_code: item.feature_code,
+    defect_code: item.defect_code ?? null,
+    title: item.title,
+    profile: item.profile,
+    source: item.source,
+    status: item.status,
+    assignee_principal_code: item.assignee_principal_code ?? null,
+    acceptance_count: acceptance.length,
+    base_snapshot: item.base_snapshot,
+    created_at: item.created_at,
+    completed_at: item.completed_at ?? null,
+    cancelled_at: item.cancelled_at ?? null,
+  };
 }
 
 // ---- auth 命令族（docs/23：一次性绑定 token → 本机设备凭据） ----
@@ -369,7 +436,7 @@ auth
   .action(async () => {
     try {
       const config = readAuthConfig();
-      if (!config && !process.env.ACP_DEVICE_TOKEN && !process.env.ACP_TOKEN) throw new DomainError('auth_not_logged_in', '本机尚未登录');
+      if (!config && !configuredDeviceToken()) throw new DomainError('auth_not_logged_in', '本机尚未登录');
       const result = await createApiClient({ baseUrl: normalizeApiUrl(requireAuthApiUrl()) }).whoami();
       printResult(result);
       if (!result.ok) process.exitCode = 1;
@@ -385,7 +452,7 @@ auth
   .action(async () => {
     try {
       const apiUrl = normalizeApiUrl(requireAuthApiUrl());
-      const credentialSource = process.env.ACP_DEVICE_TOKEN ? 'ACP_DEVICE_TOKEN' : process.env.ACP_TOKEN ? 'ACP_TOKEN' : 'device_profile';
+      const credentialSource = configuredDeviceTokenSource();
       const result = await createApiClient({ baseUrl: apiUrl }).whoami();
       const config = readAuthConfig();
       const activeProfile = credentialSource === 'device_profile' && config?.api_url === apiUrl ? config : null;
@@ -429,11 +496,15 @@ const task = program.command('task').description('查看任务并处理分派、
 
 task
   .command('list')
-  .description('列出任务（默认按当前有效身份过滤；docs/22 Agent 找活）')
+  .description('列出任务（默认按当前有效身份过滤并输出精简摘要；docs/22 Agent 找活）')
+  .option('--project <project_code>', '按项目编码过滤任务')
   .option('--assigned-to <principal|me>', '按 Assignee 过滤；me = 当前有效身份（覆盖默认值）')
   .option('--all', '查看全部任务，不按 Assignee 过滤')
   .option('--status <status>', '按状态过滤')
-  .action(async (opts: { assignedTo?: string; all?: boolean; status?: string }) => {
+  .option('--limit <count>', '返回条数上限（1–500）')
+  .option('--offset <count>', '分页偏移量（>= 0）')
+  .option('--verbose', '返回完整任务正文（含 brief 与 acceptance 全文）')
+  .action(async (opts: { project?: string; assignedTo?: string; all?: boolean; status?: string; limit?: string; offset?: string; verbose?: boolean }) => {
     try {
       if (opts.status) {
         const parsed = parseEnum(TaskStatusSchema, opts.status);
@@ -441,6 +512,8 @@ task
           throw new DomainError('invalid_status', `非法状态：${opts.status}`, { valid: TaskStatusSchema.options });
         }
       }
+      const limit = opts.limit !== undefined ? parseIntOption(opts.limit, '--limit', 1, 500) : undefined;
+      const offset = opts.offset !== undefined ? parseIntOption(opts.offset, '--offset', 0, 2147483647) : undefined;
       const api = requireApiClient();
       const assigned = opts.all
         ? undefined
@@ -448,11 +521,18 @@ task
           ? opts.assignedTo
           : principalCode();
       const query = [
+        opts.project ? `project_code=${encodeURIComponent(opts.project.trim())}` : '',
         opts.status ? `status=${encodeURIComponent(opts.status)}` : '',
         assigned ? `assignee_principal_code=${encodeURIComponent(assigned)}` : '',
+        limit !== undefined ? `limit=${limit}` : '',
+        offset !== undefined ? `offset=${offset}` : '',
       ].filter(Boolean).join('&');
-      const result = await api.listTasks(query ? `?${query}` : '');
-      printResult(result);
+      const result = await api.listTasks(query ? `?${query}` : '', { singlePage: limit !== undefined });
+      if (result.ok && !opts.verbose) {
+        printResult({ ok: true, data: result.data.map(compactTaskSummary) });
+      } else {
+        printResult(result);
+      }
       if (!result.ok) process.exitCode = 1;
     } catch (e) {
       printResult(failResult(e));
@@ -527,6 +607,49 @@ async function fetchHandoffContext(api: ReturnType<typeof createApiClient>, proj
   return { folders, documents };
 }
 
+async function collectLinkedRequirementDocuments(
+  api: ReturnType<typeof requireApiClient>,
+  current: Record<string, unknown>,
+): Promise<{ related: RemoteRequirementDocument | null; relatedList: RemoteRequirementDocument[] }> {
+  const docCodes = new Set<string>();
+  const reqCodesNeedingLookup = new Set<string>();
+  if (Array.isArray(current.linked_requirements) && current.linked_requirements.length > 0) {
+    for (const item of current.linked_requirements) {
+      if (!item || typeof item !== 'object') continue;
+      const record = item as Record<string, unknown>;
+      if (typeof record.document_code === 'string' && record.document_code) {
+        docCodes.add(record.document_code);
+      } else if (record.document_code === undefined && typeof record.requirement_code === 'string' && record.requirement_code) {
+        reqCodesNeedingLookup.add(record.requirement_code);
+      }
+    }
+  } else {
+    const requirementCode = typeof current.requirement_code === 'string' && current.requirement_code
+      ? current.requirement_code
+      : typeof current.requirement_id === 'string' && current.requirement_id
+        ? current.requirement_id
+        : null;
+    if (requirementCode) reqCodesNeedingLookup.add(requirementCode);
+  }
+  if (typeof current.requirement_document_code === 'string' && current.requirement_document_code) {
+    docCodes.add(current.requirement_document_code);
+  }
+  for (const requirementCode of reqCodesNeedingLookup) {
+    const requirement = unwrapApiResult(await api.getRequirement(requirementCode));
+    const documentCode = typeof requirement.document_code === 'string' && requirement.document_code
+      ? requirement.document_code
+      : typeof requirement.document_id === 'string' && requirement.document_id
+        ? requirement.document_id
+        : null;
+    if (documentCode) docCodes.add(documentCode);
+  }
+  const relatedList: RemoteRequirementDocument[] = [];
+  for (const documentCode of docCodes) {
+    relatedList.push(unwrapApiResult(await api.getRequirementDocument(documentCode)) as unknown as RemoteRequirementDocument);
+  }
+  return { related: relatedList[0] ?? null, relatedList };
+}
+
 async function runClaim(taskCode: string, profileRaw: string, repo: string): Promise<ClaimOutcome> {
   const profile = parseEnum(ProfileSchema, profileRaw);
   if (!profile) {
@@ -534,7 +657,7 @@ async function runClaim(taskCode: string, profileRaw: string, repo: string): Pro
   }
   const runCode = createPublicCode();
   const workspaceCode = createPublicCode();
-  const workspacesRoot = process.env.ACP_WORKSPACES_DIR ?? path.join(process.cwd(), '.worktrees');
+  const workspacesRoot = configuredWorkspacesDir() || path.join(process.cwd(), '.worktrees');
   const workspaceRoot = path.join(workspacesRoot, runCode);
   const gitBase = repoHead(repo);
   const cleanupOnError = () => {
@@ -559,23 +682,7 @@ async function runClaim(taskCode: string, profileRaw: string, repo: string): Pro
   const requirementDocuments = unwrapApiResult(await api.listRequirementDocuments(projectCode)) as unknown as RemoteRequirementDocumentSummary[];
   const handoffContext = await fetchHandoffContext(api, projectCode);
   handoffContext.home = projectHome;
-  let relatedRequirementDocument: RemoteRequirementDocument | null = null;
-  const requirementId = typeof current.requirement_code === 'string' && current.requirement_code
-    ? current.requirement_code
-    : typeof current.requirement_id === 'string' && current.requirement_id
-      ? current.requirement_id
-      : null;
-  if (requirementId) {
-    const requirement = unwrapApiResult(await api.getRequirement(requirementId));
-    const documentId = typeof requirement.document_code === 'string' && requirement.document_code
-      ? requirement.document_code
-      : typeof requirement.document_id === 'string' && requirement.document_id
-        ? requirement.document_id
-        : null;
-    if (documentId) {
-      relatedRequirementDocument = unwrapApiResult(await api.getRequirementDocument(documentId)) as unknown as RemoteRequirementDocument;
-    }
-  }
+  const requirementDocContext = await collectLinkedRequirementDocuments(api, current);
   const baseSnapshot = typeof current.base_snapshot === 'number' ? current.base_snapshot : 0;
   let serverClaimed = false;
   try {
@@ -610,7 +717,7 @@ async function runClaim(taskCode: string, profileRaw: string, repo: string): Pro
       claimedTask,
       { workspaceRoot, runCode, principalCode: principalCode(), skillContext },
       projectDocument,
-      { documents: requirementDocuments, related: relatedRequirementDocument },
+      { documents: requirementDocuments, ...requirementDocContext },
       handoffContext,
     );
     try {
@@ -673,23 +780,7 @@ async function attachExistingWorkspace(taskCode: string, profileRaw: string, wor
   const requirementDocuments = unwrapApiResult(await api.listRequirementDocuments(projectCode)) as unknown as RemoteRequirementDocumentSummary[];
   const handoffContext = await fetchHandoffContext(api, projectCode);
   handoffContext.home = projectHome;
-  let relatedRequirementDocument: RemoteRequirementDocument | null = null;
-  const requirementCode = typeof current.requirement_code === 'string' && current.requirement_code
-    ? current.requirement_code
-    : typeof current.requirement_id === 'string' && current.requirement_id
-      ? current.requirement_id
-      : null;
-  if (requirementCode) {
-    const requirement = unwrapApiResult(await api.getRequirement(requirementCode));
-    const documentCode = typeof requirement.document_code === 'string' && requirement.document_code
-      ? requirement.document_code
-      : typeof requirement.document_id === 'string' && requirement.document_id
-        ? requirement.document_id
-        : null;
-    if (documentCode) {
-      relatedRequirementDocument = unwrapApiResult(await api.getRequirementDocument(documentCode)) as unknown as RemoteRequirementDocument;
-    }
-  }
+  const requirementDocContext = await collectLinkedRequirementDocuments(api, current);
   const baseSnapshot = typeof current.base_snapshot === 'number' ? current.base_snapshot : 0;
   const stateRoot = path.join(workspaceRoot, '.agent', 'runs', runCode, 'project-state');
   const claimed = unwrapApiResult(await api.claimTask(taskCode, {
@@ -707,7 +798,7 @@ async function attachExistingWorkspace(taskCode: string, profileRaw: string, wor
       { ...current, ...claimed } as RemoteTaskShape,
       { workspaceRoot, stateRoot, runCode, principalCode: principalCode(), executionMode: 'external_shared', skillContext },
       projectDocument,
-      { documents: requirementDocuments, related: relatedRequirementDocument },
+      { documents: requirementDocuments, ...requirementDocContext },
       handoffContext,
     );
   } catch (error) {
@@ -823,6 +914,20 @@ task
       const repoDir = path.join(outcome.workspaceRoot, 'repo');
       const childEnv = {
         ...process.env,
+        TSP_TASK_CODE: taskCode,
+        TSP_RUN_CODE: outcome.runCode,
+        TSP_PROJECT_CODE: outcome.projectCode,
+        TSP_WORKSPACE_ROOT: outcome.workspaceRoot,
+        TSP_BRIEF_PATH: outcome.packPath,
+        TSP_PROJECT_DOCUMENT_PATH: outcome.projectDocumentPath,
+        TSP_REQUIREMENTS_INDEX_PATH: outcome.requirementsIndexPath,
+        TSP_DESIGN_INDEX_PATH: outcome.designIndexPath,
+        TSP_DESIGN_PROTOTYPE_PATHS: JSON.stringify(outcome.designPrototypePaths),
+        TSP_DESIGN_NOTES_PATHS: JSON.stringify(outcome.designNotesPaths),
+        TSP_HANDOFF_INDEX_PATH: outcome.handoffIndexPath,
+        TSP_SKILLS_INDEX_PATH: outcome.skillsIndexPath,
+        TSP_HANDOFF_DOCUMENT_PATHS: JSON.stringify(outcome.handoffDocumentPaths),
+        ...(outcome.requirementDocumentPath ? { TSP_REQUIREMENT_DOCUMENT_PATH: outcome.requirementDocumentPath } : {}),
         ACP_TASK_CODE: taskCode,
         ACP_RUN_CODE: outcome.runCode,
         ACP_PROJECT_CODE: outcome.projectCode,
@@ -968,7 +1073,8 @@ task
   .requiredOption('--acceptance <json>', '验收标准 JSON：[{"id":"AC-1","text":"..."}]')
   .option('--brief <markdown>', '完整执行简报（Markdown）')
   .option('--brief-file <path>', '从本地 Markdown 文件读取完整执行简报')
-  .option('--requirement <requirement_code>', '关联稳定需求条目编码')
+  .option('--requirement <requirement_code>', '关联单条稳定需求条目编码（向下兼容）')
+  .option('--requirements <requirement_codes>', '关联多条稳定需求条目编码，逗号分隔')
   .option('--defect <defect_code>', '修复任务所关联的缺陷编码（--source defect-fix）')
   .option('--baseline <baseline_code>', '按指定冻结需求基线创建任务（仅 Owner）')
   .option('--depends-on <codes>', '依赖任务编码，逗号分隔')
@@ -977,7 +1083,7 @@ task
   .action(
     async (
       opts: { feature: string; title: string; profile: string; source: string; acceptance: string;
-        brief?: string; briefFile?: string; requirement?: string; defect?: string; baseline?: string; dependsOn?: string; validationSeams?: string; scope?: string },
+        brief?: string; briefFile?: string; requirement?: string; requirements?: string; defect?: string; baseline?: string; dependsOn?: string; validationSeams?: string; scope?: string },
     ) => {
       try {
         if (opts.brief && opts.briefFile) {
@@ -987,14 +1093,18 @@ task
         if (!profile) throw new DomainError('invalid_profile', `非法 Profile：${opts.profile}`);
         const source = parseEnum(TaskSourceSchema, opts.source);
         if (!source) throw new DomainError('invalid_source', `非法来源：${opts.source}`);
+        const requirementCodes = opts.requirements !== undefined
+          ? opts.requirements.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+          : undefined;
         const api = requireApiClient();
         const result = await api.createTask({
           feature_code: opts.feature,
           title: opts.title,
-          brief: opts.briefFile ? readFileSync(path.resolve(opts.briefFile), 'utf8') : opts.brief,
+          brief: opts.briefFile ? readTextInputFile(opts.briefFile) : opts.brief,
           profile,
           source,
           requirement_code: opts.requirement,
+          requirement_codes: requirementCodes,
           defect_code: opts.defect,
           baseline_code: opts.baseline,
           acceptance: parseAcceptanceJson(opts.acceptance),
@@ -1019,6 +1129,7 @@ task
   .option('--brief <markdown>', '完整执行简报（Markdown）')
   .option('--brief-file <path>', '从本地 Markdown 文件读取完整执行简报')
   .option('--acceptance <json>', '验收标准 JSON 数组')
+  .option('--requirements <requirement_codes>', '更新关联的需求条目编码，逗号分隔（传空字符串可清空）')
   .option('--validation-seams <json>', '验证接缝 JSON 数组')
   .option('--scope <json>', '范围 JSON：{"writable_paths":[...]}')
   .action(async (taskCode: string, opts: {
@@ -1026,6 +1137,7 @@ task
     brief?: string;
     briefFile?: string;
     acceptance?: string;
+    requirements?: string;
     validationSeams?: string;
     scope?: string;
   }) => {
@@ -1033,18 +1145,22 @@ task
       if (opts.brief && opts.briefFile) {
         throw new DomainError('task_brief_conflict', '--brief 与 --brief-file 不能同时使用');
       }
-      if (![opts.title, opts.brief, opts.briefFile, opts.acceptance, opts.validationSeams, opts.scope].some((value) => value !== undefined)) {
+      if (![opts.title, opts.brief, opts.briefFile, opts.acceptance, opts.requirements, opts.validationSeams, opts.scope].some((value) => value !== undefined)) {
         throw new DomainError('task_contract_update_empty', '至少提供一个需要修改的任务契约字段');
       }
       const api = requireApiClient();
       const current = unwrapApiResult(await api.getTask(taskCode));
+      const requirementCodes = opts.requirements !== undefined
+        ? opts.requirements.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+        : undefined;
       const result = await api.updateTaskContract(taskCode, {
         base_snapshot: typeof current.base_snapshot === 'number' ? current.base_snapshot : 0,
         title: opts.title ?? String(current.title ?? ''),
-        brief: opts.briefFile ? readFileSync(path.resolve(opts.briefFile), 'utf8') : (opts.brief ?? current.brief ?? ''),
+        brief: opts.briefFile ? readTextInputFile(opts.briefFile) : (opts.brief ?? current.brief ?? ''),
         acceptance: opts.acceptance ? parseAcceptanceJson(opts.acceptance) : (Array.isArray(current.acceptance) ? current.acceptance : []),
         validation_seams: opts.validationSeams ? parseStringArrayJson(opts.validationSeams) : current.validation_seams,
         scope: opts.scope ? JSON.parse(opts.scope) : current.scope,
+        ...(requirementCodes !== undefined ? { requirement_codes: requirementCodes } : {}),
       });
       printResult(result);
       if (!result.ok) process.exitCode = 1;
@@ -1743,14 +1859,14 @@ user
 // ---- whoami：当前会话身份（Agent 在 Run 会话中确认自己是谁） ----
 program
   .command('whoami')
-  .description('当前会话身份（ACP_PRINCIPAL_CODE / ACP_API_URL）')
+  .description('当前会话身份（TSP_PRINCIPAL_CODE / TSP_API_URL，兼容 ACP_*）')
   .action(() => {
     printResult({
       ok: true,
       data: {
         principal_code: principalCode(),
         database_configured: Boolean(process.env.TSP_DATABASE_URL?.trim()),
-        api_url: process.env.ACP_API_URL ?? null,
+        api_url: configuredApiUrl() || null,
         sync_mode: apiUrlConfigured() ? 'http' : 'api_required',
       },
     });
@@ -1997,25 +2113,97 @@ requirementDoc
 
 requirementDoc
   .command('revise')
-  .description('从 Markdown 文件创建新的不可变 Revision')
+  .description('创建新的不可变 Revision（未传字段自动继承当前版本，支持 --input-file 与 --body-file）')
   .argument('<document_code>')
-  .requiredOption('--module <module_code_or_key>', '功能模块编码；兼容旧模块标识')
-  .requiredOption('--title <title>', '文档标题')
-  .requiredOption('--summary <summary>', '短摘要')
-  .requiredOption('--file <path>', 'Markdown 正文文件')
-  .requiredOption('--change <summary>', '本次变更摘要')
-  .option('--keywords <keywords>', '逗号分隔关键词', '')
-  .action(async (documentId: string, opts: { module: string; title: string; summary: string; file: string; change: string; keywords: string }) => {
+  .option('--module <module_code_or_key>', '功能模块编码；省略则继承当前值')
+  .option('--title <title>', '文档标题；省略则继承当前值')
+  .option('--summary <summary>', '短摘要；省略则继承当前值')
+  .option('--file <path>', 'Markdown 正文文件；省略则继承当前正文')
+  .option('--body-file <path>', 'Markdown 正文文件（--file 别名）')
+  .option('--change <summary>', '本次变更摘要')
+  .option('--keywords <keywords>', '逗号分隔关键词；省略则继承当前值')
+  .option('--input-file <path>', 'JSON 请求体文件（支持 module_code/title/summary/content/change_summary/keywords）')
+  .action(async (documentId: string, opts: {
+    module?: string;
+    title?: string;
+    summary?: string;
+    file?: string;
+    bodyFile?: string;
+    change?: string;
+    keywords?: string;
+    inputFile?: string;
+  }) => {
     try {
-      const content = readFileSync(path.resolve(opts.file), 'utf8');
-      const result = await requireApiClient().reviseRequirementDocument(documentId, {
-        module_code: opts.module,
-        module_key: opts.module,
-        title: opts.title,
-        summary: opts.summary,
-        content,
-        change_summary: opts.change,
-        keywords: opts.keywords.split(/[,，]/).map((item) => item.trim()).filter(Boolean),
+      const fromFile = opts.inputFile ? readJsonObjectFile(opts.inputFile) : {};
+      const bodyFilePath = opts.bodyFile ?? opts.file;
+      let moduleCodeValue = opts.module
+        ? (PublicCodeSchema.safeParse(opts.module.trim()).success ? opts.module.trim() : undefined)
+        : (typeof fromFile.module_code === 'string' && fromFile.module_code.trim() ? fromFile.module_code.trim() : undefined);
+      let moduleKeyValue = opts.module
+        ? (PublicCodeSchema.safeParse(opts.module.trim()).success ? undefined : opts.module.trim())
+        : (typeof fromFile.module_key === 'string' && fromFile.module_key.trim() ? fromFile.module_key.trim() : undefined);
+      let titleValue = opts.title ?? (typeof fromFile.title === 'string' ? fromFile.title : undefined);
+      let summaryValue = opts.summary ?? (typeof fromFile.summary === 'string' ? fromFile.summary : undefined);
+      let contentValue = bodyFilePath
+        ? readTextInputFile(bodyFilePath)
+        : (typeof fromFile.content === 'string' ? fromFile.content.replace(/^\uFEFF/, '') : undefined);
+      const changeValue = opts.change ?? (typeof fromFile.change_summary === 'string' ? fromFile.change_summary : undefined);
+      let keywordsValue: string[] | undefined = opts.keywords !== undefined
+        ? opts.keywords.split(/[,，]/).map((item) => item.trim()).filter(Boolean)
+        : Array.isArray(fromFile.keywords)
+          ? fromFile.keywords.filter((item): item is string => typeof item === 'string').map((item) => item.trim()).filter(Boolean)
+          : undefined;
+
+      if (!changeValue || !changeValue.trim()) {
+        throw new DomainError('validation_failed', '请通过 --change 或 --input-file 提供本次变更摘要（change_summary）');
+      }
+      if (
+        moduleCodeValue === undefined
+        && moduleKeyValue === undefined
+        && titleValue === undefined
+        && summaryValue === undefined
+        && contentValue === undefined
+        && keywordsValue === undefined
+      ) {
+        throw new DomainError('validation_failed', '请至少提供一个要修订的字段（如 --body-file、--file、--title、--summary、--module、--keywords 或 --input-file）');
+      }
+
+      const api = requireApiClient();
+      const moduleSupplied = moduleCodeValue !== undefined || moduleKeyValue !== undefined;
+      if (!moduleSupplied || titleValue === undefined || summaryValue === undefined || contentValue === undefined || keywordsValue === undefined) {
+        const current = unwrapApiResult(await api.getRequirementDocument(documentId));
+        if (!moduleSupplied) {
+          if (typeof current.module_code === 'string' && current.module_code.trim()) {
+            moduleCodeValue = current.module_code.trim();
+          }
+          if (typeof current.module_key === 'string' && current.module_key.trim()) {
+            moduleKeyValue = current.module_key.trim();
+          }
+        }
+        if (titleValue === undefined) titleValue = typeof current.title === 'string' ? current.title : '';
+        if (summaryValue === undefined) summaryValue = typeof current.summary === 'string' ? current.summary : '';
+        if (contentValue === undefined) {
+          const revisions = Array.isArray(current.revisions) ? current.revisions as Array<Record<string, unknown>> : [];
+          const latest = revisions.find((rev) => rev.revision === current.current_revision) ?? revisions[0];
+          contentValue = typeof current.content === 'string'
+            ? current.content
+            : (typeof latest?.content === 'string' ? latest.content : '');
+        }
+        if (keywordsValue === undefined) {
+          keywordsValue = Array.isArray(current.keywords)
+            ? current.keywords.filter((item): item is string => typeof item === 'string')
+            : [];
+        }
+      }
+
+      const result = await api.reviseRequirementDocument(documentId, {
+        ...(moduleCodeValue ? { module_code: moduleCodeValue } : {}),
+        ...(moduleKeyValue ? { module_key: moduleKeyValue } : {}),
+        title: titleValue,
+        summary: summaryValue,
+        content: contentValue,
+        change_summary: changeValue.trim(),
+        keywords: keywordsValue,
       });
       printResult(result);
       if (!result.ok) process.exitCode = 1;
@@ -2665,24 +2853,70 @@ requirement
 
 requirement
   .command('update')
-  .description('编辑需求项正文、验收标准和待澄清问题（仅 Owner）')
+  .description('编辑需求项正文、验收标准和待澄清问题（支持部分更新与文件入参，仅 Owner）')
   .argument('<requirement_code>')
-  .requiredOption('--title <title>', '需求标题')
-  .requiredOption('--body <body>', '需求正文')
+  .option('--title <title>', '需求标题；不传则保留当前值')
+  .option('--body <body>', '需求正文；不传则保留当前值')
+  .option('--body-file <path>', '从 UTF-8 文件读取需求正文')
   .option('--feature <feature_code>', '绑定或移动到 Feature')
   .option('--module <module_code>', '绑定或移动到功能模块')
   .option('--acceptance <json>', '验收标准 JSON 数组；不传则保留当前值')
+  .option('--acceptance-file <path>', '从 JSON 文件读取验收标准数组')
   .option('--open-questions <json>', '待澄清问题字符串 JSON 数组；不传则保留当前值')
-  .action(async (requirementId: string, opts: { title: string; body: string; feature?: string; module?: string; acceptance?: string; openQuestions?: string }) => {
+  .option('--open-questions-file <path>', '从 JSON 文件读取待澄清问题数组')
+  .option('--input-file <path>', 'JSON 请求体文件（可包含 title/body/feature_code/module_code/acceptance_criteria/open_questions）')
+  .action(async (requirementId: string, opts: {
+    title?: string;
+    body?: string;
+    bodyFile?: string;
+    feature?: string;
+    module?: string;
+    acceptance?: string;
+    acceptanceFile?: string;
+    openQuestions?: string;
+    openQuestionsFile?: string;
+    inputFile?: string;
+  }) => {
     try {
-      const result = await requireApiClient().updateRequirement(requirementId, {
-        title: opts.title,
-        body: opts.body,
-        feature_code: opts.feature,
-        module_code: opts.module,
-        acceptance_criteria: opts.acceptance ? parseAcceptanceJson(opts.acceptance) : undefined,
-        open_questions: opts.openQuestions ? parseStringArrayJson(opts.openQuestions) : undefined,
-      });
+      const fromFile = opts.inputFile ? readJsonObjectFile(opts.inputFile) : {};
+      const title = opts.title ?? (typeof fromFile.title === 'string' ? fromFile.title : undefined);
+      const body = opts.bodyFile
+        ? readTextInputFile(opts.bodyFile)
+        : (opts.body ?? (typeof fromFile.body === 'string' ? fromFile.body.replace(/^\uFEFF/, '') : undefined));
+      const featureCode = opts.feature ?? (typeof fromFile.feature_code === 'string' ? fromFile.feature_code : undefined);
+      const moduleCode = opts.module ?? (typeof fromFile.module_code === 'string' ? fromFile.module_code : undefined);
+
+      let acceptanceCriteria: Array<{ id: string; text: string }> | undefined;
+      if (opts.acceptanceFile) {
+        acceptanceCriteria = parseAcceptanceJson(readTextInputFile(opts.acceptanceFile));
+      } else if (opts.acceptance !== undefined) {
+        acceptanceCriteria = parseAcceptanceJson(opts.acceptance);
+      } else if (fromFile.acceptance_criteria !== undefined) {
+        acceptanceCriteria = parseAcceptanceJson(JSON.stringify(fromFile.acceptance_criteria));
+      }
+
+      let openQuestions: string[] | undefined;
+      if (opts.openQuestionsFile) {
+        openQuestions = parseStringArrayJson(readTextInputFile(opts.openQuestionsFile));
+      } else if (opts.openQuestions !== undefined) {
+        openQuestions = parseStringArrayJson(opts.openQuestions);
+      } else if (fromFile.open_questions !== undefined) {
+        openQuestions = parseStringArrayJson(JSON.stringify(fromFile.open_questions));
+      }
+
+      const payload: Record<string, unknown> = {
+        ...(title !== undefined ? { title } : {}),
+        ...(body !== undefined ? { body } : {}),
+        ...(featureCode !== undefined ? { feature_code: featureCode } : {}),
+        ...(moduleCode !== undefined ? { module_code: moduleCode } : {}),
+        ...(acceptanceCriteria !== undefined ? { acceptance_criteria: acceptanceCriteria } : {}),
+        ...(openQuestions !== undefined ? { open_questions: openQuestions } : {}),
+      };
+      if (Object.keys(payload).length === 0) {
+        throw new DomainError('validation_failed', '请至少提供一个要更新的字段（如 --title、--body、--body-file、--acceptance、--open-questions 或 --input-file）');
+      }
+
+      const result = await requireApiClient().updateRequirement(requirementId, payload);
       printResult(result);
       if (!result.ok) process.exitCode = 1;
     } catch (e) {
@@ -2902,6 +3136,7 @@ repository
   });
 
 registerDbCheckOrphans(program);
+registerDoctorCommand(program, { printResult, failResult });
 registerMemoryCommands(program, printResult);
 registerAgentToolCommands(program, printResult);
 registerDbPlanTenants(program);
@@ -2927,9 +3162,25 @@ program.command('db:migrate').description('在服务器本机应用数据库迁�
   }
 });
 
+function resolveCliArgv(): string[] {
+  const raw = process.env.TSP_ARGV_JSON;
+  delete process.env.TSP_ARGV_JSON;
+  if (!raw || process.argv.length > 2) return process.argv;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new DomainError('invalid_argv_envelope', 'TSP_ARGV_JSON 不是合法 JSON');
+  }
+  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
+    throw new DomainError('invalid_argv_envelope', 'TSP_ARGV_JSON 必须是字符串数组');
+  }
+  return [process.argv[0] ?? process.execPath, process.argv[1] ?? 'tsp', ...parsed];
+}
+
 // ---- 机器模式 JSON 全覆盖（review 重要项 6） ----
 try {
-  await program.parseAsync();
+  await program.parseAsync(resolveCliArgv());
 } catch (err) {
   const e = err as { code?: string; exitCode?: number };
   if (e.code === 'commander.helpDisplayed' || e.code === 'commander.version') {
@@ -2938,4 +3189,6 @@ try {
     printResult(failResult(err));
     process.exitCode = 1;
   }
+} finally {
+  flushCliTimingReport();
 }

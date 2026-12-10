@@ -24,6 +24,11 @@ import { designPrototypeContentMetadata, type DesignPrototypeContentMetadata } f
 import { assertProjectAccess, effectiveProjectMember, isProjectManager, resolveProjectAccess, visibleProjectIds } from './project-access.js';
 import { captureRunSkills } from './skills-run.js';
 import { assertNativeReviewAvailable } from './task-web-review-guard.js';
+import {
+  listTaskRequirementLinks,
+  normalizeTaskRequirementCodes,
+  resolveTaskRequirementsForProject,
+} from './task-requirements.js';
 
 export type TaskResult<T> = { ok: true; data: T } | { ok: false; error: { code: string; message: string; details?: unknown } };
 
@@ -97,6 +102,8 @@ export interface UpdateTaskContractCommand {
   acceptance: Array<{ id: string; text: string }>;
   validationSeams?: string[];
   scope?: { writable_paths: string[] } | null;
+  requirementCode?: string | null;
+  requirementCodes?: string[];
 }
 
 export interface CancelTaskCommand {
@@ -283,8 +290,9 @@ export function createTaskService(db: Db) {
       .innerJoin(schema.features, eq(schema.features.id, schema.tasks.feature_id)).where(condition);
     const total = countRow?.total ?? 0;
     const joinedRows = await db.select({ task: schema.tasks, featureCode: schema.features.code,
-      assigneeCode: schema.users.code, defectCode: schema.defects.code }).from(schema.tasks)
+      projectCode: schema.projects.code, assigneeCode: schema.users.code, defectCode: schema.defects.code }).from(schema.tasks)
       .innerJoin(schema.features, eq(schema.features.id, schema.tasks.feature_id))
+      .innerJoin(schema.projects, eq(schema.projects.id, schema.features.project_id))
       .leftJoin(schema.users, eq(schema.users.id, schema.tasks.assignee_principal_id))
       .leftJoin(schema.defects, eq(schema.defects.id, schema.tasks.defect_id))
       .where(condition).orderBy(desc(schema.tasks.created_at), desc(schema.tasks.id)).limit(limit).offset(offset);
@@ -309,8 +317,9 @@ export function createTaskService(db: Db) {
       }
     }
 
-    const data = joinedRows.map(({ task, featureCode, assigneeCode, defectCode }) => ({
+    const data = joinedRows.map(({ task, featureCode, projectCode, assigneeCode, defectCode }) => ({
       task_code: task.code,
+      project_code: projectCode,
       feature_code: featureCode,
       defect_code: defectCode,
       title: task.title,
@@ -687,23 +696,25 @@ export function createTaskService(db: Db) {
     if (!principal || !taskFeature || !await resolveProjectAccess(db, taskFeature.project_id, principal.id)) {
       return fail<TaskServiceStatusResult>(new DomainError('project_forbidden', '当前用户无权访问此任务'));
     }
-    const [feature, requirement, requirementRevision, designPrototypes, defect, runs, evidences, artifacts, assigneeRows] = await Promise.all([
+    const requirementLinks = await listTaskRequirementLinks(db, task);
+    const linkedRequirementIds = requirementLinks.map((link) => link.requirement_id);
+    const pinnedRevisionIds = requirementLinks
+      .map((link) => link.source_requirement_revision_id)
+      .filter((id): id is bigint => id !== null);
+    const [feature, linkedRequirementRows, pinnedRevisionRows, allLatestRevisionRows, designPrototypesRaw, defect, runs, evidences, artifacts, assigneeRows] = await Promise.all([
       db.select().from(schema.features).where(eq(schema.features.id, task.feature_id)).limit(1).then((rows) => rows[0]),
-      task.requirement_id !== null
-        ? db.select().from(schema.requirements).where(eq(schema.requirements.id, task.requirement_id)).limit(1).then((rows) => rows[0])
-        : Promise.resolve(undefined),
-      task.source_requirement_revision_id !== null
+      linkedRequirementIds.length > 0
+        ? db.select().from(schema.requirements).where(inArray(schema.requirements.id, linkedRequirementIds))
+        : Promise.resolve([]),
+      pinnedRevisionIds.length > 0
+        ? db.select().from(schema.requirementRevisions).where(inArray(schema.requirementRevisions.id, pinnedRevisionIds))
+        : Promise.resolve([]),
+      linkedRequirementIds.length > 0
         ? db.select().from(schema.requirementRevisions)
-          .where(eq(schema.requirementRevisions.id, task.source_requirement_revision_id))
-          .limit(1).then((rows) => rows[0])
-        : task.requirement_id !== null
-          ? db.select().from(schema.requirementRevisions)
-            .where(eq(schema.requirementRevisions.requirement_id, task.requirement_id))
-            .orderBy(desc(schema.requirementRevisions.revision))
-            .limit(1)
-            .then((rows) => rows[0])
-        : Promise.resolve(undefined),
-      task.requirement_id !== null
+          .where(inArray(schema.requirementRevisions.requirement_id, linkedRequirementIds))
+          .orderBy(desc(schema.requirementRevisions.revision))
+        : Promise.resolve([]),
+      linkedRequirementIds.length > 0
         ? db.select({
           prototype_code: schema.designPrototypes.code,
           title: schema.designPrototypes.title,
@@ -733,7 +744,7 @@ export function createTaskService(db: Db) {
               eq(schema.designPrototypeRevisions.revision, schema.designPrototypes.current_revision),
             ),
           )
-          .where(eq(schema.designPrototypeRequirements.requirement_id, task.requirement_id))
+          .where(inArray(schema.designPrototypeRequirements.requirement_id, linkedRequirementIds))
           .orderBy(desc(schema.designPrototypes.updated_at))
         : Promise.resolve([]),
       task.defect_id !== null
@@ -747,11 +758,21 @@ export function createTaskService(db: Db) {
         : Promise.resolve([]),
     ]);
     if (!feature) return fail<TaskServiceStatusResult>(new DomainError('feature_not_found', `Feature 不存在：${task.feature_id}`));
-    const [project, requirementDocument, projectDocument, workspaces, users, sourceDocumentRevision] = await Promise.all([
+    const designPrototypes = [...new Map(designPrototypesRaw.map((item) => [item.prototype_code, item])).values()];
+    const requirementMap = new Map(linkedRequirementRows.map((row) => [row.id, row]));
+    const pinnedRevisionMap = new Map(pinnedRevisionRows.map((row) => [row.id, row]));
+    const latestRevisionByReqId = new Map<bigint, typeof schema.requirementRevisions.$inferSelect>();
+    for (const row of allLatestRevisionRows) {
+      if (!latestRevisionByReqId.has(row.requirement_id)) latestRevisionByReqId.set(row.requirement_id, row);
+    }
+    const requirementDocumentIds = [...new Set(
+      linkedRequirementRows.map((row) => row.document_id).filter((id): id is bigint => id !== null),
+    )];
+    const [project, requirementDocumentRows, projectDocument, workspaces, users, sourceDocumentRevision] = await Promise.all([
       db.select().from(schema.projects).where(eq(schema.projects.id, feature.project_id)).limit(1).then((rows) => rows[0]),
-      requirement?.document_id !== null && requirement?.document_id !== undefined
-        ? db.select().from(schema.requirementDocuments).where(eq(schema.requirementDocuments.id, requirement.document_id)).limit(1).then((rows) => rows[0])
-        : Promise.resolve(undefined),
+      requirementDocumentIds.length > 0
+        ? db.select().from(schema.requirementDocuments).where(inArray(schema.requirementDocuments.id, requirementDocumentIds))
+        : Promise.resolve([]),
       db.select().from(schema.projectDocuments).where(eq(schema.projectDocuments.project_id, feature.project_id)).limit(1).then((rows) => rows[0]),
       runs.length
         ? db.select().from(schema.workspaces).where(inArray(schema.workspaces.id, runs.map((run) => run.workspace_id)))
@@ -768,10 +789,40 @@ export function createTaskService(db: Db) {
         : Promise.resolve(undefined),
     ]);
     if (!project) return fail<TaskServiceStatusResult>(new DomainError('project_not_found', `项目不存在：${feature.project_id}`));
+    const requirementDocumentMap = new Map(requirementDocumentRows.map((doc) => [doc.id, doc]));
     const [baselineRow] = task.requirement_baseline_id !== null ? await db.select().from(schema.requirementBaselines)
       .where(and(eq(schema.requirementBaselines.id, task.requirement_baseline_id), eq(schema.requirementBaselines.project_id, project.id))).limit(1) : [];
     const requirementBaseline = baselineRow ? (await loadRequirementBaseline(db, project.id, baselineRow.code))?.baseline ?? null : null;
-    const frozenRequirement = requirementBaseline?.requirements.find(item => item.requirement_code === requirement?.code);
+    const linkedRequirements: TaskLinkedRequirement[] = [];
+    for (const link of requirementLinks) {
+      const req = requirementMap.get(link.requirement_id);
+      if (!req) continue;
+      const rev = (link.source_requirement_revision_id !== null ? pinnedRevisionMap.get(link.source_requirement_revision_id) : undefined)
+        ?? latestRevisionByReqId.get(req.id);
+      const doc = req.document_id !== null ? requirementDocumentMap.get(req.document_id) : undefined;
+      const frozen = requirementBaseline?.requirements.find((entry) => entry.requirement_code === req.code);
+      linkedRequirements.push({
+        requirement_code: req.code,
+        title: frozen?.title ?? req.title,
+        body: frozen?.body ?? rev?.summary ?? null,
+        revision: frozen?.revision ?? rev?.revision ?? null,
+        current_revision: req.current_revision,
+        source_changed: Boolean(rev && req.current_revision !== rev.revision),
+        acceptance_criteria: frozen?.acceptance_criteria ?? (rev ? parseAcceptance(rev.acceptance_criteria) : []),
+        open_questions: frozen?.open_questions ?? parseStringArray(rev?.open_questions ?? null),
+        document_code: doc?.code ?? null,
+      });
+    }
+    const primaryLink = requirementLinks[0];
+    const requirement = primaryLink ? requirementMap.get(primaryLink.requirement_id) : undefined;
+    const requirementRevision = primaryLink
+      ? ((primaryLink.source_requirement_revision_id !== null ? pinnedRevisionMap.get(primaryLink.source_requirement_revision_id) : undefined)
+        ?? latestRevisionByReqId.get(primaryLink.requirement_id))
+      : undefined;
+    const requirementDocument = requirement?.document_id !== null && requirement?.document_id !== undefined
+      ? requirementDocumentMap.get(requirement.document_id)
+      : undefined;
+    const primaryLinked = linkedRequirements[0];
     const [module, milestone] = await Promise.all([
       feature.module_id !== null
         ? db.select().from(schema.projectModules).where(eq(schema.projectModules.id, feature.module_id)).limit(1).then((rows) => rows[0])
@@ -843,7 +894,9 @@ export function createTaskService(db: Db) {
         phase_name: phase?.name ?? null,
         project_code: project.code,
         project_document_code: projectDocument?.code ?? null,
-        requirement_code: requirement?.code ?? null,
+        requirement_code: primaryLinked?.requirement_code ?? null,
+        requirement_codes: linkedRequirements.map((item) => item.requirement_code),
+        linked_requirements: linkedRequirements,
         requirement_baseline_code: requirementBaseline?.baseline_code ?? null,
         requirement_baseline_name: requirementBaseline?.name ?? null,
         requirement_baseline_version: requirementBaseline?.version ?? null,
@@ -851,12 +904,12 @@ export function createTaskService(db: Db) {
         requirement_document_code: requirementDocument?.code ?? null,
         source_requirement_revision: requirementRevision?.revision ?? null,
         source_document_revision: sourceDocumentRevision?.revision ?? null,
-        requirement_source_changed: Boolean(requirement && requirementRevision && requirement.current_revision !== requirementRevision.revision),
+        requirement_source_changed: linkedRequirements.some((item) => item.source_changed),
         requirement_document_source_changed: Boolean(requirementDocument && sourceDocumentRevision && requirementDocument.current_revision !== sourceDocumentRevision.revision),
-        requirement_title: frozenRequirement?.title ?? requirement?.title ?? null,
-        requirement_body: frozenRequirement?.body ?? requirementRevision?.summary ?? null,
-        requirement_acceptance_criteria: frozenRequirement?.acceptance_criteria ?? (requirementRevision ? parseAcceptance(requirementRevision.acceptance_criteria) : []),
-        requirement_open_questions: frozenRequirement?.open_questions ?? parseStringArray(requirementRevision?.open_questions ?? null),
+        requirement_title: primaryLinked?.title ?? null,
+        requirement_body: primaryLinked?.body ?? null,
+        requirement_acceptance_criteria: primaryLinked?.acceptance_criteria ?? [],
+        requirement_open_questions: primaryLinked?.open_questions ?? [],
         design_prototypes: designPrototypes.map((prototype) => ({ ...prototype,
           ...designPrototypeContentMetadata(prototype.prototype_code, { ...prototype, revision: prototype.current_revision }),
         })),
@@ -1132,12 +1185,49 @@ export function createTaskService(db: Db) {
             provided: cmd.baseSnapshot,
           });
         }
+        const normalizedRequirementCodes = normalizeTaskRequirementCodes(cmd.requirementCode, cmd.requirementCodes);
+        let requirementUpdatePatch: {
+          requirement_id?: bigint | null;
+          source_requirement_revision_id?: bigint | null;
+          source_document_revision_id?: bigint | null;
+        } = {};
+        let resolvedRequirementsForUpdate: Awaited<ReturnType<typeof resolveTaskRequirementsForProject>> | undefined;
+        if (normalizedRequirementCodes !== undefined) {
+          const resolved = await resolveTaskRequirementsForProject(tx, feature.project_id, normalizedRequirementCodes);
+          if (currentTask.requirement_baseline_id !== null && resolved.length > 0) {
+            const [baselineRow] = await tx.select().from(schema.requirementBaselines)
+              .where(eq(schema.requirementBaselines.id, currentTask.requirement_baseline_id)).limit(1);
+            const loaded = baselineRow ? await loadRequirementBaseline(tx, feature.project_id, baselineRow.code) : null;
+            if (!loaded) throw new DomainError('baseline_not_found', '任务绑定的需求基线不存在');
+            for (const resolvedItem of resolved) {
+              const entry = loaded.baseline.requirements.find((item) => item.requirement_code === resolvedItem.requirement.code);
+              if (!entry) throw new DomainError('baseline_requirement_missing', '已绑定基线未包含所选需求');
+              const [revision] = await tx.select().from(schema.requirementRevisions).where(and(
+                eq(schema.requirementRevisions.requirement_id, resolvedItem.requirement.id),
+                eq(schema.requirementRevisions.code, entry.revision_code),
+              )).limit(1);
+              if (!revision) throw new DomainError('baseline_revision_mismatch', '需求基线引用的修订不存在');
+              resolvedItem.sourceRequirementRevisionId = revision.id;
+              resolvedItem.sourceDocumentRevisionId = null;
+            }
+          }
+          resolvedRequirementsForUpdate = resolved;
+          const primary = resolved[0];
+          requirementUpdatePatch = {
+            requirement_id: primary?.requirement.id ?? null,
+            source_requirement_revision_id: primary?.sourceRequirementRevisionId ?? null,
+            source_document_revision_id: currentTask.requirement_baseline_id !== null
+              ? null
+              : (primary?.sourceDocumentRevisionId ?? null),
+          };
+        }
         const [updatedTask] = await tx.update(schema.tasks).set({
           title,
           brief: cmd.brief?.trim() || '',
           acceptance: JSON.stringify(cmd.acceptance),
           validation_seams: cmd.validationSeams ? JSON.stringify(cmd.validationSeams) : null,
           scope: cmd.scope ? JSON.stringify(cmd.scope) : null,
+          ...requirementUpdatePatch,
           base_snapshot: cmd.baseSnapshot + 1,
         }).where(and(
           eq(schema.tasks.id, currentTask.id),
@@ -1146,6 +1236,18 @@ export function createTaskService(db: Db) {
         if (!updatedTask) {
           throw new DomainError('concurrent_modification', '任务已被并发修改，请刷新后重试', { task_code: currentTask.code });
         }
+        if (resolvedRequirementsForUpdate !== undefined) {
+          await tx.delete(schema.taskRequirements).where(eq(schema.taskRequirements.task_id, currentTask.id));
+          for (const [index, resolvedItem] of resolvedRequirementsForUpdate.entries()) {
+            await tx.insert(schema.taskRequirements).values({
+              task_id: currentTask.id,
+              requirement_id: resolvedItem.requirement.id,
+              source_requirement_revision_id: resolvedItem.sourceRequirementRevisionId,
+              sort_order: index,
+              created_at: changedAt,
+            });
+          }
+        }
         const audit = {
           entity_type: 'task',
           entity_id: currentTask.id,
@@ -1153,7 +1255,14 @@ export function createTaskService(db: Db) {
           principal_id: principal.id,
           base_snapshot: cmd.baseSnapshot,
           action: 'task.contract_updated',
-          payload: { title, brief: cmd.brief?.trim() || '', acceptance_count: cmd.acceptance.length },
+          payload: {
+            title,
+            brief: cmd.brief?.trim() || '',
+            acceptance_count: cmd.acceptance.length,
+            ...(resolvedRequirementsForUpdate !== undefined
+              ? { requirement_codes: resolvedRequirementsForUpdate.map((item) => item.requirement.code) }
+              : {}),
+          },
         };
         assertAuditedChange(audit);
         await insertAudit(tx, toAuditEvent(audit, createPublicCode(), changedAt));
@@ -1264,6 +1373,18 @@ export interface TaskServiceClaimResult {
   verification_run?: boolean;
 }
 
+export interface TaskLinkedRequirement {
+  requirement_code: string;
+  title: string;
+  body: string | null;
+  revision: number | null;
+  current_revision: number;
+  source_changed: boolean;
+  acceptance_criteria: Array<{ id: string; text: string }>;
+  open_questions: string[];
+  document_code: string | null;
+}
+
 export interface TaskServiceStatusResult {
   task_code: string;
   feature_code: string;
@@ -1277,6 +1398,8 @@ export interface TaskServiceStatusResult {
   project_code: string;
   project_document_code: string | null;
   requirement_code: string | null;
+  requirement_codes: string[];
+  linked_requirements: TaskLinkedRequirement[];
   requirement_document_code: string | null;
   source_requirement_revision: number | null;
   requirement_baseline_code: string | null;

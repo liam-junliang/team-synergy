@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { fetchEnvelope, listProjects, listTeams, type AuthUser, type ProjectSummary } from './api';
-import { agentMemoryWorkspacePath, agentWorkspacePath, personalMemoryWorkspacePath, pluginWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { agentMemoryWorkspacePath, agentWorkspacePath, pluginWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 import { navigateWorkspace } from './workspaceNavigation';
 import { t } from './i18n';
 import { useLocale } from './useLocale';
@@ -20,11 +20,35 @@ export function AgentConnectionWorkspace({ user, project, projects }: { user: Au
   const [mode, setMode] = useState<'remote' | 'local'>(() => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('setup') === 'capture' ? 'local' : 'remote');
 
   return <>
-    <div aria-label={t('Agent 接入方式')} role="group" className="mb-5 inline-flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
+    <div aria-label={t('Agent 接入方式')} role="group" className="mb-4 inline-flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
       {(['remote', 'local'] as const).map(value => <button key={value} type="button" aria-pressed={mode === value}
         className={`rounded-lg px-4 py-2 text-sm font-semibold focus-visible:outline-cyan-600 ${mode === value ? 'bg-white text-cyan-900 shadow-sm' : 'text-slate-600 hover:text-slate-950'}`}
         onClick={() => setMode(value)}>{t(value === 'remote' ? 'HTTP Connector（推荐）' : '本地 CLI')}</button>)}
     </div>
+    <section aria-label={t('两种接入方式对比')} className="mb-5 grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 text-xs shadow-sm md:grid-cols-2">
+      <div className={`rounded-xl border p-3.5 ${mode === 'remote' ? 'border-cyan-200 bg-cyan-50/40' : 'border-slate-200 bg-slate-50/50'}`}>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-bold text-slate-900">{t('HTTP Connector（推荐）')}</h2>
+          <span className="rounded-full bg-cyan-100 px-2 py-0.5 font-semibold text-cyan-900">{t('免安装 · 浏览器 OAuth')}</span>
+        </div>
+        <dl className="mt-2.5 space-y-1.5 leading-5 text-slate-600">
+          <div><dt className="inline font-semibold text-slate-800">{t('适用场景：')}</dt><dd className="inline">{t('查项目资料、Wiki 图谱、记忆与远程任务协作，跨项目按需调用。')}</dd></div>
+          <div><dt className="inline font-semibold text-slate-800">{t('适用宿主：')}</dt><dd className="inline">{t('Claude Code、Cursor、Codex、Antigravity 等支持远程 HTTP MCP 的宿主。')}</dd></div>
+          <div><dt className="inline font-semibold text-slate-800">{t('会话采集：')}</dt><dd className="inline">{t('默认关闭，不自动上传聊天记录。')}</dd></div>
+        </dl>
+      </div>
+      <div className={`rounded-xl border p-3.5 ${mode === 'local' ? 'border-cyan-200 bg-cyan-50/40' : 'border-slate-200 bg-slate-50/50'}`}>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-bold text-slate-900">{t('本地 CLI')}</h2>
+          <span className="rounded-full bg-slate-200/80 px-2 py-0.5 font-semibold text-slate-700">{t('安装包 · 本机工作树')}</span>
+        </div>
+        <dl className="mt-2.5 space-y-1.5 leading-5 text-slate-600">
+          <div><dt className="inline font-semibold text-slate-800">{t('适用场景：')}</dt><dd className="inline">{t('本机 Git 工作树执行、代码交付提验、技能同步或批量命令行操作。')}</dd></div>
+          <div><dt className="inline font-semibold text-slate-800">{t('适用宿主：')}</dt><dd className="inline">{t('任意可执行终端命令的 Agent 宿主或开发者本机终端。')}</dd></div>
+          <div><dt className="inline font-semibold text-slate-800">{t('会话采集：')}</dt><dd className="inline">{t('支持按工作区显式安装 Codex / DSH / OpenCode 原生采集。')}</dd></div>
+        </dl>
+      </div>
+    </section>
     {mode === 'remote' ? <RemoteMcpConnectionGuide key={user.code} accountCode={user.code} projects={projects} onLocalSetup={() => setMode('local')} />
       : <CliConnectionGuide user={user} project={project} />}
   </>;
@@ -46,11 +70,16 @@ export function CliConnectionGuide({ user, project }: { user: AuthUser; project?
         <CopyCommand command={cliLoginCommand(settings.data, currentOrigin)} />
         <p className="mt-3 text-xs leading-5 text-slate-500">{t('接入地址由系统管理员统一配置；未配置时使用当前站点地址。')}</p>
         <p className="mt-2 text-xs leading-5 text-slate-500">{t('无法自动打开浏览器时，添加 --no-browser，并在浏览器打开终端提供的授权地址。')}</p>
+        <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+          <p className="mb-2 text-xs font-semibold text-slate-700">{t('验证授权与环境体检')}</p>
+          <CopyCommand command={'tsp auth whoami\ntsp auth status\ntsp doctor'} />
+          <p className="mt-2 text-xs leading-5 text-slate-500">{t('tsp doctor 会一次检查可执行文件路径、PATH 重复项、登录凭据与平台接口连通耗时。')}</p>
+        </div>
       </section>
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <h2 className="text-base font-bold">3. {t('选择项目与检查连接')}</h2>
         <p className="mb-4 mt-2 text-sm leading-6 text-slate-500">{project ? t('以下命令直接指定所选项目，无需先绑定工作目录。') : t('连接后先列出可访问项目，再为读取工具传入 projectCode。')}</p>
-        <CopyCommand command={`tsp tools call get_connection_context\ntsp tools call list_projects${projectCode ? `\ntsp tools call read_code_catalog --project ${projectCode}` : ''}`} />
+        <CopyCommand command={`tsp tools call get_connection_context\ntsp project list\ntsp task list --assigned-to me${projectCode ? `\ntsp docs index --project ${projectCode} --limit 10` : '\ntsp tools call list_projects'}`} />
         <p className="mt-2 text-xs leading-5 text-slate-500">{t('CLI 按当前账号权限访问项目。projectCode 只影响本次工具调用，工作区绑定是可选默认值。')}</p>
         <details className="mt-4 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
           <summary className="cursor-pointer text-sm font-semibold">{t('可选：绑定本机工作区')}</summary>
@@ -148,7 +177,8 @@ function LocalAgentSetup({ accountCode, projectCode }: { accountCode: string; pr
         <CopyCommand command={`tsp memory native uninstall --harness ${harness}`} />
       </div>
     </details>}
-    <a className="ui-context-action mt-3 inline-block" href={`${personalMemoryWorkspacePath()}?view=processing`}>{t('在记忆中心查看采集结果')}</a>
+    <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600">{t('未内置采集 Hook 的宿主（如 Antigravity、Cursor 或其他自定义宿主）无需安装本机采集，可直接通过 HTTP Connector 或 tsp 按需读写项目与个人记忆。')}</p>
+    <a className="ui-context-action mt-3 inline-block" href={agentMemoryWorkspacePath({ projectCode }, { view: 'processing' })}>{t('在记忆中心查看采集结果')}</a>
     {!projectCode && <p className="mt-3 text-sm text-slate-600">{t('先在页首选择一个已启用项目，再配置会话采集。')}</p>}
   </section>;
 }

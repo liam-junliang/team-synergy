@@ -109,6 +109,8 @@ test('Windows platform installation works without source, preserves configuratio
   const marker = JSON.parse((await readFile(path.join(installDir, '.tsp-install.json'), 'utf8')).replace(/^\uFEFF/, ''));
   const releaseRoot = path.join(installDir, 'versions', marker.directory);
   assert.equal((await powershell(['-Command', '& $env:TSP_TEST_SHIM --version'], { TSP_TEST_SHIM: path.join(installDir, 'bin/tsp.cmd') })).stdout.trim(), manifest.version);
+  assert.equal((await powershell(['-Command', '& $env:TSP_TEST_PS_SHIM --version'], { TSP_TEST_PS_SHIM: path.join(installDir, 'bin/tsp.ps1') })).stdout.trim(), manifest.version);
+  assert.match(first.stdout, /tsp\.ps1/);
   assert.equal((await powershell(['-Command', '& $env:TSP_TEST_RUNTIME --version'], { TSP_TEST_RUNTIME: path.join(releaseRoot, 'runtime/node.exe') })).stdout.trim(), `v${artifact.node_version}`);
   assert.ok((await readFile(path.join(releaseRoot, 'apps/agentd/dist/index.js'), 'utf8')).length > 100);
   const runShim = (shim) => (args, env) => powershell(['-Command', '$tspArgs = $env:TSP_TEST_ARGS -split " "; & $env:TSP_TEST_SHIM @tspArgs'], {

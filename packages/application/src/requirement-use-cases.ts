@@ -1,6 +1,7 @@
 import { writeRequirement } from './intake-entity-writers.js';
 import { lockAggregate } from './aggregate-lock.js';
 import { assertProjectAccess, effectiveProjectMember, isProjectManager, visibleProjectIds } from './project-access.js';
+import { countTasksByRequirementIds, findTasksForRequirement } from './task-requirements.js';
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import type { Db } from '@team-synergy/persistence';
 import { schema } from '@team-synergy/persistence';
@@ -397,9 +398,7 @@ export function createRequirementUseCases(db: Db) {
         db.select().from(schema.requirementRevisions)
           .where(eq(schema.requirementRevisions.requirement_id, requirement.id))
           .orderBy(desc(schema.requirementRevisions.revision)),
-        db.select().from(schema.tasks)
-          .where(eq(schema.tasks.requirement_id, requirement.id))
-          .orderBy(desc(schema.tasks.created_at), desc(schema.tasks.id)),
+        findTasksForRequirement(db, requirement.id),
         principalCode ? findUserByCode(db, principalCode) : Promise.resolve(undefined),
       ]);
       if (!project) return fail(new DomainError('project_not_found', `需求缺少项目上下文：${requirementCode}`));
@@ -494,18 +493,10 @@ export function createRequirementUseCases(db: Db) {
 
     const requirementIds = filtered.map((row) => row.requirement.id);
     const ownerIds = [...new Set(filtered.map((row) => row.requirement.owner_principal_id))];
-    const [linkedTasks, owners] = await Promise.all([
-      requirementIds.length
-        ? db.select({ requirement_id: schema.tasks.requirement_id }).from(schema.tasks)
-          .where(inArray(schema.tasks.requirement_id, requirementIds))
-        : Promise.resolve([]),
+    const [taskCounts, owners] = await Promise.all([
+      countTasksByRequirementIds(db, requirementIds),
       usersByIds(db, ownerIds),
     ]);
-    const taskCounts = new Map<bigint, number>();
-    for (const task of linkedTasks) {
-      if (task.requirement_id === null) continue;
-      taskCounts.set(task.requirement_id, (taskCounts.get(task.requirement_id) ?? 0) + 1);
-    }
 
     return Promise.all(filtered.map(async (row) => ({
       ...(await toSummary(db, row.requirement, row.revision, {
@@ -748,8 +739,7 @@ export function createRequirementUseCases(db: Db) {
 
       const acceptanceCriteria = parseAcceptanceCriteria(revision.acceptance_criteria);
       const openQuestions = parseOpenQuestions(revision.open_questions);
-      const tasks = await db.select({ status: schema.tasks.status }).from(schema.tasks)
-        .where(eq(schema.tasks.requirement_id, requirement.id));
+      const tasks = await findTasksForRequirement(db, requirement.id);
 
       if (cmd.to === 'confirmed') {
         if (acceptanceCriteria.length === 0) {
