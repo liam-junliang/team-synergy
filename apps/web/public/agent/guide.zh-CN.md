@@ -23,9 +23,10 @@ search_tools  {"projectCode":"PROJECT_CODE","module":"tasks","query":"草稿"}
 
 ### 本地 CLI 接入
 
-需要本机工作树、设备绑定或显式启用采集时，在接入页选择「本地 CLI」。安装并授权 `tsp` 后，用 `tsp tools list` 查看查询工具的输入定义。`tsp tools call` 用 `--input` 接收 JSON，用 `--project` 指定该次调用的项目。使用 CLI 时，从当前登录的平台发现项目，并在该平台内使用其返回的编码。宿主直接调用平台工具时，配置 HTTP Connector。
+需要本机工作树、设备绑定或显式启用采集时，在接入页选择「本地 CLI」。安装并授权 `tsp` 后，可先用 `tsp doctor` 一键检查安装路径、环境变量、登录态与接口连通耗时；排查慢请求时可追加全局 `--timing`（或设置 `TSP_TIMING=1`）将各阶段耗时输出到 `stderr`。CLI 环境变量以 `TSP_*` 为主命名（如 `TSP_API_URL`、`TSP_HOME`、`TSP_WORKSPACES_DIR`），同时向下兼容旧的 `ACP_*` 与 `AGENTCTL_HOME`。用 `tsp tools list` 查看查询工具的输入定义，`tsp tools call` 用 `--input` 接收 JSON，用 `--project` 指定该次调用的项目。
 
 ```bash
+tsp doctor
 tsp tools call get_connection_context
 tsp tools call list_projects
 ```
@@ -51,9 +52,10 @@ list_project_materials  {"projectCode":"PROJECT_CODE","limit":10}
 glob_project_materials  {"projectCode":"PROJECT_CODE","pattern":"requirement/*.md"}
 grep_project_materials  {"projectCode":"PROJECT_CODE","pattern":"KEYWORD"}
 read_project_material  {"projectCode":"PROJECT_CODE","sourceCitation":"SOURCE_CITATION"}
+query_project_wiki_graph  {"projectCode":"PROJECT_CODE","query":"KEYWORD"}
 ```
 
-本机 CLI 对应 `tsp docs index`、`tsp docs glob`、`tsp docs grep` 和 `tsp docs read`，指定目标项目后执行。
+本机 CLI 对应 `tsp docs index`、`tsp docs glob`、`tsp docs grep`、`tsp docs read` 与 `tsp docs graph --project PROJECT_CODE`（查看项目资料与 Wiki 知识图谱关联），指定目标项目后执行。
 
 ### 归档长期资料，关联单次证据
 
@@ -70,10 +72,14 @@ read_project_material  {"projectCode":"PROJECT_CODE","sourceCitation":"SOURCE_CI
 ```bash
 tsp feature list --project PROJECT_CODE
 tsp requirement show REQUIREMENT_CODE
+tsp requirement update REQUIREMENT_CODE --body-file req.md
+tsp requirement-doc revise DOC_CODE --body-file doc.md --change-summary "CHANGE_SUMMARY"
 tsp design list --project PROJECT_CODE
 tsp design show PROTOTYPE_CODE
 tsp architecture list --project PROJECT_CODE
 ```
+
+`tsp requirement update` 与 `tsp requirement-doc revise` 均支持**部分字段更新**（未传 `--title` 等字段时自动保留现值），并支持 `--input-file`、`--body-file`、`--acceptance-file`、`--open-questions-file` 从文件读取长文本或结构化 JSON，避免命令行转义问题。
 
 ### 按用例、执行与缺陷定位测试事实
 
@@ -155,7 +161,7 @@ tsp memory native doctor --harness HARNESS
 
 停止当前工作区的采集时，执行 `tsp memory native uninstall --harness HARNESS`。该命令只移除平台管理的采集条目，保留其他插件和已入队记录。
 
-依次核对宿主注册、本地入队、平台接收、整理和记忆可检索状态。`doctor` 报告本机状态。平台采集与处理记录用于核实服务端进展。查看或纠正私有偏好时使用账号的「我的记忆」，保持项目来源与私人偏好分开。
+依次核对宿主注册、本地入队、平台接收、整理和记忆可检索状态。`doctor` 报告本机状态。平台采集与处理记录、项目 Wiki 知识图谱与个人记忆树统一位于平台顶部的「Agent 集成 → 记忆」（`/agent/memory`），请保持项目共享资料与私人偏好分开。
 
 ## 6. 建立任务草稿并分派
 
@@ -172,7 +178,7 @@ tsp feature list --project PROJECT_CODE
 tsp task create --feature FEATURE_CODE --title 'TASK_TITLE' --profile builder --source ad-hoc --acceptance '[{"id":"AC-1","text":"ACCEPTANCE_CRITERION"}]' --scope '{"writable_paths":["WRITABLE_PATH"]}' --brief-file brief.md
 ```
 
-Windows PowerShell 使用安装包提供的 `tsp.cmd` 传递 JSON。
+Windows PowerShell 下直接调用 `tsp` 会优先使用安装包提供的 `tsp.ps1` 包装器，天然保留空格、中文与 JSON 引号；长正文或复杂 JSON 也推荐使用 `--brief-file` / `--body-file` / `--input-file`。在 `cmd.exe` 或旧脚本场景下仍可调用 `tsp.cmd`：
 
 ```powershell
 $acceptance = '[{"id":"AC-1","text":"ACCEPTANCE_CRITERION"}]'.Replace('"', '\"')
@@ -197,17 +203,22 @@ tsp task status TASK_CODE
 
 ### 在本机检查任务与仓库基线
 
-执行者从可能跨项目的指派列表里找到任务，核对项目、执行简报、验收标准、分派身份以及依赖是否已经关闭。确认来源仓库与 `HEAD` 的提交符合任务基线。领取时从仓库 `HEAD` 创建工作树，未提交文件不会随基线带入。
+执行者可按 `--project PROJECT_CODE` 与 `--assigned-to me` 筛选任务（默认返回紧凑摘要并支持 `--limit` / `--offset`，需要完整详情时传 `--verbose`）。核对项目、执行简报、验收标准、分派身份以及依赖是否已经关闭。
+
+- 需要从源仓库 `HEAD` **新建隔离工作树**时，使用 `tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"`（未提交改动不会随基线带入）。
+- 已在现成本机工作树或分支目录中开发、**无需重复创建工作树**时，使用 `tsp task attach TASK_CODE --profile builder --workspace .` 将当前目录直接挂载为本次 Run 的工作区。
 
 ```bash
-tsp task list --assigned-to me
+tsp task list --project PROJECT_CODE --assigned-to me
 tsp task status TASK_CODE
 tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"
+# 或挂载当前已有工作区（不重复新建 worktree）：
+tsp task attach TASK_CODE --profile builder --workspace .
 ```
 
 ### 在本次 Run 的工作树实施
 
-在私有运行目录领取，可用 `ACP_WORKSPACES_DIR` 指定工作区根目录。保留返回的 `run_code` 和 `pack`。进入 `ACP_WORKSPACES_DIR/RUN_CODE/repo`，未设置时进入领取目录下的 `.worktrees/RUN_CODE/repo`。读运行简报并按授权范围实施，分支与提交遵循项目 Git 规范。
+在私有运行目录领取，可用 `TSP_WORKSPACES_DIR`（向下兼容 `ACP_WORKSPACES_DIR`）指定工作区根目录。保留返回的 `run_code` 和 `pack`。进入 `TSP_WORKSPACES_DIR/RUN_CODE/repo`，未设置时进入领取目录下的 `.worktrees/RUN_CODE/repo`（使用 `task attach` 时则直接在挂载目录实施）。读运行简报并按授权范围实施，分支与提交遵循项目 Git 规范。
 
 ### 按项目规范准备分支与 PR
 

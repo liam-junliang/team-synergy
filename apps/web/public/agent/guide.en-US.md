@@ -23,9 +23,10 @@ search_tools  {"projectCode":"PROJECT_CODE","module":"tasks","query":"draft"}
 
 ### Connect with the local CLI
 
-Choose Local CLI on the Agent connection page for local worktrees, device-bound runs, or explicit session capture. After installing and authorizing `tsp`, use `tsp tools list` to inspect lookup schemas. `tsp tools call` accepts JSON through `--input` and can set the project through `--project`. Discover projects on the currently signed-in platform and use their returned codes on that platform. Configure the HTTP Connector for direct tool calls from your host.
+Choose Local CLI on the Agent connection page for local worktrees, device-bound runs, or explicit session capture. After installing and authorizing `tsp`, run `tsp doctor` to inspect the executable path, environment variables, credentials, and API connectivity latency in one step. Add global `--timing` (or set `TSP_TIMING=1`) to print per-stage timing diagnostics to `stderr`. Environment variables use `TSP_*` as the primary naming (`TSP_API_URL`, `TSP_HOME`, `TSP_WORKSPACES_DIR`) while remaining backward-compatible with legacy `ACP_*` and `AGENTCTL_HOME`. Use `tsp tools list` to inspect lookup schemas, and pass JSON through `--input` and the target project through `--project`.
 
 ```bash
+tsp doctor
 tsp tools call get_connection_context
 tsp tools call list_projects
 ```
@@ -51,9 +52,10 @@ list_project_materials  {"projectCode":"PROJECT_CODE","limit":10}
 glob_project_materials  {"projectCode":"PROJECT_CODE","pattern":"requirement/*.md"}
 grep_project_materials  {"projectCode":"PROJECT_CODE","pattern":"KEYWORD"}
 read_project_material  {"projectCode":"PROJECT_CODE","sourceCitation":"SOURCE_CITATION"}
+query_project_wiki_graph  {"projectCode":"PROJECT_CODE","query":"KEYWORD"}
 ```
 
-For local CLI workflows, specify the project and use `tsp docs index`, `tsp docs glob`, `tsp docs grep`, or `tsp docs read`.
+For local CLI workflows, specify the project and use `tsp docs index`, `tsp docs glob`, `tsp docs grep`, `tsp docs read`, or `tsp docs graph --project PROJECT_CODE` (to inspect the project Wiki knowledge graph).
 
 ### Archive durable material and link individual evidence
 
@@ -70,10 +72,14 @@ Use `list_project_features`, `list_project_materials`, and the code tools to loo
 ```bash
 tsp feature list --project PROJECT_CODE
 tsp requirement show REQUIREMENT_CODE
+tsp requirement update REQUIREMENT_CODE --body-file req.md
+tsp requirement-doc revise DOC_CODE --body-file doc.md --change-summary "CHANGE_SUMMARY"
 tsp design list --project PROJECT_CODE
 tsp design show PROTOTYPE_CODE
 tsp architecture list --project PROJECT_CODE
 ```
+
+Both `tsp requirement update` and `tsp requirement-doc revise` support **partial field updates** (omitted fields such as `--title` retain their current values) as well as `--input-file`, `--body-file`, `--acceptance-file`, and `--open-questions-file` to pass long Markdown or JSON cleanly from files.
 
 ### Check test cases, executions, and defects
 
@@ -155,7 +161,7 @@ tsp memory native doctor --harness HARNESS
 
 To stop capture in this workspace, run `tsp memory native uninstall --harness HARNESS`. It removes only platform-managed capture entries and keeps other plugins and queued records.
 
-Check host registration, local queuing, platform receipt, processing, and retrieval in order. `doctor` reports local status. Check platform capture and processing records for server progress. Use the account's My Memory page to inspect or correct private preferences, and keep project sources and personal preferences separate.
+Check host registration, local queuing, platform receipt, processing, and retrieval in order. `doctor` reports local status. Platform capture and processing records, the project Wiki knowledge graph, and your personal memory tree are consolidated under **Agent integrations → Memory** (`/agent/memory`); keep shared project material and private preferences separate.
 
 ## 6. Draft and assign the task
 
@@ -172,7 +178,7 @@ tsp feature list --project PROJECT_CODE
 tsp task create --feature FEATURE_CODE --title 'TASK_TITLE' --profile builder --source ad-hoc --acceptance '[{"id":"AC-1","text":"ACCEPTANCE_CRITERION"}]' --scope '{"writable_paths":["WRITABLE_PATH"]}' --brief-file brief.md
 ```
 
-On Windows PowerShell, use the packaged `tsp.cmd` to pass JSON.
+On Windows PowerShell, running `tsp` resolves to the packaged `tsp.ps1` wrapper, which natively preserves spaces, non-ASCII text, and JSON quotes; for large payloads, `--brief-file`, `--body-file`, or `--input-file` is also recommended. For `cmd.exe` or legacy scripts, `tsp.cmd` remains available:
 
 ```powershell
 $acceptance = '[{"id":"AC-1","text":"ACCEPTANCE_CRITERION"}]'.Replace('"', '\"')
@@ -197,17 +203,22 @@ Use `list_tasks` and `get_task` to confirm your `assigned` task and current snap
 
 ### Check the task and baseline locally
 
-As the assignee, find the task in your assignments, which may span multiple projects. Check the project, brief, acceptance criteria, assignment, and whether dependencies are closed. Confirm that the source repository and its `HEAD` match the task baseline. Claim creates a worktree from the repository's `HEAD`. Uncommitted changes stay in the source checkout.
+As the assignee, filter your tasks with `--project PROJECT_CODE` and `--assigned-to me` (`tsp task list` returns compact summaries by default with `--limit` / `--offset`; pass `--verbose` for full payloads). Check the project, brief, acceptance criteria, assignment, and whether dependencies are closed.
+
+- Use `tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"` when you want a **fresh isolated Git worktree** created from `HEAD` (uncommitted changes stay in the source checkout).
+- Use `tsp task attach TASK_CODE --profile builder --workspace .` when you are **already working in an existing local checkout or worktree** and want to bind it directly without creating a duplicate worktree.
 
 ```bash
-tsp task list --assigned-to me
+tsp task list --project PROJECT_CODE --assigned-to me
 tsp task status TASK_CODE
 tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"
+# Or bind the current existing checkout without creating another worktree:
+tsp task attach TASK_CODE --profile builder --workspace .
 ```
 
 ### Work in this run's worktree
 
-Claim from a private working directory. Set `ACP_WORKSPACES_DIR` to choose a workspace root. Keep the returned `run_code` and `pack`. Enter `ACP_WORKSPACES_DIR/RUN_CODE/repo`, or `.worktrees/RUN_CODE/repo` under the claim directory if the variable is unset. Read the run brief and work within the authorized scope. Follow the project's Git rules for branches and commits.
+Claim from a private working directory. Set `TSP_WORKSPACES_DIR` (backward-compatible with `ACP_WORKSPACES_DIR`) to choose a workspace root. Keep the returned `run_code` and `pack`. Enter `TSP_WORKSPACES_DIR/RUN_CODE/repo`, or `.worktrees/RUN_CODE/repo` under the claim directory if unset (when using `task attach`, continue directly in the attached workspace). Read the run brief and work within the authorized scope. Follow the project's Git rules for branches and commits.
 
 ### Prepare the branch and PR under project rules
 
