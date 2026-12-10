@@ -71,6 +71,8 @@ install -o root -g root -m 0755 scripts/deploy-linux.sh /usr/local/sbin/tsp-depl
 
 ## 在线与离线镜像
 
+本节命令使用首次恢复时安装的 `scripts/deploy-linux.sh`。使用现有独立业务库的生产服务器采用下文的受限 SSH 发布入口。
+
 在线路径为：
 
 ```sh
@@ -102,6 +104,59 @@ sudo /usr/local/sbin/tsp-deploy deploy-loaded FULL_COMMIT_SHA \
 `TSP_DEPLOY_USER` 使用专用非 root 用户，不能加入 docker 组；不能上传操作者的 root 私钥。仅为这条流水线创建独立密钥，服务器 `authorized_keys` 使用 `restrict,command="sudo -n /usr/local/sbin/tsp-deploy"`。以 `visudo` 校验并安装 `deploy/containers/sudoers.example`，仅保留 `SSH_ORIGINAL_COMMAND`，只允许无额外参数的 root-owned 固定入口。入口再将请求按普通字段解析，拒绝命令注入、错误角色、非允许镜像、错误源码和路径链接；不 `eval` 或 source 远端输入。
 
 `KNOWN_HOSTS` 必须来自已验证的服务器 host key，不能在部署时盲目信任 `ssh-keyscan`，也不能关闭 StrictHostKeyChecking。GitHub Environment 仅允许 main，并按项目制度设置审批。专用密钥仍是部署权限，保存和撤销均应可审计。
+
+### 通过 GitHub Actions 发布到 SWR
+
+本地发布入口使用已登录的 GitHub CLI 和 Node.js 22。它读取远端 `main`，等待同一提交的成功 CI，触发一次 SWR 运行并等待最终结果。
+
+```sh
+node scripts/release-production.mjs --preflight
+node scripts/release-production.mjs
+```
+
+预检会发布并验证 API 与 Web 镜像，再由受限 SSH 账号在生产服务器拉取镜像并检查迁移。生产命令使用同一流程，收到准确提交的预检回执后才切换。SWR 镜像按完整 SHA 打标签，部署参数使用验证过的镜像摘要，业务 PostgreSQL 沿用现有实例。
+
+#### 配置 GitHub 和镜像仓库
+
+1. 设置 repository variable `TSP_SWR_IMAGE_PREFIX`，格式为 `swr.<region>.myhuaweicloud.com/<organization>/<repository-prefix>`。该值必须与服务器私有配置 `swr_image_prefix` 完全一致。发布会分别追加 `-api` 和 `-web`。
+2. 在 GitHub Actions 的 secrets 配置 `TSP_SWR_USERNAME` 和 `TSP_SWR_PASSWORD`，仅授权推送上述两个镜像仓库。生产服务器的 SWR 拉取身份保存在本机。
+3. 在 `production` Environment 的 secrets 配置 `TSP_SWR_DEPLOY_USER` 和 `TSP_SWR_DEPLOY_KEY`。沿用 `TSP_DEPLOY_HOST`、`TSP_DEPLOY_PORT`、`TSP_DEPLOY_KNOWN_HOSTS`。在专用账号的 `authorized_keys` 中为 SWR 公钥指定 `restrict,command="sudo -n /usr/local/sbin/tsp-deploy codearts-swr"`。按 `deploy/containers/sudoers.example` 授权该账号执行这个固定命令。
+4. 安装下文的生产入口后，先执行 `node scripts/release-production.mjs --preflight`。推送、服务器拉取和迁移预演通过后，再将 repository variables `TSP_CONTAINER_REGISTRY` 设为 `swr`、`TSP_DEPLOY_ENABLED` 设为 `true`。选择 SWR 后，本地发布命令触发生产发布，主线 CI 继续自动运行。
+
+#### 在 Linux 服务器安装生产入口
+
+部署入口和迁移工具随 Git 提交版本化。生产机器的容器、Compose、数据库、对外地址、镜像前缀和私有文件路径由 `/etc/team-synergy/production-release.json` 指定。以 `production-release.json.example` 为起点，填写当前生产运行值，保持 `lock_file`、`release_directory` 与现有生产发布入口一致。数据库口令和 SWR 拉取凭据通过 `database_password_file`、`swr_docker_config` 引用，生产 JSON、凭据文件和历史账本映射均留在服务器私有目录。
+
+维护者在服务器上从已核验提交的 root-owned 源码目录执行以下命令。源码目录及其父目录须由 root 管理，且禁止组和其他用户写入。
+
+```sh
+sudo mkdir -p -m 0700 /etc/team-synergy
+sudo install -o root -g root -m 0600 \
+  deploy/containers/production-release.json.example /etc/team-synergy/production-release.next.json
+sudoedit /etc/team-synergy/production-release.next.json
+sudo install -o root -g root -m 0600 \
+  /private/path/to/verified/migration-ledger-exceptions.json /etc/team-synergy/migration-ledger-exceptions.next.json
+
+sudo bash deploy/containers/install-production-release.sh --check \
+  /etc/team-synergy/production-release.next.json \
+  /etc/team-synergy/migration-ledger-exceptions.next.json
+```
+
+历史映射需先与已运行镜像和生产迁移账本核对。确认生产历史没有例外时，映射文件内容可用 `[]`。`--check` 检查配置、文件权限、脚本和待恢复发布状态，无写入操作。用 `sudo sha256sum /usr/local/sbin/tsp-deploy` 核对现有入口的哈希与运维记录一致后，再显式安装。
+
+```sh
+expected_sha256='<已核验的原入口 SHA-256>'
+sudo bash deploy/containers/install-production-release.sh --install \
+  /etc/team-synergy/production-release.next.json \
+  /etc/team-synergy/migration-ledger-exceptions.next.json \
+  "$expected_sha256"
+```
+
+首次安装且入口不存在时，预期哈希参数填写 `absent`。安装复用生产发布锁，有待恢复的发布时停止。成功后保留 root 专用的原文件备份并输出路径。安装操作只更新入口、工具和私有配置。容器切换和数据库迁移由后续发布命令执行。
+
+服务器比对运行镜像、候选镜像和生产账本。候选迁移只能在原历史末尾追加。迁移在恢复到独立容器的数据库中预演，核对预期账本、旧列数据和候选 API 就绪。生产切换先排空在途 Run，再做独立备份，并执行迁移和数据检查。对回填等业务规则，在 `packages/persistence/drizzle/meta/deployment-checks/` 加入与迁移同名的 SQL。检查使用单条只读查询，并应在结果不符合预期时返回 SQL 错误。涉及已有列或数据的重写需要单独评审。
+
+镜像已经发布、SSH 预检或切换失败时，可用 `node scripts/release-production.mjs --resume <run-id>` 续跑原流水线的失败作业，沿用原镜像摘要。服务器有待恢复的迁移时，仅接受同一版本及原备份、镜像和账本。若远端 `main` 已前进，由维护者先核对服务器保留的阶段记录和数据库账本。
 
 ## 更新、备份与失败
 

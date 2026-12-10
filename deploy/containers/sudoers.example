@@ -2,3 +2,5 @@
 # The dedicated SSH user is not a member of the docker group.
 Defaults!/usr/local/sbin/tsp-deploy env_keep += "SSH_ORIGINAL_COMMAND"
 tsp-deploy ALL=(root) NOPASSWD: /usr/local/sbin/tsp-deploy ""
+# Use the dedicated SWR SSH account name and permit only the fixed channel argument.
+tsp-swr-deploy ALL=(root) NOPASSWD: /usr/local/sbin/tsp-deploy codearts-swr
