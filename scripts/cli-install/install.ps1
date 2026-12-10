@@ -139,10 +139,12 @@ if not defined TSP_CURRENT exit /b 1
 `$tspPointer = Join-Path `$tspRoot '.tsp-current'
 if (-not [IO.File]::Exists(`$tspPointer)) { exit 1 }
 `$tspCurrent = ([IO.File]::ReadAllLines(`$tspPointer) | Select-Object -First 1)
-if (-not `$tspCurrent) { exit 1 }
+if (-not `$tspCurrent -or `$tspCurrent -cnotmatch '^([0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{16})-[a-zA-Z0-9]{8}`$') { exit 1 }
 `$tspParts = New-Object System.Collections.Generic.List[string]
 for (`$i = 0; `$i -lt `$args.Count; `$i++) {
-  `$tspParts.Add((ConvertTo-Json -Compress -InputObject ([string]`$args[`$i])))
+  `$tspItem = `$args[`$i]
+  `$tspVal = if (`$tspItem -is [System.Array]) { (`$tspItem | ForEach-Object { [string]`$_ }) -join ',' } else { [string]`$tspItem }
+  `$tspParts.Add((ConvertTo-Json -Compress -InputObject `$tspVal))
 }
 `$tspPrev = `$env:TSP_ARGV_JSON
 try {
@@ -161,7 +163,7 @@ try {
 `$tspPointer = Join-Path `$tspRoot '.tsp-current'
 if (-not [IO.File]::Exists(`$tspPointer)) { exit 1 }
 `$tspCurrent = ([IO.File]::ReadAllLines(`$tspPointer) | Select-Object -First 1)
-if (-not `$tspCurrent) { exit 1 }
+if (-not `$tspCurrent -or `$tspCurrent -cnotmatch '^([0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{16})-[a-zA-Z0-9]{8}`$') { exit 1 }
 & (Join-Path `$tspRoot "versions\`$tspCurrent\runtime\node.exe") (Join-Path `$tspRoot "versions\`$tspCurrent\apps\$application\dist\index.js") @args
 exit `$LASTEXITCODE
 "@
@@ -183,6 +185,12 @@ exit `$LASTEXITCODE
     $escapedBin = $bin.Replace("'", "''")
     Write-Output "Refresh PATH in current PowerShell without restarting: `$env:Path = '$escapedBin;' + `$env:Path"
   }
+  try {
+    $policy = Get-ExecutionPolicy
+    if ($policy -eq 'Restricted' -or $policy -eq 'AllSigned') {
+      Write-Output "Note: PowerShell ExecutionPolicy is $policy. Run 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned' to use tsp.ps1, or invoke tsp.cmd directly."
+    }
+  } catch { }
   if (-not $ExpectedCurrent) { Write-Output "Authorize this client: tsp auth login --api $BaseUrl (then verify with: tsp doctor)" }
 } finally {
   $lock.Dispose()

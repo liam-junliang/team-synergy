@@ -6,6 +6,7 @@ import { CodeArtifactSchema, CodeSnapshotSchema, CodeHostedAnalysisRequestSchema
 import { DomainError } from '@team-synergy/domain';
 import type { ApiResult, createApiClient } from './api-client.js';
 import { readAuthConfig } from './auth-store.js';
+import { configuredApiUrl } from './env.js';
 import { assertIntakeRegularPath, intakeBinding, intakeRepository, sha256 } from './intake-source.js';
 import { captureCodeSnapshot, verifyCodeSnapshot } from './code-understanding-snapshot.js';
 import { registerCodeRequirementsContextCommand } from './code-understanding-context.js';
@@ -107,7 +108,7 @@ export function registerCodeUnderstandingCommands(program: Command, context: Con
     catch (error) { context.printResult(context.failResult(error)); process.exitCode = 1; }
   };
   const call = async <T>(method: 'GET' | 'POST', route: string, body?: unknown) => unwrap(await context.requireApiClient().request<T>(method, route, body));
-  const binding = (opts: Options) => intakeBinding(process.cwd(), opts.project, process.env.ACP_API_URL?.trim() || readAuthConfig()?.api_url);
+  const binding = (opts: Options) => intakeBinding(process.cwd(), opts.project, configuredApiUrl() || readAuthConfig()?.api_url);
   const stored = (opts: Options) => {
     const bound = binding(opts);
     if (!opts.run) throw new DomainError('code_run_required', '请指定 --run');

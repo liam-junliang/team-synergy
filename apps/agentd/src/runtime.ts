@@ -1,6 +1,6 @@
+import { deviceSessionDirectory } from '@team-synergy/contracts/device-session';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -14,7 +14,7 @@ export interface Journal {
   lease: Lease; startKey: string; completed: boolean; exitCode: number|null; error: string|null; output: string; processId: number|null;
   childProcessId?: number; startedAt?: string;
 }
-export function journalDirectory(): string { return process.env.AGENTD_HOME ?? path.join(process.env.AGENTCTL_HOME ?? path.join(homedir(), '.agentctl'), 'agentd'); }
+export function journalDirectory(): string { return process.env.AGENTD_HOME?.trim() || path.join(deviceSessionDirectory(), 'agentd'); }
 export function journalPath(sessionCode: string): string {
   if (!/^[a-zA-Z0-9_-]+$/.test(sessionCode)) throw new Error('Invalid session code');
   return path.join(journalDirectory(), `${sessionCode}.json`);

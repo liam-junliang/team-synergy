@@ -54,6 +54,7 @@ import {
   EvidenceTypeSchema,
   ProfileSchema,
   PUBLIC_CODE_BYTE_LENGTH,
+  PublicCodeSchema,
   TaskSourceSchema,
   TaskStartReviewCommandSchema,
   TaskStatusSchema,
@@ -225,13 +226,16 @@ function parseStringArrayJson(raw: string): string[] {
   return parsed.map((item) => item.trim()).filter(Boolean);
 }
 
-function readJsonObjectFile(filePath: string): Record<string, unknown> {
-  let raw: string;
+function readTextInputFile(filePath: string): string {
   try {
-    raw = readFileSync(path.resolve(filePath), 'utf8').replace(/^\uFEFF/, '');
+    return readFileSync(path.resolve(filePath), 'utf8').replace(/^\uFEFF/, '');
   } catch (error) {
     throw new DomainError('input_file_unreadable', `无法读取输入文件：${filePath}（${error instanceof Error ? error.message : String(error)}）`);
   }
+}
+
+function readJsonObjectFile(filePath: string): Record<string, unknown> {
+  const raw = readTextInputFile(filePath);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -523,7 +527,7 @@ task
         limit !== undefined ? `limit=${limit}` : '',
         offset !== undefined ? `offset=${offset}` : '',
       ].filter(Boolean).join('&');
-      const result = await api.listTasks(query ? `?${query}` : '');
+      const result = await api.listTasks(query ? `?${query}` : '', { singlePage: limit !== undefined });
       if (result.ok && !opts.verbose) {
         printResult({ ok: true, data: result.data.map(compactTaskSummary) });
       } else {
@@ -2110,12 +2114,17 @@ requirementDoc
     try {
       const fromFile = opts.inputFile ? readJsonObjectFile(opts.inputFile) : {};
       const bodyFilePath = opts.bodyFile ?? opts.file;
-      let moduleValue = opts.module ?? (typeof fromFile.module_code === 'string' ? fromFile.module_code : typeof fromFile.module_key === 'string' ? fromFile.module_key : undefined);
+      let moduleCodeValue = opts.module
+        ? (PublicCodeSchema.safeParse(opts.module.trim()).success ? opts.module.trim() : undefined)
+        : (typeof fromFile.module_code === 'string' && fromFile.module_code.trim() ? fromFile.module_code.trim() : undefined);
+      let moduleKeyValue = opts.module
+        ? (PublicCodeSchema.safeParse(opts.module.trim()).success ? undefined : opts.module.trim())
+        : (typeof fromFile.module_key === 'string' && fromFile.module_key.trim() ? fromFile.module_key.trim() : undefined);
       let titleValue = opts.title ?? (typeof fromFile.title === 'string' ? fromFile.title : undefined);
       let summaryValue = opts.summary ?? (typeof fromFile.summary === 'string' ? fromFile.summary : undefined);
       let contentValue = bodyFilePath
-        ? readFileSync(path.resolve(bodyFilePath), 'utf8')
-        : (typeof fromFile.content === 'string' ? fromFile.content : undefined);
+        ? readTextInputFile(bodyFilePath)
+        : (typeof fromFile.content === 'string' ? fromFile.content.replace(/^\uFEFF/, '') : undefined);
       const changeValue = opts.change ?? (typeof fromFile.change_summary === 'string' ? fromFile.change_summary : undefined);
       let keywordsValue: string[] | undefined = opts.keywords !== undefined
         ? opts.keywords.split(/[,，]/).map((item) => item.trim()).filter(Boolean)
@@ -2126,14 +2135,28 @@ requirementDoc
       if (!changeValue || !changeValue.trim()) {
         throw new DomainError('validation_failed', '请通过 --change 或 --input-file 提供本次变更摘要（change_summary）');
       }
+      if (
+        moduleCodeValue === undefined
+        && moduleKeyValue === undefined
+        && titleValue === undefined
+        && summaryValue === undefined
+        && contentValue === undefined
+        && keywordsValue === undefined
+      ) {
+        throw new DomainError('validation_failed', '请至少提供一个要修订的字段（如 --body-file、--file、--title、--summary、--module、--keywords 或 --input-file）');
+      }
 
       const api = requireApiClient();
-      if (moduleValue === undefined || titleValue === undefined || summaryValue === undefined || contentValue === undefined || keywordsValue === undefined) {
+      const moduleSupplied = moduleCodeValue !== undefined || moduleKeyValue !== undefined;
+      if (!moduleSupplied || titleValue === undefined || summaryValue === undefined || contentValue === undefined || keywordsValue === undefined) {
         const current = unwrapApiResult(await api.getRequirementDocument(documentId));
-        if (moduleValue === undefined) {
-          moduleValue = typeof current.module_code === 'string' && current.module_code
-            ? current.module_code
-            : (typeof current.module_key === 'string' ? current.module_key : '');
+        if (!moduleSupplied) {
+          if (typeof current.module_code === 'string' && current.module_code.trim()) {
+            moduleCodeValue = current.module_code.trim();
+          }
+          if (typeof current.module_key === 'string' && current.module_key.trim()) {
+            moduleKeyValue = current.module_key.trim();
+          }
         }
         if (titleValue === undefined) titleValue = typeof current.title === 'string' ? current.title : '';
         if (summaryValue === undefined) summaryValue = typeof current.summary === 'string' ? current.summary : '';
@@ -2152,8 +2175,8 @@ requirementDoc
       }
 
       const result = await api.reviseRequirementDocument(documentId, {
-        module_code: moduleValue,
-        module_key: moduleValue,
+        ...(moduleCodeValue ? { module_code: moduleCodeValue } : {}),
+        ...(moduleKeyValue ? { module_key: moduleKeyValue } : {}),
         title: titleValue,
         summary: summaryValue,
         content: contentValue,
@@ -2836,14 +2859,14 @@ requirement
       const fromFile = opts.inputFile ? readJsonObjectFile(opts.inputFile) : {};
       const title = opts.title ?? (typeof fromFile.title === 'string' ? fromFile.title : undefined);
       const body = opts.bodyFile
-        ? readFileSync(path.resolve(opts.bodyFile), 'utf8')
-        : (opts.body ?? (typeof fromFile.body === 'string' ? fromFile.body : undefined));
+        ? readTextInputFile(opts.bodyFile)
+        : (opts.body ?? (typeof fromFile.body === 'string' ? fromFile.body.replace(/^\uFEFF/, '') : undefined));
       const featureCode = opts.feature ?? (typeof fromFile.feature_code === 'string' ? fromFile.feature_code : undefined);
       const moduleCode = opts.module ?? (typeof fromFile.module_code === 'string' ? fromFile.module_code : undefined);
 
       let acceptanceCriteria: Array<{ id: string; text: string }> | undefined;
       if (opts.acceptanceFile) {
-        acceptanceCriteria = parseAcceptanceJson(readFileSync(path.resolve(opts.acceptanceFile), 'utf8').replace(/^\uFEFF/, ''));
+        acceptanceCriteria = parseAcceptanceJson(readTextInputFile(opts.acceptanceFile));
       } else if (opts.acceptance !== undefined) {
         acceptanceCriteria = parseAcceptanceJson(opts.acceptance);
       } else if (fromFile.acceptance_criteria !== undefined) {
@@ -2852,7 +2875,7 @@ requirement
 
       let openQuestions: string[] | undefined;
       if (opts.openQuestionsFile) {
-        openQuestions = parseStringArrayJson(readFileSync(path.resolve(opts.openQuestionsFile), 'utf8').replace(/^\uFEFF/, ''));
+        openQuestions = parseStringArrayJson(readTextInputFile(opts.openQuestionsFile));
       } else if (opts.openQuestions !== undefined) {
         openQuestions = parseStringArrayJson(opts.openQuestions);
       } else if (fromFile.open_questions !== undefined) {

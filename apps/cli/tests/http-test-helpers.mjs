@@ -67,6 +67,15 @@ export async function createHttpTestContext(metaUrl) {
   function env(extra = {}) {
     return {
       ...process.env,
+      TSP_API_URL: '',
+      TSP_PRINCIPAL_CODE: '',
+      TSP_DEVICE_TOKEN: '',
+      TSP_TOKEN: '',
+      TSP_HOME: '',
+      TSP_WORKSPACES_DIR: '',
+      TSP_RUN_LEASE_TOKEN: '',
+      TSP_EXECUTION_EPOCH: '',
+      TSP_TIMING: '',
       ACP_API_URL: apiUrl,
       ACP_PRINCIPAL_CODE: '',
       ACP_PRINCIPAL_ID: '',

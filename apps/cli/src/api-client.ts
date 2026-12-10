@@ -58,6 +58,7 @@ export function createApiClient(opts: ApiClientOptions) {
 
   async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown, extraHeaders: Record<string, string> = {}): Promise<ApiResult<T>> {
     const reqStart = performance.now();
+    let phase: 'auth' | 'http' = 'auth';
     let authMs = 0;
     let httpMs = 0;
     let parseMs = 0;
@@ -73,6 +74,7 @@ export function createApiClient(opts: ApiClientOptions) {
       } else if (opts.principalCode) {
         headers['x-principal-code'] = opts.principalCode;
       }
+      phase = 'http';
       const httpStart = performance.now();
       res = await fetch(`${baseUrl}${path}`, {
         method,
@@ -84,12 +86,18 @@ export function createApiClient(opts: ApiClientOptions) {
       httpMs = Math.round((performance.now() - httpStart) * 10) / 10;
     } catch (e) {
       const totalMs = Math.round((performance.now() - reqStart) * 10) / 10;
+      if (phase === 'auth') {
+        authMs = totalMs;
+        httpMs = 0;
+      } else {
+        httpMs = Math.max(0, Math.round((totalMs - authMs) * 10) / 10);
+      }
       recordRequestTiming({
         method,
         path,
         status: null,
         auth_ms: authMs,
-        http_ms: httpMs || Math.max(0, Math.round((totalMs - authMs) * 10) / 10),
+        http_ms: httpMs,
         parse_ms: 0,
         total_ms: totalMs,
         error: e instanceof DeviceSessionError ? e.code : (e instanceof Error ? e.message : String(e)),
@@ -145,19 +153,46 @@ export function createApiClient(opts: ApiClientOptions) {
   }
 
   async function downloadAttachment(route: string): Promise<ApiResult<Uint8Array>> {
+    const reqStart = performance.now();
+    let phase: 'auth' | 'http' = 'auth';
+    let authMs = 0;
+    let httpMs = 0;
     try {
+      const authStart = performance.now();
       const deviceToken = await resolveDeviceToken();
+      authMs = Math.round((performance.now() - authStart) * 10) / 10;
       const headers: Record<string, string> = {};
       if (deviceToken) headers.authorization = `Bearer ${deviceToken}`;
       else if (opts.principalCode) headers['x-principal-code'] = opts.principalCode;
+      phase = 'http';
+      const httpStart = performance.now();
       const response = await fetch(`${baseUrl}${route}`, { headers, redirect: 'error' });
+      httpMs = Math.round((performance.now() - httpStart) * 10) / 10;
       if (!response.ok || response.headers.get('content-type')?.includes('application/json') && !response.headers.has('content-disposition')) {
+        const parseStart = performance.now();
         const error: unknown = await response.json().catch(() => null);
+        const parseMs = Math.round((performance.now() - parseStart) * 10) / 10;
+        recordRequestTiming({ method: 'GET', path: route, status: response.status, auth_ms: authMs, http_ms: httpMs, parse_ms: parseMs, total_ms: Math.round((performance.now() - reqStart) * 10) / 10 });
         if (isApiEnvelope<Uint8Array>(error) && !error.ok) return error;
         return { ok: false, error: { code: 'api_http_error', message: `附件下载失败（HTTP ${response.status}）` } };
       }
-      return { ok: true, data: new Uint8Array(await response.arrayBuffer()) };
+      const parseStart = performance.now();
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const parseMs = Math.round((performance.now() - parseStart) * 10) / 10;
+      recordRequestTiming({ method: 'GET', path: route, status: response.status, auth_ms: authMs, http_ms: httpMs, parse_ms: parseMs, total_ms: Math.round((performance.now() - reqStart) * 10) / 10 });
+      return { ok: true, data: bytes };
     } catch (error) {
+      const totalMs = Math.round((performance.now() - reqStart) * 10) / 10;
+      recordRequestTiming({
+        method: 'GET',
+        path: route,
+        status: null,
+        auth_ms: phase === 'auth' ? totalMs : authMs,
+        http_ms: phase === 'auth' ? 0 : Math.max(0, Math.round((totalMs - authMs) * 10) / 10),
+        parse_ms: 0,
+        total_ms: totalMs,
+        error: error instanceof DeviceSessionError ? error.code : (error instanceof Error ? error.message : String(error)),
+      });
       if (error instanceof DeviceSessionError) return { ok: false, error: { code: error.code, message: error.message } };
       return { ok: false, error: { code: 'api_unreachable', message: `无法下载附件（${error instanceof Error ? error.message : String(error)}）` } };
     }
@@ -370,9 +405,8 @@ export function createApiClient(opts: ApiClientOptions) {
     async reviseDesignPrototype(prototypeCode: string, body: Record<string, unknown>): Promise<ApiResult<Record<string, unknown>>> {
       return request('PATCH', `/design-prototypes/${encodeURIComponent(prototypeCode)}`, body);
     },
-    async listTasks(query = ''): Promise<ApiResult<Array<Record<string, unknown>>>> {
+    async listTasks(query = '', options: { singlePage?: boolean } = {}): Promise<ApiResult<Array<Record<string, unknown>>>> {
       const params = new URLSearchParams(query.replace(/^\?/, ''));
-      const explicitLimit = params.has('limit');
       const tasks: Array<Record<string, unknown>> = [];
       let offset = Number(params.get('offset') ?? 0);
       const limit = params.get('limit') ?? '500';
@@ -382,7 +416,7 @@ export function createApiClient(opts: ApiClientOptions) {
         const result = await request<Array<Record<string, unknown>>>('GET', `/tasks?${params}`) as ApiResult<Array<Record<string, unknown>>> & { has_more?: boolean };
         if (!result.ok) return result;
         tasks.push(...result.data);
-        if (explicitLimit || !result.has_more) return { ok: true, data: tasks };
+        if (options.singlePage || !result.has_more) return { ok: true, data: tasks };
         if (!result.data.length) return { ok: false, error: { code: 'api_bad_response', message: '任务分页未前进，请重试' } };
         offset += result.data.length;
       }

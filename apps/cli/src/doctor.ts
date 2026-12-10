@@ -67,6 +67,28 @@ export function scanPathTspBinaries(pathEnv = process.env.PATH ?? '', platform =
   };
 }
 
+function safeNormalizeUrl(raw: string | undefined | null): string | null {
+  if (!raw?.trim()) return null;
+  try {
+    return normalizeApiUrl(raw.trim());
+  } catch {
+    return raw.trim().replace(/\/+$/, '');
+  }
+}
+
+function redactUrlForDiagnostics(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) {
+      parsed.username = '***';
+      parsed.password = '***';
+    }
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return '<invalid_url>';
+  }
+}
+
 export function registerDoctorCommand(
   program: Command,
   helpers: {
@@ -112,12 +134,20 @@ export function registerDoctorCommand(
           }
         }
 
-        const authApiUrl = authConfig?.api_url ? authConfig.api_url.replace(/\/+$/, '') : null;
-        const boundApiUrl = boundInfo?.binding.api_url ? boundInfo.binding.api_url.replace(/\/+$/, '') : null;
+        const authApiUrl = safeNormalizeUrl(authConfig?.api_url);
+        const boundApiUrl = safeNormalizeUrl(boundInfo?.binding.api_url);
         const apiUrlMismatch = Boolean(
           (effectiveApiUrl && authApiUrl && effectiveApiUrl !== authApiUrl)
           || (effectiveApiUrl && boundApiUrl && effectiveApiUrl !== boundApiUrl),
         );
+
+        const effectiveCredentialSource = explicitToken
+          ? tokenSource
+          : authConfig
+            ? 'device_profile'
+            : explicitPrincipal
+              ? (process.env.TSP_PRINCIPAL_CODE?.trim() ? 'TSP_PRINCIPAL_CODE' : 'ACP_PRINCIPAL_CODE')
+              : 'none';
 
         const issues: DoctorIssue[] = [];
         if (pathScan.duplicate_conflict) {
@@ -134,6 +164,13 @@ export function registerDoctorCommand(
             severity: 'error',
             message: `配置的 API 地址无效：${apiUrlError}`,
             hint: '请检查 TSP_API_URL（或 auth.json 中的 api_url），确认其为合法的 HTTP(S) 地址。',
+          });
+        } else if (!effectiveApiUrl) {
+          issues.push({
+            code: 'api_url_missing',
+            severity: 'error',
+            message: '未配置平台 API 地址（TSP_API_URL / auth.json / 工作区绑定均为空）',
+            hint: '执行 `tsp auth login --api <API_URL>` 或设置 TSP_API_URL 环境变量。',
           });
         }
         if (!authConfig && !explicitToken && !explicitPrincipal) {
@@ -292,7 +329,7 @@ export function registerDoctorCommand(
             path_binaries: pathScan.entries,
             duplicate_conflict: pathScan.duplicate_conflict,
             env: {
-              api_url_override: envApiUrl || null,
+              api_url_override: envApiUrl ? redactUrlForDiagnostics(envApiUrl) : null,
               principal_override: explicitPrincipal || null,
               home_override: configuredHomeDir() || null,
               workspaces_dir_override: configuredWorkspacesDir() || null,
@@ -303,7 +340,7 @@ export function registerDoctorCommand(
               config_dir: authDirectory(),
               auth_file: authFilePath(),
               logged_in: Boolean(authConfig || explicitToken || explicitPrincipal),
-              credential_source: tokenSource,
+              credential_source: effectiveCredentialSource,
               api_url: authApiUrl,
               user_code: explicitPrincipal || authConfig?.user_code || null,
               device_name: authConfig?.device_name ?? null,

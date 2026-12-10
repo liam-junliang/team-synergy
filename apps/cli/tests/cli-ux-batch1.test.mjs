@@ -231,9 +231,9 @@ test('CLI Batch 1: task list filter/compact/verbose, partial requirement update 
   assert.equal(emptyReq.code, 1);
   assert.equal(JSON.parse(emptyReq.stdout).error.code, 'validation_failed');
 
-  // 3. requirement-doc revise partial update (inherits module/title/summary/keywords) + --body-file
+  // 3. requirement-doc revise partial update (inherits module_code + human module_key/title/summary/keywords) + BOM-stripped --body-file + empty-revise guard
   const mdFile = path.join(root, 'revise.md');
-  writeFileSync(mdFile, '# 更新后的正文\n新增章节');
+  writeFileSync(mdFile, '\uFEFF# 更新后的正文\n新增章节');
   const docRevise = await runNodeCli([
     'requirement-doc', 'revise', docCode,
     '--body-file', mdFile,
@@ -244,8 +244,23 @@ test('CLI Batch 1: task list filter/compact/verbose, partial requirement update 
   assert.equal(docJson.data.title, '原需求文档标题');
   assert.equal(docJson.data.summary, '原摘要');
   assert.equal(docJson.data.module_code, 'M'.repeat(20));
+  assert.equal(docJson.data.module_key, 'MOD');
   assert.deepEqual(docJson.data.keywords, ['旧词', '基线']);
-  assert.match(docJson.data.content, /新增章节/);
+  assert.equal(docJson.data.content.startsWith('# 更新后的正文'), true);
+
+  const emptyDocRevise = await runNodeCli([
+    'requirement-doc', 'revise', docCode,
+    '--change', '只有摘要无任何修改',
+  ], baseEnv, workspaceDir);
+  assert.equal(emptyDocRevise.code, 1);
+  assert.equal(JSON.parse(emptyDocRevise.stdout).error.code, 'validation_failed');
+
+  const unreadableFile = await runNodeCli([
+    'requirement', 'update', reqCode,
+    '--body-file', path.join(root, 'does-not-exist.md'),
+  ], baseEnv, workspaceDir);
+  assert.equal(unreadableFile.code, 1);
+  assert.equal(JSON.parse(unreadableFile.stdout).error.code, 'input_file_unreadable');
 
   // 4. tsp doctor reports healthy status, duplicate PATH conflict, workspace binding, and legacy ACP_* vars
   const bin1 = path.join(root, 'bin1');
@@ -273,6 +288,30 @@ test('CLI Batch 1: task list filter/compact/verbose, partial requirement update 
   assert.ok(doctor.env.legacy_env_vars.includes('ACP_API_URL'));
   assert.ok(doctor.issues.some((i) => i.code === 'duplicate_tsp_on_path'));
   assert.ok(doctor.issues.some((i) => i.code === 'legacy_env_vars_in_use'));
+
+  // 4b. tsp doctor without any API URL (even when TSP_TOKEN is set) reports healthy=false and api_url_missing
+  const emptyHome = path.join(root, 'empty-home');
+  const unboundDir = path.join(root, 'unbound-dir');
+  mkdirSync(emptyHome, { recursive: true });
+  mkdirSync(unboundDir, { recursive: true });
+  const missingApiDoctor = await runNodeCli(['doctor', '--offline'], {
+    ...baseEnv,
+    TSP_HOME: emptyHome,
+    TSP_TOKEN: 'secret-token',
+  }, unboundDir);
+  assert.equal(missingApiDoctor.code, 0, missingApiDoctor.stdout + missingApiDoctor.stderr);
+  const missingApiData = JSON.parse(missingApiDoctor.stdout).data;
+  assert.equal(missingApiData.healthy, false);
+  assert.ok(missingApiData.issues.some((i) => i.code === 'api_url_missing'));
+
+  // 4c. tsp doctor redacts credentials if TSP_API_URL contains user:pass@
+  const secretUrlDoctor = await runNodeCli(['doctor', '--offline'], {
+    ...baseEnv,
+    TSP_HOME: emptyHome,
+    TSP_API_URL: 'https://user:supersecret@example.com/api',
+  }, unboundDir);
+  assert.equal(secretUrlDoctor.code, 0);
+  assert.equal(secretUrlDoctor.stdout.includes('supersecret'), false);
 
   // 5. TSP_API_URL + TSP_PRINCIPAL_CODE take priority over ACP_*
   const whoamiRes = await runNodeCli(['whoami'], {
@@ -310,7 +349,9 @@ test('Windows tsp.ps1 shim forwards JSON with spaces and --flag tokens intact wi
       "$ErrorActionPreference = 'Stop'",
       '$tspParts = New-Object System.Collections.Generic.List[string]',
       'for ($i = 0; $i -lt $args.Count; $i++) {',
-      '  $tspParts.Add((ConvertTo-Json -Compress -InputObject ([string]$args[$i])))',
+      '  $tspItem = $args[$i]',
+      "  $tspVal = if ($tspItem -is [System.Array]) { ($tspItem | ForEach-Object { [string]$_ }) -join ',' } else { [string]$tspItem }",
+      '  $tspParts.Add((ConvertTo-Json -Compress -InputObject $tspVal))',
       '}',
       '$tspPrev = $env:TSP_ARGV_JSON',
       'try {',
@@ -351,4 +392,39 @@ test('Windows tsp.ps1 shim forwards JSON with spaces and --flag tokens intact wi
     acceptance_criteria: [{ id: 'CLI-1', text: '支持 --timing --workspace --assigned-to <tag> & 空格与引号' }],
     open_questions: [],
   });
+
+  // Unquoted comma-separated values in PowerShell (e.g., --keywords alpha,beta,gamma) stay comma-joined rather than space-joined
+  const docServer = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    if (req.method === 'GET') {
+      res.end(JSON.stringify({ ok: true, data: { document_code: docCode, module_code: 'M'.repeat(20), module_key: 'MOD', title: 'T', summary: 'S', content: 'C', keywords: [], current_revision: 1 } }));
+      return;
+    }
+    const body = raw ? JSON.parse(raw) : {};
+    res.end(JSON.stringify({ ok: true, data: body }));
+  });
+  docServer.listen(0, '127.0.0.1');
+  await once(docServer, 'listening');
+  t.after(() => docServer.close());
+  const commaRes = await new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', [
+      '-NoProfile',
+      '-ExecutionPolicy', 'Bypass',
+      '-Command',
+      `& '${shimPath.replace(/'/g, "''")}' requirement-doc revise ${docCode} --keywords alpha,beta,gamma --change '测试未加引号逗号参数'`,
+    ], {
+      windowsHide: true,
+      env: { ...process.env, TSP_API_URL: `http://127.0.0.1:${docServer.address().port}`, TSP_PRINCIPAL_CODE: userCode },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ code, stdout, stderr }));
+  });
+  assert.equal(commaRes.code, 0, commaRes.stderr + commaRes.stdout);
+  assert.deepEqual(JSON.parse(commaRes.stdout).data.keywords, ['alpha', 'beta', 'gamma']);
 });

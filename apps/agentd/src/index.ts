@@ -33,8 +33,9 @@ async function start(options: StartOptions, previous?: Session): Promise<Session
   if (launchKind === 'default' && !existsSync(promptPath)) throw new AgentdError('prompt_not_found', `Prompt 文件不存在：${promptPath}`);
   const command = options.agentCommand ?? (launchKind === 'custom' ? previous?.agent_command : 'codex exec -');
   if (!command) throw new AgentdError('session_command_missing', '缺少 Agent 启动命令');
-  const suppliedToken = options.leaseToken ?? process.env.TSP_RUN_LEASE_TOKEN ?? process.env.ACP_RUN_LEASE_TOKEN;
-  const epoch = Number(options.executionEpoch ?? process.env.TSP_EXECUTION_EPOCH ?? process.env.ACP_EXECUTION_EPOCH ?? context.execution_epoch);
+  const suppliedToken = (options.leaseToken?.trim() || process.env.TSP_RUN_LEASE_TOKEN?.trim() || process.env.ACP_RUN_LEASE_TOKEN?.trim()) || undefined;
+  const rawEpoch = options.executionEpoch ?? ((process.env.TSP_EXECUTION_EPOCH?.trim() || process.env.ACP_EXECUTION_EPOCH?.trim()) || context.execution_epoch);
+  const epoch = Number(rawEpoch);
   let lease: Lease;
   if (suppliedToken) lease = await apiRequest<Lease>(config, 'POST', `/runs/${context.run_code}/lease/renew`, { lease_token: suppliedToken, execution_epoch: epoch });
   else if (local && !local.journal.completed) lease = await apiRequest<Lease>(config, 'POST', `/runs/${context.run_code}/lease/renew`, { lease_token: local.journal.lease.lease_token, execution_epoch: local.journal.lease.execution_epoch });
