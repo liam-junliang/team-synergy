@@ -1,5 +1,5 @@
 import type {
-  A2ACollabScope, AdoptThreadConclusionInput, CollabThreadDetail, CollabThreadSummary, CreateRegisteredAgentInput,
+  AdoptThreadConclusionInput, CollabThreadDetail, CollabThreadFilters, CollabThreadSummary, CreateRegisteredAgentInput,
   CreateThreadRulingInput, PublishPrivateExcerptInput, RegisteredAgentSummary, ResolveDelegationGateInput,
   TaskAgentCollabSummary, UpdateRegisteredAgentInput,
 } from '../../../packages/contracts/src/agent-network';
@@ -36,9 +36,18 @@ export function setAgentProjectBinding(projectCode: string, agentCode: string, e
   return write<RegisteredAgentSummary>(`/projects/${encodeURIComponent(projectCode)}/agents/${encodeURIComponent(agentCode)}/binding`, 'PUT', { enabled });
 }
 
-type CollabFilters = { scope?: A2ACollabScope; project?: string; task?: string; q?: string };
+export async function getAgentProtocolCard(agentCode: string, signal?: AbortSignal): Promise<object | null> {
+  const response = await fetch(`/api/a2a/agents/${encodeURIComponent(agentCode)}/agent-card.json`, {
+    signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error', headers: { Accept: 'application/json' },
+  });
+  if (response.status === 403 || response.status === 404) return null;
+  if (!response.ok) throw new Error('无法读取 A2A AgentCard。');
+  const data: unknown = await response.json().catch(() => null);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('无法读取 A2A AgentCard。');
+  return data;
+}
 
-export async function listCollabThreads(filters: CollabFilters = {}, signal?: AbortSignal) {
+export async function listCollabThreads(filters: CollabThreadFilters = {}, signal?: AbortSignal) {
   const result = await fetchEnvelope<{ threads: CollabThreadSummary[] }>(`/agent-collab/threads${querySuffix(filters)}`, { signal, cache: 'no-store' });
   return result.threads;
 }

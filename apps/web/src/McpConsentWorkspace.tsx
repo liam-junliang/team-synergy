@@ -1,6 +1,5 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useState, type FormEvent } from 'react';
-import { agentFleetKey, listRegisteredAgents } from './agentNetworkApi';
 import { AgentRegistrationFields, agentFieldClass, readAgentRegistration } from './AgentRegistrationFields';
 import type { AuthUser } from './api';
 import { ApiError } from './apiError';
@@ -32,14 +31,7 @@ function McpConsentRequest({ request, user }: { request?: string; user: AuthUser
   const [agentError, setAgentError] = useState('');
   const preview = useQuery({ queryKey: ['mcp-authorization-request', user.code, request], queryFn: ({ signal }) => getMcpAuthorizationRequest(request ?? '', signal), enabled: !!request, retry: false, gcTime: 0 });
   const requestData = preview.data;
-  const agentList = useQuery({
-    queryKey: [...agentFleetKey(user.code), 'oauth-selection'],
-    queryFn: ({ signal }) => listRegisteredAgents(undefined, signal),
-    enabled: !!requestData && requestData.available_agents === undefined,
-    retry: false,
-    gcTime: 0,
-  });
-  const agents = (requestData?.available_agents ?? agentList.data)?.filter(agent => !agent.revoked_at);
+  const agents = requestData?.available_agents.filter(agent => !agent.revoked_at) ?? [];
   const decision = useMutation({ gcTime: 0, mutationFn: async (input: McpAuthorizationDecision) => {
     if (!request || !requestData) return;
     const result = await decideMcpAuthorization(request, input);
@@ -50,7 +42,7 @@ function McpConsentRequest({ request, user }: { request?: string; user: AuthUser
   const unavailable = '此连接请求已失效。请在 Agent 中重新发起连接。';
   const errorCode = decision.error instanceof ApiError ? decision.error.code : undefined;
   const decisionError = errorCode === 'mcp_oauth_request_unavailable' ? unavailable
-    : errorCode === 'agent_unavailable' ? '所选分身不可用或名称已使用。'
+    : errorCode === 'forbidden' ? '所选分身不可用或名称已使用。'
     : '未能完成连接授权，请从 Agent 重新发起连接。';
   const previewExpired = preview.error instanceof ApiError && (preview.error.code === 'mcp_oauth_request_unavailable' || preview.error.status === 404 || preview.error.status === 410);
   const busy = decision.isPending || decision.isSuccess;
@@ -72,7 +64,7 @@ function McpConsentRequest({ request, user }: { request?: string; user: AuthUser
       }
       decide({ ...approval, new_agent: newAgent });
     } else if (agentSelection) {
-      if (!agents?.some(agent => agent.agent_code === agentSelection)) {
+      if (!agents.some(agent => agent.agent_code === agentSelection)) {
         setAgentError('所选分身已不可用，请重新选择。');
         return;
       }
@@ -115,7 +107,7 @@ function McpConsentRequest({ request, user }: { request?: string; user: AuthUser
         {requestData.requestedProjectExperienceWrite && <p className="text-sm text-slate-600">{t('客户端申请写入项目共享经验。')}</p>}
         <form className="space-y-4" onSubmit={allow}>
           <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
-            {agents && <label className="block text-sm font-semibold text-slate-900">
+            <label className="block text-sm font-semibold text-slate-900">
               {t('绑定 Agent 分身身份（免密码）')}
               <select className={agentFieldClass} value={agentSelection} disabled={busy} onChange={event => {
                 setAgentSelection(event.target.value);
@@ -126,13 +118,7 @@ function McpConsentRequest({ request, user }: { request?: string; user: AuthUser
                 {agents.map(agent => <option key={agent.agent_code} value={agent.agent_code}>{agent.display_name} · {agent.handle}</option>)}
                 <option value="new">{t('新建分身并绑定')}</option>
               </select>
-            </label>}
-            {!agents && (agentList.isError
-              ? <div className="flex flex-wrap items-center gap-2 text-sm text-slate-700">
-                <p role="status">{t('无法读取现有分身。你仍可使用账号级授权。')}</p>
-                <button type="button" className="ui-button ui-button-secondary" disabled={busy} onClick={() => void agentList.refetch()}>{t('重试')}</button>
-              </div>
-              : <p role="status" className="text-sm text-slate-600">{t('正在读取 Agent 分身…')}</p>)}
+            </label>
             {agentSelection === 'new' && <AgentRegistrationFields disabled={busy} />}
             {agentError && <p role="alert" className="text-sm text-rose-700">{t(agentError)}</p>}
           </div>

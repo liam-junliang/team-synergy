@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
-import { assertProjectAccess, type AccessDb } from '@team-synergy/application';
+import { assertProjectAccess, createMemoryExperienceUseCases, type AccessDb } from '@team-synergy/application';
 import type {
   AdoptThreadConclusionInput, CreateThreadRulingInput, PublishPrivateExcerptInput, ResolveDelegationGateInput,
 } from '@team-synergy/contracts';
@@ -120,23 +120,38 @@ export async function publishExcerpt(db: AccessDb, actor: Actor, code: string, i
 
 export async function adoptConclusion(db: AccessDb, actor: Actor, code: string, input: AdoptThreadConclusionInput) {
   const thread = await threadAccess(db, actor, code, true);
-  if (thread.visibility !== 'public' || !thread.project_id) throw new DomainError('forbidden', '请先摘录发布到项目再采纳结论');
+  if (thread.visibility !== 'public' || !thread.project_id || !thread.project_code) throw new DomainError('forbidden', '请先摘录发布到项目再采纳结论');
   requireWrite(thread);
   const task = input.task_code ? await targetTask(db, thread.project_id, input.task_code) : undefined;
   const topic = input.topic_code ? await targetTopic(db, thread.project_id, input.topic_code) : undefined;
+  const proposalTopic = topic?.id ?? thread.topic_id;
+  if (input.target === 'proposal' && !proposalTopic) {
+    throw new DomainError('validation_failed', '请指定议题以存放提案');
+  }
   const marked = await rows(db, sql`update a2a_threads set adopted_targets_json=adopted_targets_json || jsonb_build_array(${input.target}::text),
     updated_at=now() where id=${thread.id} and not (adopted_targets_json ? ${input.target}) returning id`);
-  if (!marked.length) throw new DomainError('conflict', '此结论已采纳至该目标');
+  if (!marked.length) {
+    // Earlier clients could record a receipt without creating a proposal or a project experience.
+    const protocol = 'adopt.' + input.target;
+    const previous = input.experience || input.target === 'proposal'
+      ? (await rows<{ protocol_meta: string; artifact_title: string }>(db, sql`select protocol_meta, artifact_title from a2a_messages
+          where thread_id=${thread.id} and kind='system_event' and protocol_meta in (${protocol}, ${protocol + '.saved'})
+          order by id desc limit 1`))[0] : undefined;
+    if (previous?.protocol_meta !== protocol || previous.artifact_title !== '采纳回执') {
+      throw new DomainError('conflict', '此结论已采纳至该目标');
+    }
+    await db.update(schema.a2aThreads).set({ updated_at: new Date() }).where(eq(schema.a2aThreads.id, BigInt(thread.id)));
+  }
   const recordedAt = new Date().toISOString();
   let artifactCode: string | undefined;
   let artifactTitle = '采纳回执';
-  const proposalTopic = topic?.id ?? thread.topic_id;
   if (input.target === 'evidence') {
     const taskId = task?.id ?? thread.task_id;
     if (!taskId) throw new DomainError('validation_failed', '请指定任务以存放证据');
     const [evidence] = await db.insert(schema.evidences).values({ task_id: BigInt(taskId), type: 'manual', result: 'inconclusive',
       summary: input.summary, report_uri: '/agent/collab?thread=' + thread.code, recorded_at: recordedAt }).returning({ code: schema.evidences.code });
-    artifactCode = evidence?.code;
+    if (!evidence) throw new Error('Task evidence was not created');
+    artifactCode = evidence.code;
     artifactTitle = '任务证据';
   } else if (input.target === 'proposal' && proposalTopic) {
     const topicId = BigInt(proposalTopic);
@@ -146,14 +161,22 @@ export async function adoptConclusion(db: AccessDb, actor: Actor, code: string, 
       source_entity_type: 'a2a_thread', source_entity_code: thread.code, author_principal_id: actor.id, created_at: recordedAt })
       .returning({ code: schema.requirementTopicEntries.code });
     await db.update(schema.requirementTopics).set({ updated_at: recordedAt }).where(eq(schema.requirementTopics.id, topicId));
-    artifactCode = entry?.code;
+    if (!entry) throw new Error('Topic proposal was not created');
+    artifactCode = entry.code;
     artifactTitle = '议题提案';
+  } else if (input.experience) {
+    if (process.env.TSP_MEMORY_ENABLED !== '1') throw new DomainError('memory_forbidden', '当前平台未启用经验写入。');
+    const experience = await createMemoryExperienceUseCases(db).propose({
+      ...input.experience, principalCode: actor.code, projectCode: thread.project_code, scope: 'project',
+      eventId: 'a2a.adopt:' + thread.code,
+    });
+    artifactCode = experience.experience;
+    artifactTitle = '项目经验';
   }
-  // An unstructured conclusion alone has no independently attributable memory evidence.
-  // Preserve it as an explicit receipt for curation in the experience library.
   const receipt = await audit(db, actor, thread, 'a2a.adopt.' + input.target, { target: input.target, artifact_code: artifactCode ?? null });
   await db.insert(schema.a2aMessages).values({ thread_id: BigInt(thread.id), kind: 'system_event', sender_principal_id: actor.id,
-    content: input.summary, protocol_meta: 'adopt.' + input.target, artifact_title: artifactTitle, artifact_code: artifactCode ?? receipt,
+    content: input.summary, protocol_meta: input.experience ? 'adopt.experience.saved' : 'adopt.' + input.target,
+    artifact_title: artifactTitle, artifact_code: artifactCode ?? receipt,
     base_snapshot: thread.base_snapshot });
   return threadDetail(db, actor, thread);
 }

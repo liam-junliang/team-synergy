@@ -5,6 +5,8 @@ import type {
 } from '../../../packages/contracts/src/agent-network';
 import { adoptThreadConclusion, agentCollabKey, getCollabThread, publishPrivateExcerpt } from './agentNetworkApi';
 import { agentFieldClass } from './AgentRegistrationFields';
+import { conditionFields, emptyEvidence, ExperienceEvidenceFields } from './ExperienceEvidenceFields';
+import { experienceListKey, type ExperienceEvidence } from './experienceApi';
 import { listProjects, listRequirementTopics, listTasks, type ProjectSummary } from './api';
 import { t } from './i18n';
 import { SkillError } from './SkillShared';
@@ -23,29 +25,31 @@ const adoptionReceipts: Record<A2AAdoptTarget, string> = {
 };
 
 type ContextAction = 'publish' | 'publish-for-experience' | A2AAdoptTarget;
-type Refresh = () => Promise<unknown>;
+export type RefreshCollab = (detail?: CollabThreadDetail) => Promise<unknown>;
 
 export function AgentCollabContext({ thread, userCode, project, highlighted, onHighlight, refresh }: {
   thread: CollabThreadDetail; userCode: string; project?: ProjectSummary; highlighted?: string;
-  onHighlight: (code: string) => void; refresh: Refresh;
+  onHighlight: (code: string) => void; refresh: RefreshCollab;
 }) {
   const [action, setAction] = useState<ContextAction>();
-  const [published, setPublished] = useState<CollabThreadDetail>();
+  const [publishedCode, setPublishedCode] = useState<string>();
   const privateThread = thread.visibility === 'private';
-  const excerptCode = published?.thread_code ?? thread.excerpt_published_thread_code;
+  const excerptCode = thread.excerpt_published_thread_code ?? publishedCode;
   const excerpt = useQuery({
     queryKey: [...agentCollabKey(userCode), 'excerpt', excerptCode],
     queryFn: ({ signal }) => getCollabThread(excerptCode ?? '', signal),
     enabled: privateThread && !!excerptCode,
     gcTime: 0,
   });
-  const publicSource = privateThread ? (excerpt.isError ? undefined : excerpt.data ?? published) : thread;
+  const publicSource = privateThread ? (excerpt.isSuccess ? excerpt.data : undefined) : thread;
+  const savedExperience = publicSource?.messages.find(message => message.kind === 'system_event' && message.protocol_meta === 'adopt.experience.saved')?.artifact_code;
+  const curated = publicSource?.adopted_targets.includes('experience');
   const showAdoption = thread.can_viewer_adopt || (privateThread && (thread.can_viewer_publish_excerpt || !!excerptCode));
   const projectCode = thread.project_code;
   const task = thread.linked_task;
 
   function onPublished(detail: CollabThreadDetail) {
-    setPublished(detail);
+    setPublishedCode(detail.thread_code);
     setAction(action === 'publish-for-experience' ? 'experience' : undefined);
   }
 
@@ -78,19 +82,23 @@ export function AgentCollabContext({ thread, userCode, project, highlighted, onH
             {publicSource?.project_code ? <a className="underline-offset-2 hover:underline" href={agentCollabWorkspacePath({ projectCode: publicSource.project_code }, { scope: 'public', threadCode: excerptCode })}>{t('查看已发布的摘录')} ↗</a> : t('结论摘录已发布。')}
           </div>
           : <ContextButton label={t('单向摘录结论发到任务卡')} onClick={() => setAction('publish')} />)}
-        {thread.can_viewer_adopt && (['proposal', 'evidence'] as const).map(target => <ContextButton key={target}
-          label={t(adoptionLabels[target])} receipt={thread.adopted_targets.includes(target) ? t(adoptionReceipts[target]) : undefined}
-          onClick={() => setAction(target)} />)}
+        {thread.can_viewer_adopt && (['proposal', 'evidence'] as const).map(target => {
+          const hasArtifact = thread.messages.some(message => message.kind === 'system_event' && message.protocol_meta === 'adopt.' + target
+            && message.artifact_code && message.artifact_title !== '采纳回执');
+          const receipt = thread.adopted_targets.includes(target) && hasArtifact ? t(adoptionReceipts[target]) : undefined;
+          return <ContextButton key={target} label={t(adoptionLabels[target])} receipt={receipt} onClick={() => setAction(target)} />;
+        })}
         {(publicSource?.can_viewer_adopt || (privateThread && !excerptCode && thread.can_viewer_publish_excerpt)) && <ContextButton
-          label={t(adoptionLabels.experience)} receipt={publicSource?.adopted_targets.includes('experience') ? t(adoptionReceipts.experience) : undefined}
+          label={t(curated ? '补充证据并存入经验库' : adoptionLabels.experience)}
+          receipt={savedExperience ? t('已存入项目经验 {code}', { code: savedExperience })
+            : curated && !publicSource?.can_viewer_propose_experience ? t(adoptionReceipts.experience) : undefined}
           onClick={() => setAction(privateThread && !excerptCode ? 'publish-for-experience' : 'experience')} />}
       </div>
     </ContextCard>}
     {(action === 'publish' || action === 'publish-for-experience') && <PublishDialog project={project} code={thread.thread_code} userCode={userCode}
       forExperience={action === 'publish-for-experience'} onClose={() => setAction(undefined)} onPublished={onPublished} refresh={refresh} />}
     {(action === 'proposal' || action === 'evidence' || action === 'experience') && publicSource?.can_viewer_adopt &&
-      <AdoptionDialog target={action} thread={publicSource} userCode={userCode} onClose={() => setAction(undefined)}
-        onSaved={detail => { if (privateThread) setPublished(detail); }} refresh={refresh} />}
+      <AdoptionDialog target={action} thread={publicSource} userCode={userCode} onClose={() => setAction(undefined)} refresh={refresh} />}
   </aside>;
 }
 
@@ -173,17 +181,19 @@ function Topology({ topology, highlighted, onHighlight }: {
 
 function PublishDialog({ project, code, userCode, forExperience, onClose, onPublished, refresh }: {
   project?: ProjectSummary; code: string; userCode: string; forExperience: boolean;
-  onClose: () => void; onPublished: (detail: CollabThreadDetail) => void; refresh: Refresh;
+  onClose: () => void; onPublished: (detail: CollabThreadDetail) => void; refresh: RefreshCollab;
 }) {
   const [projectCode, setProjectCode] = useState(project?.capabilities?.write === false || project?.role === 'viewer' ? undefined : project?.code);
   const [destination, setDestination] = useState<'task' | 'topic'>('task');
   const projects = useQuery({
     queryKey: [...agentCollabKey(userCode), 'publish-projects'], queryFn: () => listProjects(), gcTime: 0,
   });
-  const availableProjects = (projects.data ?? (project ? [project] : [])).filter(item => item.status === 'active' && (item.capabilities?.write ?? item.role !== 'viewer'));
+  const availableProjects = (projects.isSuccess ? projects.data : []).filter(item =>
+    item.status === 'active' && (item.capabilities?.write ?? ['owner', 'admin', 'member'].includes(item.role)));
+  const selectedProject = availableProjects.find(item => item.code === projectCode);
   const save = useMutation({
     mutationFn: (input: PublishPrivateExcerptInput) => publishPrivateExcerpt(code, input),
-    onSuccess: async detail => { await refresh(); onPublished(detail); }, gcTime: 0,
+    onSuccess: async detail => { await refresh(detail); onPublished(detail); }, gcTime: 0,
   });
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -216,33 +226,42 @@ function PublishDialog({ project, code, userCode, forExperience, onClose, onPubl
           <option value="task">{t('任务卡')}</option><option value="topic">{t('需求议题')}</option>
         </select>
       </label>
-      {projectCode && <DestinationField key={`${projectCode}:${destination}`} kind={destination} projectCode={projectCode} userCode={userCode} disabled={save.isPending} />}
+      {selectedProject && <DestinationField key={`${selectedProject.code}:${destination}`} kind={destination} projectCode={selectedProject.code} userCode={userCode} disabled={save.isPending} />}
       <label className="block font-semibold">{t('公开标题（可选）')}<input name="title" className={collabFieldClass} maxLength={160} disabled={save.isPending} /></label>
       <label className="block font-semibold">{t('公开结论摘要')}<textarea name="summary" className={collabFieldClass} rows={4} required maxLength={8000} disabled={save.isPending} /></label>
       <SkillError error={save.error} />
-      <button type="submit" className="ui-button ui-button-primary" disabled={save.isPending || !projectCode}>{t('确认公开发布')}</button>
+      <button type="submit" className="ui-button ui-button-primary" disabled={save.isPending || !selectedProject}>{t('确认公开发布')}</button>
     </form>
   </WorkspaceDialog>;
 }
 
-function AdoptionDialog({ target, thread, userCode, onClose, onSaved, refresh }: {
+function AdoptionDialog({ target, thread, userCode, onClose, refresh }: {
   target: A2AAdoptTarget; thread: CollabThreadDetail; userCode: string;
-  onClose: () => void; onSaved: (detail: CollabThreadDetail) => void; refresh: Refresh;
+  onClose: () => void; refresh: RefreshCollab;
 }) {
   const queryClient = useQueryClient();
+  const [curationOnly, setCurationOnly] = useState(false);
+  const [evidence, setEvidence] = useState<ExperienceEvidence[]>([{ ...emptyEvidence }]);
+  const canPropose = target === 'experience' && thread.can_viewer_propose_experience;
+  const proposeExperience = canPropose && !curationOnly;
   const destination = target === 'proposal' ? 'topic' : target === 'evidence' ? 'task' : undefined;
   const linkedCode = destination === 'topic' ? thread.topic_code : thread.task_code;
   const save = useMutation({
     mutationFn: (input: AdoptThreadConclusionInput) => adoptThreadConclusion(thread.thread_code, input),
     onSuccess: async (detail, input) => {
-      const updates = [refresh()];
-      if (input.task_code) updates.push(queryClient.invalidateQueries({ queryKey: ['task', input.task_code] }));
+      const updates = [refresh(detail)];
+      if (input.experience && detail.project_code) {
+        updates.push(queryClient.invalidateQueries({ queryKey: experienceListKey({ ownerCode: userCode, projectCode: detail.project_code, scope: 'project' }) }));
+      }
+      if (input.task_code) {
+        updates.push(queryClient.invalidateQueries({ queryKey: ['task', input.task_code] }));
+        updates.push(queryClient.invalidateQueries({ queryKey: ['tasks', detail.project_code] }));
+      }
       if (input.topic_code) {
         updates.push(queryClient.invalidateQueries({ queryKey: ['requirement-topic', input.topic_code] }));
         updates.push(queryClient.invalidateQueries({ queryKey: ['requirement-topics', detail.project_code] }));
       }
       await Promise.all(updates);
-      onSaved(detail);
       onClose();
     }, gcTime: 0,
   });
@@ -251,20 +270,44 @@ function AdoptionDialog({ target, thread, userCode, onClose, onSaved, refresh }:
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const code = form.get('destination');
-    const summary = String(form.get('summary') ?? '').trim();
+    const field = (key: string) => String(form.get(key) ?? '').trim();
+    const summary = field('summary');
     if (!summary || (destination && (typeof code !== 'string' || !code))) return;
+    if (proposeExperience) {
+      save.mutate({ target, summary, experience: {
+        conditions: { system: field('system'), version: field('version'), symptom: field('symptom') },
+        recommendation: field('recommendation'), observation: field('observation'),
+        evidence: evidence.map(item => ({ ...item, source: item.source.trim(), quote: item.quote.trim() })),
+      } });
+      return;
+    }
     save.mutate({ target, summary, ...(typeof code === 'string' && code ? (destination === 'topic' ? { topic_code: code } : { task_code: code }) : {}) });
   }
 
   return <WorkspaceDialog id="agent-collab-adopt" title={t(adoptionLabels[target])}
-    description={t(target === 'experience' ? '提交结论供经验库整理，并在公开会话中生成采纳回执。' : '确认目标与摘要后，结论将作为正式项目资产写入。')}
+    description={t(proposeExperience ? '填写适用条件和原始证据。保存后可在项目经验库查看修订。'
+      : target === 'experience' ? '提交结论供经验库整理，并在公开会话中生成采纳回执。' : '确认目标与摘要后，结论将作为正式项目资产写入。')}
     onClose={onClose} dismissDisabled={save.isPending}>
     <form onSubmit={submit} className="space-y-3 text-sm">
       {destination && thread.project_code && <DestinationField kind={destination} projectCode={thread.project_code} userCode={userCode}
         defaultCode={linkedCode ?? undefined} disabled={save.isPending} />}
       <label className="block font-semibold">{t('采纳摘要')}
-        <textarea name="summary" className={collabFieldClass} rows={4} required maxLength={4000} disabled={save.isPending} />
+        <textarea name="summary" className={collabFieldClass} rows={4} required maxLength={4000} disabled={save.isPending}
+          defaultValue={canPropose ? thread.messages.find(message => message.protocol_meta === 'adopt.experience' && message.kind === 'system_event')?.content : undefined} />
       </label>
+      {canPropose && !thread.adopted_targets.includes('experience') && <label className="flex items-center gap-2">
+        <input type="checkbox" checked={curationOnly} disabled={save.isPending} onChange={event => setCurationOnly(event.target.checked)} />
+        {t('仅提交摘要供整理')}
+      </label>}
+      {proposeExperience && <fieldset disabled={save.isPending} className="space-y-3">
+        <legend className="font-semibold">{t('适用条件')}</legend>
+        <div className="grid gap-2 sm:grid-cols-3">{conditionFields.map(([key, label, max]) => <label key={key} className="block font-semibold">
+          {t(label)}<input name={key} className={collabFieldClass} required maxLength={max} />
+        </label>)}</div>
+        <label className="block font-semibold">{t('经验建议')}<textarea name="recommendation" className={collabFieldClass} required maxLength={800} /></label>
+        <label className="block font-semibold">{t('实际观察')}<textarea name="observation" className={collabFieldClass} required maxLength={800} /></label>
+        <ExperienceEvidenceFields evidence={evidence} onChange={setEvidence} />
+      </fieldset>}
       <SkillError error={save.error} />
       <button type="submit" className="ui-button ui-button-primary" disabled={save.isPending}>{t('确认采纳')}</button>
     </form>

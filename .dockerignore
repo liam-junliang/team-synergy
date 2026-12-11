@@ -24,11 +24,13 @@
 !skills/spec-production/**
 !skills/reverse-project-docs/**
 !skills/diagram-design/**
+!skills/team-synergy-collab/**
 !skills/team-synergy-connector/
 !skills/team-synergy-connector/SKILL.md
 !skills/team-synergy-connector/references/
 !skills/team-synergy-connector/references/*.md
 !deploy/
+!deploy/nginx.conf
 !deploy/containers/
 !deploy/containers/api-entrypoint.mjs
 !deploy/containers/web-entrypoint.sh

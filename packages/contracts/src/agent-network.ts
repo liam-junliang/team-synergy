@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PublicCodeSchema } from './schemas.js';
+import { ExperienceProposeInput } from './memory-experiences.js';
 
 export const AGENT_PROFILES = ['planner', 'builder', 'verifier'] as const;
 export type AgentProfile = (typeof AGENT_PROFILES)[number];
@@ -39,6 +40,13 @@ export const A2AThreadStatusSchema = z.enum(A2A_THREAD_STATUSES);
 export const A2A_COLLAB_SCOPES = ['all', 'pending', 'public', 'private'] as const;
 export type A2ACollabScope = (typeof A2A_COLLAB_SCOPES)[number];
 export const A2ACollabScopeSchema = z.enum(A2A_COLLAB_SCOPES);
+export const CollabThreadFiltersSchema = z.strictObject({
+  scope: A2ACollabScopeSchema.optional(),
+  project: PublicCodeSchema.optional(),
+  task: PublicCodeSchema.optional(),
+  q: z.string().trim().max(200).optional(),
+});
+export type CollabThreadFilters = z.infer<typeof CollabThreadFiltersSchema>;
 
 export const A2A_ADOPT_TARGETS = ['proposal', 'evidence', 'experience'] as const;
 export type A2AAdoptTarget = (typeof A2A_ADOPT_TARGETS)[number];
@@ -225,6 +233,7 @@ export interface CollabThreadDetail extends CollabThreadSummary {
   can_viewer_ruling: boolean;
   can_viewer_publish_excerpt: boolean;
   can_viewer_adopt: boolean;
+  can_viewer_propose_experience: boolean;
 }
 
 export interface TaskAgentCollabSummary {
@@ -263,7 +272,8 @@ export const AdoptThreadConclusionInputSchema = z.strictObject({
   task_code: PublicCodeSchema.optional(),
   topic_code: PublicCodeSchema.optional(),
   summary: z.string().trim().min(1).max(4000),
-});
+  experience: ExperienceProposeInput.omit({ scope: true, eventId: true }).optional(),
+}).refine(input => !input.experience || input.target === 'experience', { path: ['experience'] });
 export type AdoptThreadConclusionInput = z.infer<typeof AdoptThreadConclusionInputSchema>;
 
 export const DeriveAgentSessionInputSchema = z.strictObject({

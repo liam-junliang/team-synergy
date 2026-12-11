@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState, type FormEvent, type ReactNode } from 'react';
 import type { AgentInboundPolicy, CreateRegisteredAgentInput, RegisteredAgentSummary } from '../../../packages/contracts/src/agent-network';
 import {
-  agentCollabKey, agentFleetKey, createRegisteredAgent, listRegisteredAgents,
+  agentCollabKey, agentFleetKey, createRegisteredAgent, getAgentProtocolCard, listRegisteredAgents,
   setAgentProjectBinding, updateRegisteredAgent,
 } from './agentNetworkApi';
 import {
@@ -169,7 +169,7 @@ function FleetAgentCard({ agent, project, refresh, onPreview }: {
             disabled={binding.isPending || project.status === 'archived' || !!agent.revoked_at} onChange={event => binding.mutate(event.target.checked)} />
           {t(shared ? '当前项目可见' : '投放到当前项目')}
         </label> : <p className="text-xs text-slate-600">{t('选择项目后可投放分身。')}</p>}
-        <button type="button" className="ui-button ui-button-secondary" onClick={onPreview}>{t('查看 A2A AgentCard')}</button>
+        <button type="button" className="ui-button ui-button-secondary" disabled={!!agent.revoked_at} onClick={onPreview}>{t('查看 A2A AgentCard')}</button>
       </div>
     </div>
     <SkillError error={policy.error ?? binding.error} />
@@ -221,40 +221,21 @@ function CreateAgentDialog({ onClose, refresh, onCreated }: { onClose: () => voi
   </WorkspaceDialog>;
 }
 
-async function readProtocolCard(agentCode: string, signal: AbortSignal): Promise<object | null> {
-  const response = await fetch(`/api/a2a/agents/${encodeURIComponent(agentCode)}/agent-card.json`, {
-    signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error', headers: { Accept: 'application/json' },
-  });
-  if (response.status === 403 || response.status === 404) return null;
-  if (!response.ok) throw new Error('无法读取 A2A AgentCard。');
-  const data: unknown = await response.json().catch(() => null);
-  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('无法读取 A2A AgentCard。');
-  return data;
-}
-
 function AgentCardPreview({ userCode, agent, onClose }: { userCode: string; agent: RegisteredAgentSummary; onClose: () => void }) {
   const protocolCard = useQuery({
     queryKey: [...agentFleetKey(userCode), 'agent-card', agent.agent_code],
-    queryFn: ({ signal }) => readProtocolCard(agent.agent_code, signal),
+    queryFn: ({ signal }) => getAgentProtocolCard(agent.agent_code, signal),
     retry: false,
     gcTime: 0,
   });
-  const registrationCard = {
-    name: agent.display_name,
-    handle: agent.handle,
-    description: agent.description,
-    ownerPrincipal: { account: agent.owner_account, displayName: agent.owner_display_name },
-    defaultProfile: agent.default_profile,
-    inboundPolicy: agent.inbound_policy,
-    skills: agent.skills.map(skill => ({ id: skill, name: skill })),
-  };
-  const description = protocolCard.data === null ? t('根据 {handle} 的注册资料生成。', { handle: agent.handle }) : agent.handle;
-  return <WorkspaceDialog id="agent-card-preview" title="A2A AgentCard" description={description} onClose={onClose} size="wide">
+  return <WorkspaceDialog id="agent-card-preview" title="A2A AgentCard" description={agent.handle} onClose={onClose} size="wide">
     {protocolCard.isPending && <p role="status" className="text-sm text-slate-600">{t('正在读取 A2A AgentCard…')}</p>}
     {protocolCard.isError && <div className="space-y-2">
       <SkillError error={protocolCard.error} />
       <button type="button" className="ui-button ui-button-secondary" onClick={() => void protocolCard.refetch()}>{t('重试')}</button>
     </div>}
-    {protocolCard.isSuccess && <CopyCommand command={JSON.stringify(protocolCard.data ?? registrationCard, null, 2)} />}
+    {protocolCard.isSuccess && (protocolCard.data
+      ? <CopyCommand command={JSON.stringify(protocolCard.data, null, 2)} />
+      : <p role="status" className="text-sm text-slate-600">{t('当前分身的协议名片不可用。')}</p>)}
   </WorkspaceDialog>;
 }

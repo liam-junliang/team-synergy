@@ -365,3 +365,24 @@ test('TaskDetail shows collaboration counts and deep link only when the owner-sc
     client.clear();
   }
 });
+
+test('adopted task evidence opens its source thread and preserves the task return path', () => {
+  const client = queryClient();
+  const base = { type: 'manual', result: 'inconclusive', acceptance_refs: [], recorded_at: created };
+  try {
+    const html = render(client, taskDetail.TaskDetail, {
+      task: { ...task, evidences: [
+        { ...base, evidence_code: 'E-1', report_uri: '/agent/collab?thread=SOURCE' },
+        { ...base, evidence_code: 'E-2', report_uri: 'https://external.example/report' },
+      ] }, events: [], stale: false, viewerCode: user.code,
+    });
+    const link = html.match(/href="([^"]+)"[^>]*>查看来源会话<\/a>/)?.[1]?.replaceAll('&amp;', '&');
+    assert.ok(link);
+    assert.deepEqual(routing.parseWorkspacePath(link), { view: 'agent', agentTab: 'collab', projectCode: project.code,
+      agentCollabScope: 'public', agentThreadCode: 'SOURCE', agentReturnPath: returnPath });
+    assert.match(html, /https:\/\/external\.example\/report/);
+    assert.doesNotMatch(html, /href="https:\/\/external\.example/);
+  } finally {
+    client.clear();
+  }
+});

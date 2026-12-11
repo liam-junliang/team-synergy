@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync, inflateRawSync } from 'node:zlib';
 import { inspectPluginArchive } from '../dist/plugin-archive-inspection.js';
+import { readCollabPlugin } from '../dist/bundled-plugins.js';
 import { buildCollabPlugins } from '../scripts/build-collab-plugins.mjs';
 
 const plugin = 'team-synergy-collab';
@@ -92,6 +93,31 @@ test('archives and signed release manifest rebuild byte for byte and pass the up
     assert.equal(bytes.length, size);
     assert.match(install, /inbox/);
     assert.doesNotThrow(() => inspectPluginArchive(host, filename, bytes));
+  }
+});
+
+test('distribution rejects missing archives, byte-count drift, same-size corruption, and invalid manifest targets', async () => {
+  const output = path.join(directory, 'integrity');
+  const release = await buildCollabPlugins(output, { signingKey: keys.privateKey });
+  const bundleUrl = pathToFileURL(output + path.sep);
+  assert.deepEqual((await readCollabPlugin(bundleUrl)).manifest, release);
+  const artifact = release.artifacts[0];
+  const filename = path.join(output, artifact.filename);
+  const original = await readFile(filename);
+  const invalid = () => assert.rejects(readCollabPlugin(bundleUrl), { code: 'plugin_bundle_unavailable' });
+  await rm(filename);
+  await invalid();
+  await writeFile(filename, Buffer.from(original).fill(0, 0, 1));
+  await invalid();
+  await writeFile(filename, original);
+  for (const replacement of [
+    { ...artifact, size_bytes: artifact.size_bytes + 1 },
+    { ...artifact, filename: '../manifest.json' },
+    { ...artifact, format: 'tgz' },
+    release.artifacts[1],
+  ]) {
+    await writeFile(path.join(output, 'manifest.json'), JSON.stringify({ ...release, artifacts: [replacement, ...release.artifacts.slice(1)] }));
+    await invalid();
   }
 });
 

@@ -7,6 +7,7 @@ export interface McpConnection {
   code: string;
   name: string;
   projectCode: string | null;
+  agentCode?: string;
   allowPersonalMemory: boolean;
   allowPersonalExperienceWrite?: boolean;
   allowProjectExperienceWrite?: boolean;
@@ -49,7 +50,7 @@ export interface McpAuthorizationRequest {
   requestedPersonalExperienceWrite?: boolean;
   requestedProjectExperienceWrite?: boolean;
   requestedPersonalPlugins?: boolean;
-  available_agents?: Array<Pick<RegisteredAgentSummary, 'agent_code' | 'display_name' | 'handle'> & Partial<Pick<RegisteredAgentSummary, 'revoked_at'>>>;
+  available_agents: RegisteredAgentSummary[];
 }
 
 type McpAgentBinding = { agent_code?: never; new_agent?: never }
@@ -78,6 +79,6 @@ export function createMcpConnection(input: CreateMcpConnectionInput): Promise<Ne
   return fetchEnvelope('/account/mcp-connections', { method: 'POST', body: JSON.stringify(input), cache: 'no-store' });
 }
 
-export function revokeMcpConnection(code: string): Promise<unknown> {
+export function revokeMcpConnection(code: string): Promise<{ code: string }> {
   return fetchEnvelope(`/account/mcp-connections/${encodeURIComponent(code)}`, { method: 'DELETE', cache: 'no-store' });
 }

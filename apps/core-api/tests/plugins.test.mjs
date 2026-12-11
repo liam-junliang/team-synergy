@@ -112,6 +112,39 @@ test('administrator explicitly publishes the bundled three-host Diagram Design r
   assert.equal((await request(c, member, 'GET', download)).statusCode, 404);
 });
 
+test('a signed-in member discovers and downloads all three built-in collaboration packages over HTTP', async () => {
+  const { app, users } = await fixture();
+  const base = await app.listen({ host: '127.0.0.1', port: 0 });
+  const path = '/plugins/platform/team-synergy-collab';
+  const { headers } = users.member;
+  const directory = new URL('../dist/collab-plugins/', import.meta.url);
+  const expected = JSON.parse(readFileSync(new URL('manifest.json', directory), 'utf8'));
+  assert.equal((await fetch(base + path)).status, 401);
+  const metadata = await fetch(base + path, { headers });
+  assert.equal(metadata.status, 200);
+  assert.equal(metadata.headers.get('cache-control'), 'private, no-store');
+  const { ok, data: { manifest, downloads } } = await metadata.json();
+  assert.equal(ok, true);
+  assert.deepEqual(manifest, expected);
+  assert.deepEqual(Object.keys(downloads).sort(), ['claudecode', 'codex', 'dsh']);
+  for (const artifact of manifest.artifacts) {
+    const download = base + downloads[artifact.host];
+    assert.equal((await fetch(download)).status, 401);
+    const response = await fetch(download, { headers });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(response.headers.get('content-disposition'), `attachment; filename="${artifact.filename}"`);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.equal(response.headers.get('x-artifact-sha256'), artifact.sha256);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(bytes.length, artifact.size_bytes);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), artifact.sha256);
+    assert.deepEqual(bytes, readFileSync(new URL(artifact.filename, directory)));
+  }
+  assert.equal((await fetch(base + path + '/targets/other/download', { headers })).status, 422);
+});
+
 test('project members submit an uploaded package, and project approval and revocation govern download', async () => {
   const c = await fixture();
   const { owner, member, viewer, outside } = c.users;

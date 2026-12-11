@@ -172,7 +172,8 @@ function RunCard({ run, memberName }: { run: TaskRun; memberName: (code: string)
   );
 }
 
-function EvidenceCard({ evidence }: { evidence: TaskEvidence }) {
+function EvidenceCard({ evidence, projectCode, returnPath }: { evidence: TaskEvidence; projectCode: string; returnPath: string }) {
+  const threadCode = evidence.report_uri?.startsWith('/agent/collab?') ? parseWorkspacePath(evidence.report_uri).agentThreadCode : undefined;
   return (
     <article className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
@@ -194,7 +195,9 @@ function EvidenceCard({ evidence }: { evidence: TaskEvidence }) {
       </div>
       {evidence.summary && <p className="mt-3 text-xs leading-5 text-slate-600 [overflow-wrap:anywhere]">{evidence.summary}</p>}
       {evidence.command && <CodeBlock>{evidence.command}</CodeBlock>}
-      {evidence.report_uri && <p className="mt-3 break-all text-[11px] text-slate-400">{t("报告：")}{evidence.report_uri}</p>}
+      {evidence.report_uri && <p className="mt-3 break-all text-[11px] text-slate-400">{t("报告：")}{threadCode
+        ? <a className="font-semibold text-cyan-800 hover:underline" href={agentCollabWorkspacePath({ projectCode, agentReturnPath: returnPath }, { scope: 'public', threadCode })}>{t('查看来源会话')}</a>
+        : evidence.report_uri}</p>}
       <p className="mt-2 text-[11px] text-slate-400">
         <time dateTime={evidence.recorded_at}>{formatDateTime(evidence.recorded_at)}</time>
       </p>
@@ -577,7 +580,7 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow =
             <EmptyState label={t("暂无证据")} />
           ) : (
             <div className="space-y-3">
-              {evidences.map((evidence) => <EvidenceCard key={evidence.evidence_code} evidence={evidence} />)}
+              {evidences.map((evidence) => <EvidenceCard key={evidence.evidence_code} evidence={evidence} projectCode={task.project_code} returnPath={boardPath} />)}
             </div>
           )}
         </Section>

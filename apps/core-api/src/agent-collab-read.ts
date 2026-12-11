@@ -3,14 +3,13 @@ import {
   assertProjectAccess, listCurrentProjectMaterialCandidates, lockProjectByCode, visibleProjectIds, type AccessDb,
 } from '@team-synergy/application';
 import {
-  AGENT_ONLINE_HEARTBEAT_TTL_MS, type CollabMessageItem, type CollabThreadDetail, type CollabThreadSummary,
+  AGENT_ONLINE_HEARTBEAT_TTL_MS, type CollabMessageItem, type CollabThreadDetail, type CollabThreadFilters, type CollabThreadSummary,
   type CollabTopologyNode, type CollabTopologyEdge, type TaskAgentCollabSummary,
 } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { schema } from '@team-synergy/persistence';
 
 export type Actor = { id: bigint; code: string };
-export type ThreadFilter = { scope?: 'all' | 'pending' | 'public' | 'private'; project?: string; task?: string; q?: string };
 export type Thread = {
   id: string; code: string; visibility: 'public' | 'private'; owner_principal_id: string; project_id: string | null;
   project_code: string | null; task_id: string | null; topic_id: string | null; base_snapshot: number | null;
@@ -82,7 +81,7 @@ async function summaries(db: AccessDb, conditions: SQL[]) {
     where ${sql.join(conditions, sql` and `)} order by t.updated_at desc, t.id desc`);
 }
 
-export async function listThreads(db: AccessDb, actor: Actor, filter: ThreadFilter) {
+export async function listThreads(db: AccessDb, actor: Actor, filter: CollabThreadFilters) {
   const projects = filter.project ? [(await projectAccess(db, actor, filter.project, 'read')).id] : await visibleProjectIds(db, actor.id);
   const privateAccess = sql`(t.visibility='private' and t.owner_principal_id=${actor.id})`;
   const publicAccess = projects.length ? sql`(t.visibility='public' and t.project_id in (${sql.join(projects.map(id => sql`${id}`), sql`,`)}))` : sql`false`;
@@ -134,7 +133,8 @@ export async function threadDetail(db: AccessDb, actor: Actor, thread: Thread): 
     where k.id=${thread.task_id} order by (r.id=k.requirement_id) desc nulls last, r.id`) : [];
   return { ...summary, messages, topology: { nodes, edges }, linked_task: task ?? null, linked_requirements: requirements,
     can_viewer_ruling: thread.canWrite, can_viewer_publish_excerpt: thread.visibility === 'private' && thread.excerpt_published_thread_id === null,
-    can_viewer_adopt: thread.visibility === 'public' && thread.canWrite };
+    can_viewer_adopt: thread.visibility === 'public' && thread.canWrite,
+    can_viewer_propose_experience: thread.visibility === 'public' && thread.canWrite && process.env.TSP_MEMORY_ENABLED === '1' };
 }
 
 export async function taskCollabSummary(db: AccessDb, actor: Actor, code: string): Promise<TaskAgentCollabSummary> {

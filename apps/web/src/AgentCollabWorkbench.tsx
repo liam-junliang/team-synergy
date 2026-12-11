@@ -8,7 +8,7 @@ import {
   agentCollabKey, agentFleetKey, createThreadRuling, getCollabThread, listCollabThreads,
   listRegisteredAgents, resolveDelegationGate, updateRegisteredAgent,
 } from './agentNetworkApi';
-import { AgentCollabContext, collabFieldClass, collabQuietButton } from './AgentCollabContext';
+import { AgentCollabContext, collabFieldClass, collabQuietButton, type RefreshCollab } from './AgentCollabContext';
 import { agentHarnessLabels, agentInboundPolicyLabels, agentProfileLabels, AgentInboundPolicyOptions } from './AgentRegistrationFields';
 import type { AuthUser, ProjectSummary } from './api';
 import { formatDateTime, t } from './i18n';
@@ -42,7 +42,7 @@ const rulingPresets = [
 ] as const;
 
 const platformMessages = ['平台已批准并放行委派。', '平台已拒绝委派。', '协作请求已取消。'];
-const adoptionArtifactTitles = ['采纳回执', '任务证据', '议题提案'];
+const adoptionArtifactTitles = ['采纳回执', '任务证据', '议题提案', '项目经验'];
 
 interface AgentCollabProps {
   user: AuthUser;
@@ -56,6 +56,7 @@ export function AgentCollabWorkbench(props: AgentCollabProps) {
 
 function AgentCollab({ user, project, route }: AgentCollabProps) {
   useLocale();
+  const queryClient = useQueryClient();
   const [boundaryVisible, setBoundaryVisible] = useState(true);
   const [contextOpen, setContextOpen] = useState(true);
   const scope = route.agentCollabScope ?? (route.taskCode ? 'public' : 'all');
@@ -70,11 +71,12 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
     gcTime: 0,
     refetchInterval: 30_000,
   });
-  const threads = (list.data ?? []).filter(thread => matchesContext(thread, scope, user.code, projectCode, taskCode));
+  const threads = list.isSuccess ? list.data.filter(thread => matchesContext(thread, scope, user.code, projectCode, taskCode)) : [];
   const firstThread = threads[0]?.thread_code;
   const selectedCode = route.agentThreadCode ?? firstThread;
+  const detailKey = [...agentCollabKey(user.code), 'detail', projectCode, selectedCode];
   const detail = useQuery({
-    queryKey: [...agentCollabKey(user.code), 'detail', projectCode, selectedCode],
+    queryKey: detailKey,
     queryFn: ({ signal }) => getCollabThread(selectedCode ?? '', signal),
     enabled: !!selectedCode && (scope !== 'public' || !!projectCode),
     gcTime: 0,
@@ -92,6 +94,14 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
     const searchTerm = String(new FormData(event.currentTarget).get('q') ?? '').trim();
     navigateWorkspace(agentCollabWorkspacePath(route, { scope, taskCode, q: searchTerm || undefined }));
   }
+
+  const refresh: RefreshCollab = updated => {
+    if (updated && queryClient.getQueryCache().find({ queryKey: detailKey, exact: true })?.getObserversCount()) {
+      const key = updated.thread_code === selectedCode ? detailKey : [...agentCollabKey(user.code), 'excerpt', updated.thread_code];
+      queryClient.setQueryData(key, updated);
+    }
+    return queryClient.invalidateQueries({ queryKey: agentCollabKey(user.code) });
+  };
 
   return <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-slate-50 text-slate-900 [scroll-padding-top:4rem] lg:overflow-hidden">
     {boundaryVisible && <div className="flex shrink-0 items-start justify-between gap-3 border-b border-cyan-200 bg-cyan-50 px-4 py-2.5 text-xs leading-5 text-cyan-950 sm:px-5">
@@ -129,7 +139,7 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
           {scope === 'public' && !projectCode && <p className="p-2 text-sm text-slate-600">{t('请先选择项目')}</p>}
           {list.isLoading && <p role="status" className="p-2 text-sm text-slate-500">{t('正在读取协作会话…')}</p>}
           {list.isError && <div className="space-y-2 p-2"><SkillError error={list.error} /><button type="button" className={collabQuietButton} onClick={() => void list.refetch()}>{t('重试')}</button></div>}
-          {list.data && !threads.length && <p className="p-2 text-sm text-slate-600">{t('没有匹配的协作会话。')}</p>}
+          {list.isSuccess && !threads.length && <p className="p-2 text-sm text-slate-600">{t('没有匹配的协作会话。')}</p>}
           <ul className="space-y-1">
             {threads.map(item => <li key={item.thread_code}>
               <ThreadListItem thread={item} selected={item.thread_code === selectedCode}
@@ -138,7 +148,7 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
           </ul>
         </div>
       </aside>
-      {thread ? <Timeline key={JSON.stringify([projectCode, thread.thread_code])} thread={thread} user={user} project={project}
+      {thread ? <Timeline key={JSON.stringify([projectCode, thread.thread_code])} thread={thread} user={user} project={project} refresh={refresh}
         contextOpen={contextOpen} toggleContext={() => setContextOpen(open => !open)} /> : <section className="grid min-h-64 flex-1 place-items-center p-4 text-center text-sm text-slate-500">
         {detail.isError ? <div className="max-w-sm space-y-2"><SkillError error={detail.error} /><button type="button" className={collabQuietButton} onClick={() => void detail.refetch()}>{t('重试')}</button></div>
           : <p role="status">{t(detail.isFetching ? '正在读取时间线…' : detail.data ? '此会话不在当前协作范围内。' : '选择一条协作会话查看时间线。')}</p>}
@@ -151,7 +161,7 @@ function matchesContext(thread: CollabThreadSummary, scope: A2ACollabScope, user
   if (scope === 'private' && thread.visibility !== 'private') return false;
   if (scope === 'public' && thread.visibility !== 'public') return false;
   if (thread.visibility === 'private' && thread.owner_user_code !== userCode) return false;
-  if (thread.visibility === 'public' && projectCode && thread.project_code !== projectCode) return false;
+  if (scope !== 'private' && projectCode && thread.project_code !== projectCode) return false;
   return !taskCode || thread.task_code === taskCode;
 }
 
@@ -180,8 +190,9 @@ function VisibilityBadge({ visibility, detailed = false }: { visibility: CollabT
   </span>;
 }
 
-function Timeline({ thread, user, project, contextOpen, toggleContext }: {
+function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }: {
   thread: CollabThreadDetail; user: AuthUser; project?: ProjectSummary; contextOpen: boolean; toggleContext: () => void;
+  refresh: RefreshCollab;
 }) {
   const [citation, setCitation] = useState<CollabCitation>();
   const [noteOpen, setNoteOpen] = useState(false);
@@ -195,8 +206,6 @@ function Timeline({ thread, user, project, contextOpen, toggleContext }: {
   const rulingMessage = pendingRuling ? [...thread.messages].reverse().find(message => message.kind === 'agent_message')?.message_code : rulingReceipt;
   const pendingId = useId();
   const rulingId = `${pendingId}-ruling`;
-  const threadKey = agentCollabKey(user.code);
-  const refresh = () => queryClient.invalidateQueries({ queryKey: threadKey });
   const refreshPolicy = () => Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: agentFleetKey(user.code) })]);
   const senders = new Map(thread.topology.nodes.map(node => [node.agent_code, node.owner_display_name]));
   const fleet = useQuery({
@@ -336,7 +345,7 @@ function TimelineMessage({ message, owner, highlighted, protocol, onCitation, ch
 
 function GateCard({ messageCode, delegation, editable, policy, refresh, refreshPolicy }: {
   messageCode: string; delegation: CollabDelegationMeta; editable: boolean; policy?: AgentInboundPolicy;
-  refresh: () => Promise<unknown>; refreshPolicy: () => Promise<unknown>;
+  refresh: RefreshCollab; refreshPolicy: () => Promise<unknown>;
 }) {
   const id = useId();
   const [noteOpen, setNoteOpen] = useState(false);
@@ -353,9 +362,9 @@ function GateCard({ messageCode, delegation, editable, policy, refresh, refreshP
     onSuccess: async () => { setPolicyOpen(false); setPolicySaved(true); await refreshPolicy(); },
     gcTime: 0,
   });
-  const status = decision.isSuccess ? (decision.variables.decision === 'approve' ? 'approved' : 'rejected') : delegation.gate_status;
+  const status = delegation.gate_status;
   const receipt = status === 'approved' || status === 'rejected';
-  const rejectedByPlatform = !!delegation.gate_decided_at || decision.isSuccess;
+  const rejectedByPlatform = !!delegation.gate_decided_at;
   const tone = status === 'pending' ? 'border-amber-200 bg-amber-50 text-amber-950'
     : status === 'approved' ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
       : status === 'rejected' ? 'border-rose-200 bg-rose-50 text-rose-950' : 'border-slate-200 bg-slate-50 text-slate-800';
@@ -400,7 +409,7 @@ function GateCard({ messageCode, delegation, editable, policy, refresh, refreshP
     </>}
     {receipt && <div role="status" className="flex flex-wrap gap-x-2 gap-y-1">
       <strong>{t(status === 'approved' ? '已批准，委派已投递至分身收件箱。' : rejectedByPlatform ? '已由平台代为回绝。' : '委派已结束。')}</strong>
-      {(delegation.gate_note || decision.variables?.note) && <span className="break-words">{delegation.gate_note || decision.variables?.note}</span>}
+      {delegation.gate_note && <span className="break-words">{delegation.gate_note}</span>}
       {delegation.gate_decided_at && <time dateTime={delegation.gate_decided_at}>{formatDateTime(delegation.gate_decided_at)}</time>}
     </div>}
   </section>;
@@ -410,10 +419,10 @@ function RulingReceipt({ id }: { id: string }) {
   return <div id={id} tabIndex={-1} role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-950">{t('人工裁决已写入线程信箱。')}</div>;
 }
 
-function RulingCard({ id, code, onSaved, refresh }: { id: string; code: string; onSaved: () => void; refresh: () => Promise<unknown> }) {
+function RulingCard({ id, code, onSaved, refresh }: { id: string; code: string; onSaved: () => void; refresh: RefreshCollab }) {
   const [content, setContent] = useState('');
   const save = useMutation({ mutationFn: (value: string) => createThreadRuling(code, { kind: 'ruling', content: value }),
-    onSuccess: () => { onSaved(); return refresh(); }, gcTime: 0 });
+    onSuccess: detail => { onSaved(); return refresh(detail); }, gcTime: 0 });
   if (save.isSuccess) return <RulingReceipt id={id} />;
 
   return <form id={id} tabIndex={-1} className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-4 focus-visible:ring-2 focus-visible:ring-amber-600"
@@ -432,10 +441,10 @@ function RulingCard({ id, code, onSaved, refresh }: { id: string; code: string; 
   </form>;
 }
 
-function NoteDialog({ code, onClose, onSaved, refresh }: { code: string; onClose: () => void; onSaved: (detail: CollabThreadDetail) => void; refresh: () => Promise<unknown> }) {
+function NoteDialog({ code, onClose, onSaved, refresh }: { code: string; onClose: () => void; onSaved: (detail: CollabThreadDetail) => void; refresh: RefreshCollab }) {
   const [content, setContent] = useState('');
   const save = useMutation({ mutationFn: (value: string) => createThreadRuling(code, { kind: 'note', content: value }),
-    onSuccess: async detail => { await refresh(); onSaved(detail); onClose(); }, gcTime: 0 });
+    onSuccess: async detail => { await refresh(detail); onSaved(detail); onClose(); }, gcTime: 0 });
 
   return <WorkspaceDialog id="agent-collab-note" title={t('留异步便签')}
     description={t('便签会写入线程信箱，供参与分身下一轮读取。')} onClose={onClose} dismissDisabled={save.isPending}>

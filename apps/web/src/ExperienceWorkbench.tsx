@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError } from './apiError';
+import { conditionFields, emptyEvidence, ExperienceEvidenceFields } from './ExperienceEvidenceFields';
 import { formatDateTime, t } from './i18n';
 import { experienceDetailKey, experienceHistory, experienceHistoryKey, experienceListKey, listExperiences, manageExperience, readExperience,
   type ExperienceConditions, type ExperienceEvidence, type ExperienceLocation, type ExperienceManageInput, type ExperienceView } from './experienceApi';
@@ -17,12 +18,10 @@ const stateStyle = { clue: 'bg-slate-100 text-slate-700', verified: 'bg-emerald-
 const operationLabel = { correct: '纠正经验', withdraw: '撤回经验', restore: '恢复经验' } as const;
 const causeLabel = { propose: '自动提出', record: '追加实测', correct: '人工纠正', withdraw: '撤回经验', restore: '恢复经验', reconcile: '重新核验' } as const;
 const evidenceLabel = { support: '支持证据', contradict: '反证', context: '背景线索' } as const;
-const conditionFields = [ ['system', '系统', 100], ['version', '版本', 100], ['symptom', '症状', 256] ] as const;
 type Operation = ExperienceManageInput['operation'];
 type EditPayload = Omit<ExperienceManageInput, 'eventId'>;
 const inputStyle = 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100';
 const card = 'rounded-xl border border-slate-200 bg-white p-4';
-const emptyEvidence: ExperienceEvidence = { source: '', kind: 'memory', quote: '' };
 const experiencePageSize = 100;
 const managementSnapshot = (value: ExperienceView) => value.state === 'withdrawn' || !value.evidence.some(row => row.outcome === 'support' && !row.requiresReview);
 
@@ -64,9 +63,6 @@ export function ExperienceEditor({ value, operation, onSave, onCancel }: {
   const observationChanged = observation.trim() !== value.observation;
   const changed = conditionsChanged || recommendationChanged || observationChanged || evidence !== null;
   const blocked = pending || stale || error === 'conflict' || !reason.trim() || (operation === 'correct' && !changed);
-  function updateEvidence(index: number, update: Partial<ExperienceEvidence>) {
-    setEvidence(items => items?.map((item, i) => i === index ? { ...item, ...update } : item) ?? null);
-  }
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (inFlight.current || blocked) return;
@@ -97,13 +93,9 @@ export function ExperienceEditor({ value, operation, onSave, onCancel }: {
       </label>)}</div>
       <label className="block text-xs font-medium">{t('经验建议')}<textarea className={inputStyle} rows={3} maxLength={800} required value={recommendation} onChange={event => setRecommendation(event.target.value)} /></label>
       <label className="block text-xs font-medium">{t('实际观察')}<textarea className={inputStyle} rows={3} maxLength={800} required={!hasEvidence} value={observation} onChange={event => setObservation(event.target.value)} /></label>
-      {evidence ? <div className="space-y-2"><p className="text-xs text-slate-600">{t('提供能支持本次修订的原始来源。')}</p>{evidence.map((item, index) => <div key={index} className="grid gap-2 rounded-lg border border-slate-200 p-2 sm:grid-cols-2">
-        <label className="text-xs">{t('证据类型')}<select className={inputStyle} value={item.kind} onChange={event => updateEvidence(index, { kind: event.target.value as ExperienceEvidence['kind'] })}><option value="memory">{t('记忆来源')}</option><option value="test_result">{t('测试结果')}</option></select></label>
-        <label className="text-xs">{t('来源编号')}<input className={inputStyle} required minLength={20} maxLength={20} value={item.source} onChange={event => updateEvidence(index, { source: event.target.value })} /></label>
-        <label className="text-xs sm:col-span-2">{t('原文引用')}<textarea className={inputStyle} required maxLength={600} value={item.quote} onChange={event => updateEvidence(index, { quote: event.target.value })} /></label>
-        {evidence.length > 1 && <button className="ui-context-action justify-self-start" type="button" onClick={() => setEvidence(evidence.filter((_, i) => i !== index))}>{t('移除证据')}</button>}
-      </div>)}<div className="flex flex-wrap gap-2"><button className="ui-context-action" type="button" disabled={evidence.length === 8} onClick={() => setEvidence([...evidence, { ...emptyEvidence }])}>{t('添加证据')}</button>
-        {hasEvidence && <button className="ui-context-action" type="button" onClick={() => setEvidence(null)}>{t('保留原证据')}</button>}</div></div> : <button className="ui-context-action" type="button" onClick={() => setEvidence([{ ...emptyEvidence }])}>{t('更换支持证据')}</button>}
+      {evidence ? <div className="space-y-2"><p className="text-xs text-slate-600">{t('提供能支持本次修订的原始来源。')}</p>
+        <ExperienceEvidenceFields evidence={evidence} onChange={setEvidence} />
+        {hasEvidence && <button className="ui-context-action" type="button" onClick={() => setEvidence(null)}>{t('保留原证据')}</button>}</div> : <button className="ui-context-action" type="button" onClick={() => setEvidence([{ ...emptyEvidence }])}>{t('更换支持证据')}</button>}
     </fieldset>}
     {operation === 'withdraw' && <p className="text-sm text-slate-600">{t('撤回后，经验将停止出现在 Agent 检索中，已授权的管理者仍可查看历史。')}</p>}
     <label className="block text-xs font-medium">{t('修订原因')}<textarea className={inputStyle} rows={2} required maxLength={500} disabled={pending} value={reason} onChange={event => setReason(event.target.value)} /></label>

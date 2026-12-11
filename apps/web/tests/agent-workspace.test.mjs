@@ -94,7 +94,7 @@ test('Connector consent authorizes the account with optional permissions and no 
   const request = 'a'.repeat(64);
   const route = { view: 'agent', agentTab: 'mcp-consent', mcpConsentRequest: request };
   const html = render(agent.AgentWorkspace, { route, user }, [
-    [['mcp-authorization-request', 'U', request], { clientName: 'Personal Assistant', redirectOrigin: 'https://agent.example', requestedTaskWrite: true, requestedWorkspaceWrite: true, requestedPersonalMemory: true, requestedPersonalPlugins: true, requestedPersonalExperienceWrite: true, requestedProjectExperienceWrite: true }],
+    [['mcp-authorization-request', 'U', request], { clientName: 'Personal Assistant', redirectOrigin: 'https://agent.example', requestedTaskWrite: true, requestedWorkspaceWrite: true, requestedPersonalMemory: true, requestedPersonalPlugins: true, requestedPersonalExperienceWrite: true, requestedProjectExperienceWrite: true, available_agents: [] }],
   ]);
   for (const label of ['Personal Assistant', 'liam', 'https://agent.example', 'Agent 在每次调用时指定项目', '客户端申请了任务协作和个人记忆读取', '客户端申请了团队和项目管理', '管理团队和项目', '客户端申请写入个人经验', '客户端申请写入项目共享经验', '允许读取我的账号偏好和个人经验']) assert.ok(html.includes(label), label);
   assert.match(html, /客户端申请读取个人插件清单/);

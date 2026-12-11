@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
-  A2ACollabScopeSchema, AdoptThreadConclusionInputSchema, CreateThreadRulingInputSchema, PublicCodeSchema,
+  AdoptThreadConclusionInputSchema, CollabThreadFiltersSchema, CreateThreadRulingInputSchema,
   PublishPrivateExcerptInputSchema, ResolveDelegationGateInputSchema,
 } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
@@ -11,8 +11,6 @@ import { httpStatusForError } from '../error-status.js';
 import { adoptConclusion, addRuling, decideGate, publishExcerpt } from '../agent-collab-governance.js';
 import { humanActor, listThreads, taskCollabSummary, threadAccess, threadDetail, type Actor } from '../agent-collab-read.js';
 
-const filters = z.strictObject({ scope: A2ACollabScopeSchema.optional(), project: PublicCodeSchema.optional(),
-  task: PublicCodeSchema.optional(), q: z.string().trim().max(200).optional() });
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type ThreadPath = { Params: { thread_code: string } };
 
@@ -32,7 +30,7 @@ export function registerAgentCollabRoutes(app: FastifyInstance, db: Db) {
     }
   }
   app.get('/agent-collab/threads', (request, reply) => run(request, reply, async (tx, actor) =>
-    ({ threads: await listThreads(tx, actor, filters.parse(request.query)) })));
+    ({ threads: await listThreads(tx, actor, CollabThreadFiltersSchema.parse(request.query)) })));
   app.get<ThreadPath>('/agent-collab/threads/:thread_code', (request, reply) => run(request, reply, async (tx, actor) =>
     threadDetail(tx, actor, await threadAccess(tx, actor, request.params.thread_code))));
   app.post<{ Params: { message_code: string } }>('/agent-collab/messages/:message_code/gate', (request, reply) =>

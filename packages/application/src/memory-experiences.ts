@@ -264,7 +264,7 @@ async function fingerprintHead(tx: AccessDb, actor: Actor, scope: Scope, content
   return head;
 }
 
-export function createMemoryExperienceUseCases(db: Db) {
+export function createMemoryExperienceUseCases(db: AccessDb) {
   async function write(actorInput: Command<{ scope: Scope; eventId: string }>, input: { scope: Scope; eventId: string },
     kind: 'propose' | 'record' | 'manage', change: (tx: AccessDb, actor: Actor, now: Date) => Promise<Head>) {
     return db.transaction(async tx => {

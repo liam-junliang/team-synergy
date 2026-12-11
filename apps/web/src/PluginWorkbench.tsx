@@ -4,7 +4,7 @@ import type { ProjectSummary } from './api';
 import { formatDateTime, t } from './i18n';
 import { PluginEditorDialog } from './PluginEditorDialog';
 import {
-  acceptedPluginExtension, actOnPlugin, archivePlugin, createPlugin, getPlugin, importDiagramDesignPlugin,
+  acceptedPluginExtension, actOnPlugin, archivePlugin, createPlugin, getCollabPluginBundle, getPlugin, importDiagramDesignPlugin,
   listPlugins, pluginDownloadHref, pluginHostLabels, pluginHosts, safePluginExternalUrl, savePlugin, unsavePlugin,
   uploadPluginFile, type PluginAction, type PluginCatalogItem, type PluginDetail, type PluginHost,
   type PluginRevisionReference, type PluginScope, type PluginTarget, type PluginVersion,
@@ -38,6 +38,33 @@ interface Props {
   initialSkillCode?: string;
   hrefForView?: (view: PluginWorkspaceView) => string;
   onOpenProjectDraft?: (reference: PluginRevisionReference) => void;
+}
+
+function CollabPluginCard({ accountCode, host }: { accountCode: string; host: PluginHost | '' }) {
+  const bundle = useQuery({
+    queryKey: ['plugins', accountCode, 'collab-bundle'],
+    queryFn: ({ signal }) => getCollabPluginBundle(signal),
+  });
+  return <section aria-labelledby="collab-plugin-title" className="mb-4 rounded-xl border border-slate-200 bg-white p-5">
+    <h2 id="collab-plugin-title" className="text-lg font-semibold text-slate-950">
+      {t('Team Synergy 协作插件')} <span className="text-sm font-normal text-slate-600">{bundle.data?.manifest.version}</span>
+    </h2>
+    <p className="mt-1 text-sm text-slate-600">{t('通过远程 MCP 在宿主中查看协作收件箱并答复咨询。')}</p>
+    {bundle.isPending ? <p role="status">{t('正在加载…')}</p> : bundle.isError ? <SkillError error={bundle.error} />
+      : <div className="mt-4 grid gap-3 md:grid-cols-3">{bundle.data.manifest.artifacts
+        .filter(artifact => !host || artifact.host === host)
+        .map(artifact => <div key={artifact.host} className="min-w-0">
+          <a className="ui-button ui-button-secondary" href={'/api' + bundle.data.downloads[artifact.host]} download={artifact.filename}>
+            {t('下载 {host} 插件', { host: pluginHostLabels[artifact.host] })}
+          </a>
+          <details className="mt-2 text-sm">
+            <summary className="cursor-pointer text-slate-700">{t('安装说明')}</summary>
+            <p className="my-2 break-all text-xs text-slate-600">{artifact.filename} · {t('{size} 字节', { size: artifact.size_bytes })}<br />
+              SHA-256 <code>{artifact.sha256}</code></p>
+            <CopyCommand command={artifact.installation_instructions} copyLabel={t('复制安装说明')} />
+          </details>
+        </div>)}</div>}
+  </section>;
 }
 
 function TargetCard({ target, code, revision, downloadable, editable, onChange }: {
@@ -313,12 +340,15 @@ export function PluginWorkbench({
   });
   const busy = act.isPending || importBundled.isPending || submitSource.isPending;
   const createAllowed = list.data?.pages[0]?.can_create && (scope !== 'platform' || administration);
+  const showCollab = scope === 'platform' && !initialCode && !initialSkillCode &&
+    ('team-synergy-collab ' + t('Team Synergy 协作插件')).toLowerCase().includes(search.trim().toLowerCase());
   return <>
     {hrefForView && <nav aria-label={t('插件范围')} className="mb-4 flex flex-wrap gap-2">
       {(Object.keys(viewLabels) as PluginWorkspaceView[]).map(next => <a key={next} href={hrefForView(next)}
         aria-current={view === next ? 'page' : undefined}
         className={'ui-button ' + (view === next ? 'ui-button-primary' : 'ui-button-secondary')}>{t(viewLabels[next])}</a>)}
     </nav>}
+    {showCollab && <CollabPluginCard accountCode={accountCode} host={host} />}
     {!queryEnabled ? <p className="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-600">
       {t('请在页首选择一个项目。')}
     </p> : <div className="grid items-start gap-4 lg:grid-cols-[19rem_minmax(0,1fr)]">
@@ -342,7 +372,7 @@ export function PluginWorkbench({
           {list.isPending ? <p role="status" className="p-3 text-sm text-slate-600">{t('正在加载…')}</p>
             : items.length ? items.map(item => <CatalogRow key={item.code} item={item} current={item.code === selected?.code}
               onSelect={() => { act.reset(); submitSource.reset(); setSelection({ code: item.code, revision: item.selected_revision ?? undefined }); }} />)
-            : list.isSuccess && <p className="p-3 text-sm text-slate-600">{t('暂无匹配插件')}</p>}
+            : list.isSuccess && !showCollab && <p className="p-3 text-sm text-slate-600">{t('暂无匹配插件')}</p>}
           {list.hasNextPage && <button type="button" className="ui-button ui-button-secondary m-2" disabled={list.isFetchingNextPage}
             onClick={() => void list.fetchNextPage()}>{t(list.isFetchingNextPage ? '正在加载…' : '加载更多插件')}</button>}
         </div>

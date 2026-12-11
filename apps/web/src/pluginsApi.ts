@@ -18,6 +18,21 @@ export type * from '../../../packages/contracts/src/plugins';
 
 export const pluginHostLabels: Record<PluginHost, string> = { codex: 'Codex', dsh: 'DSH', claudecode: 'Claude Code' };
 
+interface CollabPluginBundle {
+  manifest: {
+    plugin: 'team-synergy-collab';
+    version: string;
+    artifacts: {
+      host: PluginHost; filename: string; sha256: string; size_bytes: number; installation_instructions: string;
+    }[];
+  };
+  downloads: Record<PluginHost, string>;
+}
+
+export function getCollabPluginBundle(signal?: AbortSignal) {
+  return fetchEnvelope<CollabPluginBundle>('/plugins/platform/team-synergy-collab', { signal });
+}
+
 function pluginPath(code: string) {
   return '/plugins/' + encodeURIComponent(code);
 }
