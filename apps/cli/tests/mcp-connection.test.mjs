@@ -448,7 +448,7 @@ test('one-click Codex uses the native registration command without changing Hook
     "else if (method === 'add') {",
     "  const [name, envFlag, env, separator, command, ...mcpArgs] = args;",
     "  if (envFlag !== '--env' || !env.startsWith('TSP_HOME=') || separator !== '--') process.exit(1);",
-    "  servers.push({ name, enabled: true, transport: { type: 'stdio', command, args: mcpArgs, env: { TSP_HOME: env.slice(14) } } });",
+    "  servers.push({ name, enabled: true, transport: { type: 'stdio', command, args: mcpArgs, env: { TSP_HOME: env.slice('TSP_HOME='.length) } } });",
     "  writeFileSync(file, JSON.stringify(servers));",
     "} else process.exit(1);",
   ].join('\n'));
