@@ -20,14 +20,13 @@ async function bounded(promise, milliseconds, message) {
   } finally { clearTimeout(timer); }
 }
 
-// The Node 22 WebSocket client speaks directly to the existing browser. The
-// fixture never disables the browser sandbox or uses a downloaded driver.
-async function connectCdp(endpoint, remaining, observe) {
-  const socket = new WebSocket(endpoint), pending = new Map(), listeners = new Map(), events = [];
+// Chromium's inherited DevTools pipes belong to this process. The browser gets
+// an explicit end-of-input during teardown, even with an attached renderer.
+function connectCdp(input, output, remaining, observe) {
+  const pending = new Map(), listeners = new Map(), events = [];
   let sequence = 0;
   const fail = error => { for (const entry of pending.values()) entry.reject(error); pending.clear(); };
-  socket.addEventListener('message', event => {
-    const message = JSON.parse(event.data);
+  function dispatch(message) {
     if (message.id) {
       const entry = pending.get(message.id); pending.delete(message.id);
       if (message.error) entry?.reject(new Error('CDP ' + message.error.message)); else entry?.resolve(message.result);
@@ -38,18 +37,21 @@ async function connectCdp(endpoint, remaining, observe) {
       const listener = listeners.get(key);
       if (listener?.accept(message.params)) { listener.resolve(message.params); listeners.delete(key); }
     }
+  }
+  let partial = '';
+  output.setEncoding('utf8').on('data', chunk => {
+    const frames = (partial + chunk).split('\0');
+    partial = frames.pop();
+    for (const frame of frames) dispatch(JSON.parse(frame));
   });
-  socket.addEventListener('close', () => fail(new Error('Browser CDP connection closed')));
-  socket.addEventListener('error', () => fail(new Error('Browser CDP connection failed')));
-  await bounded(new Promise((resolve, reject) => {
-    socket.addEventListener('open', resolve, { once: true });
-    socket.addEventListener('error', () => reject(new Error('Browser CDP connection failed')), { once: true });
-  }), remaining(), 'Browser CDP connection timed out');
+  output.on('end', () => fail(new Error('Browser CDP connection closed')));
+  input.on('error', fail);
+  output.on('error', fail);
   return {
     command(method, params = {}, sessionId) {
       const id = ++sequence;
       const response = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
-      socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      input.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
       return bounded(response, remaining(), 'Browser CDP command timed out: ' + method);
     },
     event(method, sessionId, accept) {
@@ -57,15 +59,19 @@ async function connectCdp(endpoint, remaining, observe) {
       if (previous) return Promise.resolve(previous.params);
       return new Promise(resolve => listeners.set(sessionId + ':' + method, { accept, resolve }));
     },
-    closeBrowser() { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id: ++sequence, method: 'Browser.close' })); },
-    dispose() { fail(new Error('Browser fixture disposed')); socket.close(); },
+    closeBrowser() {
+      if (!input.destroyed) input.end(JSON.stringify({ id: ++sequence, method: 'Browser.close' }) + '\0');
+    },
+    dispose() { fail(new Error('Browser fixture disposed')); input.destroy(); output.destroy(); },
   };
 }
 
 // Uses an existing Chromium binary; no browser package, download or model service.
 async function isolationFixture({ postResult = true, resultTimeout } = {}) {
     const profile = await mkdtemp(join(tmpdir(), 'team-synergy-drawio-browser-'));
-    const deadline = Date.now() + 20000, remaining = () => Math.max(1, deadline - Date.now());
+    const deadline = Date.now() + 20000;
+    const remaining = (reserve = 0) => Math.max(1, deadline - Date.now() - reserve);
+    const workRemaining = () => remaining(3000);
     const diagnostics = { phase: 'fixture-start', parentRequests: 0, childRequests: 0, events: [], stderr: '', stdout: '' };
     const child = createServer((_request, response) => {
       diagnostics.childRequests++;
@@ -103,41 +109,32 @@ async function isolationFixture({ postResult = true, resultTimeout } = {}) {
         document.body.append(frame);
       </script>`);
     });
-    let chrome, cdp, exited, failure, cleanupError, result;
+    let chrome, cdp, targetId, exited, failure, cleanupError, result;
     try {
       for (const [server, host] of [[child, 'localhost'], [parent, '127.0.0.1']]) {
         await bounded(new Promise((resolve, reject) => {
           server.once('error', reject); server.listen(0, host, resolve);
-        }), remaining(), 'Browser fixture HTTP server did not start');
+        }), workRemaining(), 'Browser fixture HTTP server did not start');
       }
       diagnostics.phase = 'browser-start';
-      const endpoint = new Promise((resolve, reject) => {
-        chrome = spawn(browserBin, ['--headless=new', '--disable-gpu', '--disable-extensions', '--disable-background-networking',
-          '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, '--remote-debugging-port=0',
-          '--remote-debugging-address=127.0.0.1', 'about:blank'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-        exited = new Promise(resolve => {
-          chrome.once('exit', (code, signal) => resolve({ code, signal }));
-          chrome.once('error', error => resolve({ spawnError: error.code }));
-        });
-        chrome.once('error', reject);
-        chrome.once('exit', (code, signal) => reject(new Error(`Browser exited before DevTools: ${code}/${signal}`)));
-        chrome.stdout.on('data', chunk => { diagnostics.stdout = (diagnostics.stdout + chunk).slice(-4096); });
-        chrome.stderr.on('data', chunk => {
-          diagnostics.stderr = (diagnostics.stderr + chunk).slice(-4096);
-          const match = /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[^\s]+)/u.exec(diagnostics.stderr);
-          if (match) resolve(match[1]);
-        });
+      chrome = spawn(browserBin, ['--headless=new', '--disable-gpu', '--disable-extensions', '--disable-background-networking',
+        '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, '--remote-debugging-pipe', 'about:blank'],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'] });
+      exited = new Promise(resolve => {
+        chrome.once('exit', (code, signal) => resolve({ code, signal }));
+        chrome.once('error', error => resolve({ spawnError: error.code }));
       });
-      const address = await bounded(endpoint, remaining(), 'Browser did not expose DevTools');
+      chrome.stdout.on('data', chunk => { diagnostics.stdout = (diagnostics.stdout + chunk).slice(-4096); });
+      chrome.stderr.on('data', chunk => { diagnostics.stderr = (diagnostics.stderr + chunk).slice(-4096); });
       diagnostics.phase = 'cdp-connect';
-      cdp = await connectCdp(address, remaining, message => {
+      cdp = connectCdp(chrome.stdio[3], chrome.stdio[4], workRemaining, message => {
         if (['Page.frameNavigated', 'Runtime.exceptionThrown', 'Inspector.targetCrashed'].includes(message.method)) {
           diagnostics.events.push({ method: message.method, detail: message.params?.exceptionDetails?.text ?? message.params?.frame?.url });
           diagnostics.events = diagnostics.events.slice(-8);
         }
       });
       diagnostics.browser = (await cdp.command('Browser.getVersion')).product;
-      const { targetId } = await cdp.command('Target.createTarget', { url: 'about:blank' });
+      ({ targetId } = await cdp.command('Target.createTarget', { url: 'about:blank' }));
       const { sessionId } = await cdp.command('Target.attachToTarget', { targetId, flatten: true });
       await cdp.command('Page.enable', {}, sessionId);
       await cdp.command('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId);
@@ -147,7 +144,7 @@ async function isolationFixture({ postResult = true, resultTimeout } = {}) {
       assert.ok(!navigation.errorText, navigation.errorText);
       // Match this navigation's loader, not an initial about:blank load event.
       const loaded = cdp.event('Page.lifecycleEvent', sessionId, event => event.name === 'load' && event.loaderId === navigation.loaderId);
-      await bounded(loaded, remaining(), 'Browser fixture page did not load');
+      await bounded(loaded, workRemaining(), 'Browser fixture page did not load');
       diagnostics.phase = 'isolation-result';
       // Wait for the real parent postMessage handler to update its result.
       // No virtual clock, fixed delay, iframe privilege change or synthetic result.
@@ -161,35 +158,43 @@ async function isolationFixture({ postResult = true, resultTimeout } = {}) {
           observer = new MutationObserver(read);
           observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true });
           read();
-        })` }, sessionId), Math.min(remaining(), resultTimeout ?? Infinity), 'Browser isolation result did not arrive');
+        })` }, sessionId), Math.min(workRemaining(), resultTimeout ?? Infinity), 'Browser isolation result did not arrive');
       assert.ok(!evaluated.exceptionDetails, JSON.stringify(evaluated.exceptionDetails));
       assert.equal(typeof evaluated.result?.value, 'string', 'browser must render the isolation result');
       result = JSON.parse(evaluated.result.value);
     } catch (error) {
-      failure = new Error(`${error.message}; fixture=${JSON.stringify(diagnostics)}`, { cause: error });
+      failure = new Error(error.message, { cause: error });
       failure.phase = diagnostics.phase;
     } finally {
+      const serversClosed = Promise.all([parent, child].map(server => new Promise(resolve => {
+        server.close(resolve); server.closeAllConnections();
+      })));
       try {
         if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+          // Closing this page cancels the pending Runtime.evaluate when no
+          // postMessage arrived. Do not join Chromium with a live page session.
+          if (targetId) await bounded(cdp.command('Target.closeTarget', { targetId }), Math.min(1000, remaining(2000)),
+            'Browser page did not close').catch(error => { diagnostics.pageClose = error.message; });
           cdp?.closeBrowser();
-          try { await bounded(exited, 1000, 'Browser did not close'); }
-          catch { chrome.kill('SIGKILL'); await bounded(exited, 1000, 'Browser did not exit after termination'); }
+          try { await bounded(exited, remaining(2000), 'Browser did not close'); }
+          catch { chrome.kill('SIGKILL'); await bounded(exited, remaining(), 'Browser did not exit after termination'); }
         }
         diagnostics.processExited = !chrome?.pid || chrome.exitCode !== null || chrome.signalCode !== null;
         if (chrome) diagnostics.exit = await exited;
       } catch (error) {
         cleanupError = error;
-        if (failure) failure.message += '; cleanup=' + error.message;
+        diagnostics.cleanupError = error.message;
       } finally {
         cdp?.dispose(); chrome?.stdout.destroy(); chrome?.stderr.destroy();
-        await Promise.all([parent, child].map(server => new Promise(resolve => {
-          server.close(resolve); server.closeAllConnections();
-        })));
+        await serversClosed;
       }
       assert.equal(dirname(resolve(profile)), resolve(tmpdir()));
       assert.ok(profile.includes('team-synergy-drawio-browser-'));
       await rm(profile, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
-      if (failure) failure.cleanupComplete = diagnostics.processExited;
+      if (failure) {
+        failure.message += '; fixture=' + JSON.stringify(diagnostics);
+        failure.cleanupComplete = diagnostics.processExited === true && diagnostics.exit?.code === 0 && !cleanupError;
+      }
     }
     if (failure) throw failure;
     if (cleanupError) throw new Error(`Browser cleanup failed: ${cleanupError.message}; fixture=${JSON.stringify(diagnostics)}`);
@@ -210,7 +215,7 @@ test('a missing iframe result reports its phase and closes the real browser with
   { skip: !browserBin, timeout: 25000 }, async () => {
     await assert.rejects(isolationFixture({ postResult: false, resultTimeout: 150 }), error => {
       assert.equal(error.phase, 'isolation-result');
-      assert.equal(error.cleanupComplete, true);
+      assert.equal(error.cleanupComplete, true, error.message);
       assert.match(error.message, /isolation result did not arrive/);
       assert.match(error.message, /"parentRequests":[1-9]/);
       assert.match(error.message, /"childRequests":[1-9]/);

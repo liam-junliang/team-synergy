@@ -99,7 +99,10 @@ test('Connector consent authorizes the account with optional permissions and no 
   for (const label of ['Personal Assistant', 'liam', 'https://agent.example', 'Agent 在每次调用时指定项目', '客户端申请了任务协作和个人记忆读取', '客户端申请了团队和项目管理', '管理团队和项目', '客户端申请写入个人经验', '客户端申请写入项目共享经验', '允许读取我的账号偏好和个人经验']) assert.ok(html.includes(label), label);
   assert.match(html, /客户端申请读取个人插件清单/);
   assert.match(html, /允许查看我的插件清单/);
-  assert.doesNotMatch(html, /<select|正在加载项目|--capture|Bearer/);
+  const selectors = [...html.matchAll(/<select\b[^>]*>([\s\S]*?)<\/select>/g)];
+  assert.equal(selectors.length, 1, 'only the agent identity picker is present');
+  assert.deepEqual([...selectors[0][1].matchAll(/<option value="([^"]*)"/g)].map(match => match[1]), ['', 'new']);
+  assert.doesNotMatch(html, /正在加载项目|--capture|Bearer/);
   assert.equal([...html.matchAll(/<input type="checkbox"(?![^>]*checked=)/g)].length, 6);
   assert.doesNotMatch(html, /<input type="(?:checkbox|radio)"[^>]*checked=/);
   assert.match(html, /<button type="submit"(?![^>]*disabled=)[^>]*>确认授权/);
