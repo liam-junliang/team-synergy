@@ -65,7 +65,7 @@ async function fixture(t) {
   t.after(() => server.close());
   const api = `http://127.0.0.1:${server.address().port}`;
   writeFileSync(path.join(account, 'auth.json'), JSON.stringify({ device_token: 'own-device', device_code: 'own-code', user_code: 'own-user', device_name: 'fixture', api_url: api }));
-  const env = { ...process.env, AGENTCTL_HOME: account, ACP_API_URL: api };
+  const env = { ...process.env, TSP_HOME: account, TSP_API_URL: api };
   const bind = () => {
     mkdirSync(path.join(cwd, '.agent'), { recursive: true });
     writeFileSync(path.join(cwd, '.agent', 'bound-project.yaml'), `project_code: ${project}\napi_url: ${api}\nbound_at: today\n`);

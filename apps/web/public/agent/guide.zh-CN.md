@@ -23,7 +23,7 @@ search_tools  {"projectCode":"PROJECT_CODE","module":"tasks","query":"草稿"}
 
 ### 本地 CLI 接入
 
-需要本机工作树、设备绑定或显式启用采集时，在接入页选择「本地 CLI」。安装并授权 `tsp` 后，可先用 `tsp doctor` 一键检查安装路径、环境变量、登录态与接口连通耗时；排查慢请求时可追加全局 `--timing`（或设置 `TSP_TIMING=1`）将各阶段耗时输出到 `stderr`。CLI 环境变量以 `TSP_*` 为主命名（如 `TSP_API_URL`、`TSP_HOME`、`TSP_WORKSPACES_DIR`），同时向下兼容旧的 `ACP_*` 与 `AGENTCTL_HOME`。用 `tsp tools list` 查看查询工具的输入定义，`tsp tools call` 用 `--input` 接收 JSON，用 `--project` 指定该次调用的项目。
+需要本机工作树、设备绑定或显式启用采集时，在接入页选择「本地 CLI」。安装并授权 `tsp` 后，可先用 `tsp doctor` 一键检查安装路径、环境变量、登录态与接口连通耗时；排查慢请求时可追加全局 `--timing`（或设置 `TSP_TIMING=1`）将各阶段耗时输出到 `stderr`。CLI 环境变量统一使用 `TSP_*` 前缀（如 `TSP_API_URL`、`TSP_HOME`、`TSP_WORKSPACES_DIR`，默认凭据目录为 `~/.team-synergy`）。用 `tsp tools list` 查看查询工具的输入定义，`tsp tools call` 用 `--input` 接收 JSON，用 `--project` 指定该次调用的项目。
 
 ```bash
 tsp doctor
@@ -218,7 +218,7 @@ tsp task attach TASK_CODE --profile builder --workspace .
 
 ### 在本次 Run 的工作树实施
 
-在私有运行目录领取，可用 `TSP_WORKSPACES_DIR`（向下兼容 `ACP_WORKSPACES_DIR`）指定工作区根目录。保留返回的 `run_code` 和 `pack`。进入 `TSP_WORKSPACES_DIR/RUN_CODE/repo`，未设置时进入领取目录下的 `.worktrees/RUN_CODE/repo`（使用 `task attach` 时则直接在挂载目录实施）。读运行简报并按授权范围实施，分支与提交遵循项目 Git 规范。
+在私有运行目录领取，可用 `TSP_WORKSPACES_DIR` 指定工作区根目录。保留返回的 `run_code` 和 `pack`。进入 `TSP_WORKSPACES_DIR/RUN_CODE/repo`，未设置时进入领取目录下的 `.worktrees/RUN_CODE/repo`（使用 `task attach` 时则直接在挂载目录实施）。读运行简报并按授权范围实施，分支与提交遵循项目 Git 规范。
 
 ### 按项目规范准备分支与 PR
 

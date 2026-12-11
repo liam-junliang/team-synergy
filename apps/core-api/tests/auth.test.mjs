@@ -521,9 +521,9 @@ test('password change revokes every other device but keeps the calling device', 
 
 test('x-principal-code legacy identity is rejected when the environment switch is off', async () => {
   const previousNodeEnv = process.env.NODE_ENV;
-  const previousAcpEnv = process.env.ACP_ENV;
+  const previousAcpEnv = process.env.TSP_ENV;
   process.env.NODE_ENV = 'production';
-  process.env.ACP_ENV = 'production';
+  process.env.TSP_ENV = 'production';
   const { app } = await createFixture();
   try {
     const denied = await app.inject({
@@ -535,7 +535,7 @@ test('x-principal-code legacy identity is rejected when the environment switch i
     assert.equal(denied.json().error.code, 'legacy_identity_disabled');
   } finally {
     if (previousNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previousNodeEnv;
-    if (previousAcpEnv === undefined) delete process.env.ACP_ENV; else process.env.ACP_ENV = previousAcpEnv;
+    if (previousAcpEnv === undefined) delete process.env.TSP_ENV; else process.env.TSP_ENV = previousAcpEnv;
     await app.close();
   }
 });

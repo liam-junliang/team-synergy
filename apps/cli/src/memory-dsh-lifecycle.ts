@@ -41,7 +41,7 @@ function resetThroughCli(config: MemoryDshLifecycleConfig, reason: Reason) {
   const env = Object.fromEntries(['SystemRoot', 'WINDIR', 'PATH', 'PATHEXT', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP']
     .filter(key => process.env[key]).map(key => [key, process.env[key]]));
   const output = execFileSync(node, [config.cliPath, 'memory', 'context', 'reset', '--session', config.memorySession, '--reason', reason], {
-    cwd: config.cwd, env: { ...env, AGENTCTL_HOME: config.memberHome }, timeout: 15000, encoding: 'utf8',
+    cwd: config.cwd, env: { ...env, TSP_HOME: config.memberHome }, timeout: 15000, encoding: 'utf8',
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32768,
   });
   if ((JSON.parse(output) as { ok?: unknown }).ok !== true) throw new Error('memory_reset_rejected');

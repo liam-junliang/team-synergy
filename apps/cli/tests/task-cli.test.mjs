@@ -103,7 +103,7 @@ test('CLI: task create --baseline selects a frozen revision through the API', as
     const [baseline] = await ctx.db.select().from(schema.requirementBaselines).where(eq(schema.requirementBaselines.code, frozen.data.baseline_code));
     const result = await ctx.runCli(['task', 'create', '--feature', fixture.feature.code, '--title', '按首版实现', '--profile', 'builder',
       '--source', 'requirement', '--requirement', requirement.code, '--baseline', baseline.code, '--acceptance', '[{"id":"AC-1","text":"完成"}]'],
-    { ACP_TOKEN: token, ACP_PRINCIPAL_CODE: '' });
+    { TSP_TOKEN: token, TSP_PRINCIPAL_CODE: '' });
     assert.equal(result.status, 0, result.out || result.err);
     const created = JSON.parse(result.out);
     assert.equal(created.ok, true, result.out);
@@ -117,7 +117,7 @@ test('CLI：task list 缺少 API 配置时返回结构化 api_required', async (
   const ctx = await createHttpTestContext(import.meta.url);
   try {
     const fixture = await seedTaskFixture(ctx.db);
-    const res = await ctx.runCli(['task', 'list', '--assigned-to', 'me'], { ACP_API_URL: '', ACP_PRINCIPAL_CODE: fixture.owner.code });
+    const res = await ctx.runCli(['task', 'list', '--assigned-to', 'me'], { TSP_API_URL: '', TSP_PRINCIPAL_CODE: fixture.owner.code });
     assert.equal(res.status, 1);
     const parsed = JSON.parse(res.out);
     assert.equal(parsed.ok, false);
@@ -131,7 +131,7 @@ test('CLI：非法参数输出 JSON envelope（机器模式全覆盖）', async 
   const ctx = await createHttpTestContext(import.meta.url);
   try {
     const fixture = await seedTaskFixture(ctx.db);
-    const res = await ctx.runCli(['task', 'list', '--status', 'NOT_A_STATUS'], { ACP_PRINCIPAL_CODE: fixture.owner.code });
+    const res = await ctx.runCli(['task', 'list', '--status', 'NOT_A_STATUS'], { TSP_PRINCIPAL_CODE: fixture.owner.code });
     assert.equal(res.status, 1);
     const parsed = JSON.parse(res.out);
     assert.equal(parsed.ok, false);
@@ -145,7 +145,7 @@ test('CLI：task assign 成功（draft → assigned，快照推进）', async ()
   const ctx = await createHttpTestContext(import.meta.url);
   try {
     const fixture = await seedTaskFixture(ctx.db);
-    const res = await ctx.runCli(['task', 'assign', fixture.task.code, '--assignee', fixture.owner.code], { ACP_PRINCIPAL_CODE: fixture.owner.code });
+    const res = await ctx.runCli(['task', 'assign', fixture.task.code, '--assignee', fixture.owner.code], { TSP_PRINCIPAL_CODE: fixture.owner.code });
     assert.equal(res.status, 0);
     const parsed = JSON.parse(res.out);
     assert.equal(parsed.ok, true);
@@ -160,7 +160,7 @@ test('CLI：非 Owner assign 被拒绝 exit 1 + 结构化 error', async () => {
   const ctx = await createHttpTestContext(import.meta.url);
   try {
     const fixture = await seedTaskFixture(ctx.db);
-    const res = await ctx.runCli(['task', 'assign', fixture.task.code, '--assignee', fixture.member.code], { ACP_PRINCIPAL_CODE: fixture.member.code });
+    const res = await ctx.runCli(['task', 'assign', fixture.task.code, '--assignee', fixture.member.code], { TSP_PRINCIPAL_CODE: fixture.member.code });
     assert.equal(res.status, 1);
     const parsed = JSON.parse(res.out);
     assert.equal(parsed.ok, false);
@@ -176,10 +176,10 @@ test('CLI：assign → claim（真实 worktree）→ submit 全链路', async ()
     const fixture = await seedTaskFixture(ctx.db);
     const repo = ctx.makeRepo('task-cli-repo');
 
-    const assign = await ctx.runCli(['task', 'assign', fixture.task.code, '--assignee', fixture.owner.code], { ACP_PRINCIPAL_CODE: fixture.owner.code });
+    const assign = await ctx.runCli(['task', 'assign', fixture.task.code, '--assignee', fixture.owner.code], { TSP_PRINCIPAL_CODE: fixture.owner.code });
     assert.equal(assign.status, 0, assign.out);
 
-    const claim = await ctx.runCli(['task', 'claim', fixture.task.code, '--profile', 'builder', '--repo', repo], { ACP_PRINCIPAL_CODE: fixture.owner.code });
+    const claim = await ctx.runCli(['task', 'claim', fixture.task.code, '--profile', 'builder', '--repo', repo], { TSP_PRINCIPAL_CODE: fixture.owner.code });
     assert.equal(claim.status, 0, claim.out);
     const claimed = JSON.parse(claim.out);
     assert.equal(claimed.ok, true, claim.out);
@@ -199,14 +199,14 @@ test('CLI：assign → claim（真实 worktree）→ submit 全链路', async ()
         '--acceptance-refs', 'AC-1',
         '--evidence-command', 'pnpm test',
       ],
-      { ACP_PRINCIPAL_CODE: fixture.owner.code },
+      { TSP_PRINCIPAL_CODE: fixture.owner.code },
     );
     assert.equal(submit.status, 0, submit.out);
     const submitted = JSON.parse(submit.out);
     assert.equal(submitted.ok, true, submit.out);
     assert.equal(submitted.data.status, 'submitted');
 
-    const status = await ctx.runCli(['task', 'status', fixture.task.code], { ACP_PRINCIPAL_CODE: fixture.owner.code });
+    const status = await ctx.runCli(['task', 'status', fixture.task.code], { TSP_PRINCIPAL_CODE: fixture.owner.code });
     const statusData = JSON.parse(status.out).data;
     assert.equal(statusData.status, 'submitted');
     assert.equal(statusData.artifact_count, 1);
@@ -222,9 +222,9 @@ test('CLI：submit 冒用他人 Run 被拒绝', async () => {
     const fixture = await seedTaskFixture(ctx.db);
     const repo = ctx.makeRepo('task-cli-hijack-repo');
 
-    const assign = await ctx.runCli(['task', 'assign', fixture.task.code, '--assignee', fixture.owner.code], { ACP_PRINCIPAL_CODE: fixture.owner.code });
+    const assign = await ctx.runCli(['task', 'assign', fixture.task.code, '--assignee', fixture.owner.code], { TSP_PRINCIPAL_CODE: fixture.owner.code });
     assert.equal(assign.status, 0);
-    const claim = await ctx.runCli(['task', 'claim', fixture.task.code, '--profile', 'builder', '--repo', repo], { ACP_PRINCIPAL_CODE: fixture.owner.code });
+    const claim = await ctx.runCli(['task', 'claim', fixture.task.code, '--profile', 'builder', '--repo', repo], { TSP_PRINCIPAL_CODE: fixture.owner.code });
     const claimed = JSON.parse(claim.out);
     assert.equal(claimed.ok, true);
 
@@ -239,7 +239,7 @@ test('CLI：submit 冒用他人 Run 被拒绝', async () => {
         '--evidence-result', 'pass',
         '--acceptance-refs', 'AC-1',
       ],
-      { ACP_PRINCIPAL_CODE: fixture.member.code },
+      { TSP_PRINCIPAL_CODE: fixture.member.code },
     );
     assert.equal(submit.status, 1);
     const parsed = JSON.parse(submit.out);

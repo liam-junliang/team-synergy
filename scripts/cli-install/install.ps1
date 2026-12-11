@@ -76,7 +76,7 @@ try {
     if (-not $hasPointer -or $previous -cnotmatch $slotPattern -or $previous -ceq $current) { throw 'No previous CLI release is available.' }
     $previousRoot = Join-Path $versions $previous
     Assert-NoLinks $previousRoot
-    foreach ($relative in @('runtime\node.exe', 'apps\cli\dist\index.js', 'apps\agentd\dist\index.js')) {
+    foreach ($relative in @('runtime\node.exe', 'apps\cli\dist\index.js', 'apps\tspd\dist\index.js')) {
       $file = Join-Path $previousRoot $relative
       Assert-NoLinks $file
       if (-not [IO.File]::Exists($file)) { throw 'The previous CLI release is incomplete.' }
@@ -107,7 +107,7 @@ try {
   } finally { $zip.Dispose() }
   $payload = Join-Path $stage 'payload'
   [IO.Compression.ZipFile]::ExtractToDirectory($archive, $payload)
-  foreach ($relative in @('runtime\node.exe', 'apps\cli\dist\index.js', 'apps\agentd\dist\index.js')) {
+  foreach ($relative in @('runtime\node.exe', 'apps\cli\dist\index.js', 'apps\tspd\dist\index.js')) {
     if (-not [IO.File]::Exists((Join-Path $payload $relative))) { throw 'Incomplete CLI release.' }
   }
   New-Item -ItemType Directory -Path $versions, $bin -Force | Out-Null
@@ -118,8 +118,8 @@ try {
   Move-Item -LiteralPath $payload -Destination $destination
   # While replacing legacy launchers, both old and new launchers still resolve to the old slot.
   if (-not $hasPointer -and $current) { Write-Pointer $current '' $installedOrigin }
-  foreach ($command in @('tsp', 'agentd')) {
-    $application = if ($command -eq 'tsp') { 'cli' } else { 'agentd' }
+  foreach ($command in @('tsp', 'tspd')) {
+    $application = if ($command -eq 'tsp') { 'cli' } else { 'tspd' }
     $shim = @"
 @echo off
 setlocal DisableDelayedExpansion

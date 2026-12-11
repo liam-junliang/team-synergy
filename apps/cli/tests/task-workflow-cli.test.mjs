@@ -32,7 +32,7 @@ async function fixture(t) {
     return task;
   }
   async function runCli(role, args) {
-    const result = await ctx.runCli(['task', ...args], { ACP_TOKEN: actors[role].token, ACP_DEVICE_TOKEN: '' });
+    const result = await ctx.runCli(['task', ...args], { TSP_TOKEN: actors[role].token, TSP_DEVICE_TOKEN: '' });
     assert.ok(result.out, result.err);
     const envelope = JSON.parse(result.out);
     assert.equal(result.status, envelope.ok ? 0 : 1, result.out);

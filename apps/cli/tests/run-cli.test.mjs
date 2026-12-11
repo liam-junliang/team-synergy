@@ -111,10 +111,10 @@ test('run：claim → 执行命令 → 收尾检查全部经 HTTP', async () => 
   const fixture = await seedAssignedRunTask(ctx.db, testCode(210));
   const repoDir = ctx.makeRepo();
   try {
-    const command = `node -e "const fs=require('node:fs');fs.copyFileSync(process.env.ACP_PROJECT_DOCUMENT_PATH,'seen-project-document.md');fs.copyFileSync(process.env.ACP_REQUIREMENTS_INDEX_PATH,'seen-requirements-index.md');fs.copyFileSync(process.env.ACP_REQUIREMENT_DOCUMENT_PATH,'seen-requirement-document.md');fs.writeFileSync('executed.txt','executed')"`;
+    const command = `node -e "const fs=require('node:fs');fs.copyFileSync(process.env.TSP_PROJECT_DOCUMENT_PATH,'seen-project-document.md');fs.copyFileSync(process.env.TSP_REQUIREMENTS_INDEX_PATH,'seen-requirements-index.md');fs.copyFileSync(process.env.TSP_REQUIREMENT_DOCUMENT_PATH,'seen-requirement-document.md');fs.writeFileSync('executed.txt','executed')"`;
     const result = await ctx.runCli(
       ['task', 'run', fixture.task.code, '--profile', 'builder', '--repo', repoDir, '--command', command],
-      { ACP_PRINCIPAL_CODE: fixture.builder.code },
+      { TSP_PRINCIPAL_CODE: fixture.builder.code },
     );
     assert.equal(result.status, 0, `${result.out}\n${result.err}`);
     const envelope = JSON.parse(result.out);
@@ -147,7 +147,7 @@ test('run：执行器失败返回 executor_failed，Run 工作区保留', async 
   try {
     const result = await ctx.runCli(
       ['task', 'run', fixture.task.code, '--profile', 'builder', '--repo', repoDir, '--command', 'node -e "process.exit(3)"'],
-      { ACP_PRINCIPAL_CODE: fixture.builder.code },
+      { TSP_PRINCIPAL_CODE: fixture.builder.code },
     );
     const envelope = JSON.parse(result.out);
     assert.equal(envelope.ok, false);
@@ -164,7 +164,7 @@ test('run：未分派任务 claim 失败且不创建孤儿 worktree', async () =
   try {
     const result = await ctx.runCli(
       ['task', 'run', fixture.task.code, '--profile', 'builder', '--repo', repoDir, '--command', 'echo hi'],
-      { ACP_PRINCIPAL_CODE: fixture.owner.code },
+      { TSP_PRINCIPAL_CODE: fixture.owner.code },
     );
     const envelope = JSON.parse(result.out);
     assert.equal(envelope.ok, false);

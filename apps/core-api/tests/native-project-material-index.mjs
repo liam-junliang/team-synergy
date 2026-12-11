@@ -61,7 +61,7 @@ function corpusFor(runId) {
 /** Observation-only relay. Forward original MCP frames, retaining only synthetic evidence metadata. */
 async function relay(auditFile) {
   check(path.isAbsolute(auditFile), 'absolute_audit_path_required');
-  const child = spawn(process.execPath, [cli, 'mcp'], { env: { ...cleanEnv(), AGENTCTL_HOME: process.env.AGENTCTL_HOME },
+  const child = spawn(process.execPath, [cli, 'mcp'], { env: { ...cleanEnv(), TSP_HOME: process.env.TSP_HOME },
     cwd: process.cwd(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   const done = once(child, 'close'), pending = new Map(), input = createInterface({ input: process.stdin });
   input.on('line', line => { const request = JSON.parse(line); if (request.id !== undefined) pending.set(request.id, request); child.stdin.write(line + '\n'); });
@@ -176,7 +176,7 @@ export async function runProjectMaterialIndex(runId) {
     const { withNativeMemoryProject, invoke } = await import('./native-memory-live.mjs');
     const { buildServer } = await import('../dist/server.js');
     const { ensureSystemAdmin } = await import('@team-synergy/application');
-    process.env.TSP_MEMORY_ENABLED = '1'; process.env.ACP_ALLOW_LEGACY_IDENTITY = '0';
+    process.env.TSP_MEMORY_ENABLED = '1'; process.env.TSP_ALLOW_LEGACY_IDENTITY = '0';
     await withNativeMemoryProject({ project: '资料摘要试点' }, async (f, fixture) => {
       await assertOwnedTestDatabase(f.db.$client);
       report.databaseName = (await f.db.$client.query('select current_database() as name')).rows[0].name;

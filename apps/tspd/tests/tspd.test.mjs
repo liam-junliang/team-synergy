@@ -51,7 +51,7 @@ async function truncateAllTables(db) {
 }
 
 async function fixture() {
-  const root = path.join(os.tmpdir(), `agentd-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const root = path.join(os.tmpdir(), `tspd-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const workspace = path.join(root, 'workspace');
   const repo = path.join(workspace, 'repo');
   const brief = path.join(workspace, '.agent', 'project-state', 'brief.md');
@@ -96,11 +96,11 @@ async function fixture() {
     workspace_id: IDS.workspace, status: 'active', base_snapshot: 1,
     started_at: '2026-01-01T00:00:00.000Z',
   });
-  const deviceToken = 'agentd-test-device-token';
+  const deviceToken = 'tspd-test-device-token';
   await db.insert(schema.devices).values({ code: code(8), principal_id: IDS.user, credential_hash: createHash('sha256').update(deviceToken).digest('hex'), created_at: '2026-01-01T00:00:00.000Z' });
   let app = await buildServer({ db, logger: false });
   const apiUrl = await app.listen({ host: '127.0.0.1', port: 0 });
-  const env = { ...process.env, TSP_DATABASE_URL: 'postgres://invalid:invalid@127.0.0.1:1/must_not_connect', TSP_API_URL: '', TSP_DEVICE_TOKEN: '', TSP_TOKEN: '', TSP_HOME: '', TSP_RUN_LEASE_TOKEN: '', TSP_EXECUTION_EPOCH: '', ACP_API_URL: apiUrl, ACP_DEVICE_TOKEN: deviceToken, AGENTCTL_HOME: path.join(root, 'auth'), AGENTD_HOME: path.join(root, 'journal'), AGENTD_WATCHDOG_INTERVAL_MS: '250' };
+  const env = { ...process.env, TSP_DATABASE_URL: 'postgres://invalid:invalid@127.0.0.1:1/must_not_connect', TSP_API_URL: '', TSP_DEVICE_TOKEN: '', TSP_TOKEN: '', TSP_HOME: '', TSP_RUN_LEASE_TOKEN: '', TSP_EXECUTION_EPOCH: '', TSP_API_URL: apiUrl, TSP_DEVICE_TOKEN: deviceToken, TSP_HOME: path.join(root, 'auth'), TSPD_HOME: path.join(root, 'journal'), TSPD_WATCHDOG_INTERVAL_MS: '250' };
   const invoke = (entry, args, overrides = {}, workingDirectory = repo) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [entry, ...args], {
       cwd: workingDirectory,
@@ -192,12 +192,12 @@ test('a proxy restart is a transient transport failure while explicit auth revoc
   } finally { await new Promise(resolve => proxy.close(resolve)); }
 });
 
-test('tsp commands and a detached agentd share one rotation, survive API restart, and stop on device revocation', { timeout: 25_000 }, async () => {
+test('tsp commands and a detached tspd share one rotation, survive API restart, and stop on device revocation', { timeout: 25_000 }, async () => {
   const f = await fixture();
-  const local = { TSP_DEVICE_TOKEN: '', TSP_TOKEN: '', ACP_DEVICE_TOKEN: '', ACP_TOKEN: '', ACP_DEVICE_SESSION_CODE: '' };
+  const local = { TSP_DEVICE_TOKEN: '', TSP_TOKEN: '', TSP_DEVICE_TOKEN: '', TSP_TOKEN: '', TSP_DEVICE_SESSION_CODE: '' };
   const directory = path.join(f.root, 'auth');
   const readProfile = () => JSON.parse(readFileSync(path.join(directory, 'auth.json'), 'utf8'));
-  const bindToken = 'isolated-agentd-renewal-fixture';
+  const bindToken = 'isolated-tspd-renewal-fixture';
   const call = (route, token, method = 'GET') => fetch(f.apiUrl + route, { method, headers: { authorization: 'Bearer ' + token } });
   try {
     await f.db.update(schema.users).set({ bind_token_hash: createHash('sha256').update(bindToken).digest('hex'),
@@ -205,7 +205,7 @@ test('tsp commands and a detached agentd share one rotation, survive API restart
     await parseSuccess(f.tsp(['auth', 'login', '--api', f.apiUrl, '--token', bindToken], local));
     const issued = readProfile();
     assert.ok(issued.refresh_token);
-    const wrong = await f.tsp(['auth', 'status'], { ...local, ACP_API_URL: 'http://127.0.0.1:1' });
+    const wrong = await f.tsp(['auth', 'status'], { ...local, TSP_API_URL: 'http://127.0.0.1:1' });
     assert.equal(JSON.parse(wrong.stdout).error.code, 'auth_profile_mismatch');
     assert.equal(wrong.stdout.includes(issued.device_token) || wrong.stdout.includes(issued.refresh_token), false);
     const status = await parseSuccess(f.tsp(['auth', 'status'], local));
@@ -216,7 +216,7 @@ test('tsp commands and a detached agentd share one rotation, survive API restart
       .where(eq(schema.deviceSessions.code, issued.session_code));
     writeDeviceProfile(directory, { ...issued, refresh_token: undefined, access_expires_at: undefined, session_code: undefined });
     const mockCommand = f.command('renewal-watchdog', 'setInterval(() => {}, 1000);\n');
-    const session = await parseSuccess(f.run(['start', '--run', CODES.run, '--agent-command', mockCommand], { ...local, AGENTCTL_HOME: 'auth' }, f.root));
+    const session = await parseSuccess(f.run(['start', '--run', CODES.run, '--agent-command', mockCommand], { ...local, TSP_HOME: 'auth' }, f.root));
     const first = readProfile();
     assert.ok(first.refresh_token);
     assert.equal(first.session_code, issued.session_code);
@@ -262,8 +262,8 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
   timeout: 180_000,
 }, async () => {
   const distribution = mkdtempSync(path.join(os.tmpdir(), 'tsp-upgrade-feed-'));
-  const priorDistribution = process.env.ACP_CLI_DIST_DIR;
-  process.env.ACP_CLI_DIST_DIR = distribution;
+  const priorDistribution = process.env.TSP_CLI_DIST_DIR;
+  process.env.TSP_CLI_DIST_DIR = distribution;
   function publish(source) {
     const manifestFile = path.join(source, 'manifest.json');
     const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
@@ -285,9 +285,9 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
       ...process.env,
       TSP_DATABASE_URL: 'postgres://invalid:invalid@127.0.0.1:1/must_not_connect',
       TSP_API_URL: '', TSP_DEVICE_TOKEN: undefined, TSP_TOKEN: undefined, TSP_HOME: '',
-      ACP_API_URL: f.apiUrl, ACP_DEVICE_TOKEN: undefined, ACP_TOKEN: undefined, ACP_DEVICE_SESSION_CODE: undefined,
-      AGENTCTL_HOME: authDir, AGENTD_HOME: path.join(f.root, 'journal'),
-      AGENTD_WATCHDOG_INTERVAL_MS: '250',
+      TSP_API_URL: f.apiUrl, TSP_DEVICE_TOKEN: undefined, TSP_TOKEN: undefined, TSP_DEVICE_SESSION_CODE: undefined,
+      TSP_HOME: authDir, TSPD_HOME: path.join(f.root, 'journal'),
+      TSPD_WATCHDOG_INTERVAL_MS: '250',
     };
     function powershell(args, overrides = {}) {
       return new Promise((resolve, reject) => {
@@ -315,7 +315,7 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
       ], { TSP_TEST_LAUNCHER: path.join(installDir, 'bin', `${binary}.cmd`), TSP_TEST_ARGUMENTS: JSON.stringify(args) });
     }
     const tsp = (...args) => parseSuccess(launch('tsp', ...args));
-    stopInstalled = () => launch('agentd', 'stop', '--run', CODES.run);
+    stopInstalled = () => launch('tspd', 'stop', '--run', CODES.run);
     const old = publish(upgradeDistributions[0]);
     assert.ok(old.startsWith('0.1.0-'));
     const legacyInstall = await install(upgradeDistributions[0]);
@@ -331,7 +331,7 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
     await tsp('project', 'bind', CODES.project);
     const bound = await tsp('project', 'current');
     const initialBinding = readFileSync(binding, 'utf8');
-    const active = await parseSuccess(launch('agentd', 'start', '--run', CODES.run, '--agent-command',
+    const active = await parseSuccess(launch('tspd', 'start', '--run', CODES.run, '--agent-command',
       f.command('packaged-upgrade-watchdog', 'setInterval(() => {}, 1000);\n')));
     assert.equal(active.status, 'running');
 
@@ -358,7 +358,7 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
     assert.ok(profile().upgrade_retry_at > Date.now());
     assert.deepEqual(await tsp('project', 'current'), bound);
     assert.equal(readFileSync(binding, 'utf8'), initialBinding);
-    const stillRunning = await parseSuccess(launch('agentd', 'sessions', '--run', CODES.run));
+    const stillRunning = await parseSuccess(launch('tspd', 'sessions', '--run', CODES.run));
     assert.equal(stillRunning.sessions[0].session_code, active.session_code);
     assert.equal(stillRunning.sessions[0].status, 'running');
     assert.equal(processIsAlive(active.process_id), true);
@@ -367,15 +367,15 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
     assert.deepEqual(await tsp('auth', 'whoami'), account);
     assert.deepEqual(await tsp('project', 'current'), bound);
     assert.equal(processIsAlive(active.process_id), true);
-    await parseSuccess(launch('agentd', 'stop', '--run', CODES.run));
+    await parseSuccess(launch('tspd', 'stop', '--run', CODES.run));
     await f.db.update(schema.runLeases).set({ expires_at: new Date(Date.now() - 1000).toISOString() });
     writeDeviceProfile(authDir, { ...profile(), upgrade_retry_at: 0 });
     assert.deepEqual(await tsp('auth', 'whoami'), account);
     assert.equal(profile().session_code, legacySession.code);
     assert.ok(profile().refresh_token, 'the same legacy authorization should renew after the original Run ends');
   } finally {
-    if (priorDistribution === undefined) delete process.env.ACP_CLI_DIST_DIR;
-    else process.env.ACP_CLI_DIST_DIR = priorDistribution;
+    if (priorDistribution === undefined) delete process.env.TSP_CLI_DIST_DIR;
+    else process.env.TSP_CLI_DIST_DIR = priorDistribution;
     try {
       if (stopInstalled) await stopInstalled();
       if (f) await f.cleanup();
@@ -552,12 +552,12 @@ test('只保留 stdout/stderr 合并后的最后 50 行输出快照', async () =
 test('HTTP身份仅接受自己的设备凭据，不能以principal环境变量冒充', async () => {
   const f = await fixture();
   try {
-    const result = await f.run(['sessions', '--run', CODES.run], { ACP_DEVICE_TOKEN: 'invalid-token', ACP_PRINCIPAL_CODE: CODES.user });
+    const result = await f.run(['sessions', '--run', CODES.run], { TSP_DEVICE_TOKEN: 'invalid-token', TSP_PRINCIPAL_CODE: CODES.user });
     assert.equal(result.status, 1);
     assert.equal(JSON.parse(result.stdout).error.code, 'unauthorized');
     await f.db.insert(schema.users).values({ id: 20n, code: code(20), account: 'other', display_name: 'Other', status: 'active', created_at: new Date().toISOString() });
     await f.db.insert(schema.devices).values({ code: code(21), principal_id: 20n, credential_hash: createHash('sha256').update('other-token').digest('hex'), created_at: new Date().toISOString() });
-    const other = await f.run(['sessions', '--run', CODES.run], { ACP_DEVICE_TOKEN: 'other-token', ACP_PRINCIPAL_CODE: CODES.user });
+    const other = await f.run(['sessions', '--run', CODES.run], { TSP_DEVICE_TOKEN: 'other-token', TSP_PRINCIPAL_CODE: CODES.user });
     assert.equal(other.status, 1);
     assert.equal(JSON.parse(other.stdout).error.code, 'forbidden');
   } finally { await f.cleanup(); }
@@ -651,7 +651,7 @@ test('租约mint幂等返回相同token，续租不rotate，过期后允许本�
   } finally { await f.cleanup(); }
 });
 
-test('源交接cancel后显式agentd resume恢复Run；pending交接拒绝恢复', async () => {
+test('源交接cancel后显式tspd resume恢复Run；pending交接拒绝恢复', async () => {
   const f = await fixture();
   try {
     await f.db.insert(schema.users).values({ id: 20n, code: code(20), account: 'handover-target', display_name: 'Target', status: 'active', created_at: new Date().toISOString() });
@@ -702,7 +702,7 @@ test('默认Codex start和resume用stdin完整传递上下文，shell字符保�
     const bin = path.join(f.root, 'shim-bin');
     mkdirSync(bin, { recursive: true });
     const shim = path.join(bin, 'capture-stdin.mjs');
-    writeFileSync(shim, `import { writeFileSync } from 'node:fs';\nlet text = '';\nprocess.stdin.setEncoding('utf8');\nprocess.stdin.on('data', chunk => { text += chunk; });\nprocess.stdin.on('end', () => { writeFileSync(process.env.ACP_STDIN_CAPTURE_FILE, JSON.stringify({ stdin: text, args: process.argv.slice(2) })); console.log('captured stdin'); });\n`);
+    writeFileSync(shim, `import { writeFileSync } from 'node:fs';\nlet text = '';\nprocess.stdin.setEncoding('utf8');\nprocess.stdin.on('data', chunk => { text += chunk; });\nprocess.stdin.on('end', () => { writeFileSync(process.env.TSP_STDIN_CAPTURE_FILE, JSON.stringify({ stdin: text, args: process.argv.slice(2) })); console.log('captured stdin'); });\n`);
     if (process.platform === 'win32') {
       writeFileSync(path.join(bin, 'codex.cmd'), `@echo off\r\n"${process.execPath}" "${shim}" %*\r\n`);
     } else {
@@ -712,9 +712,9 @@ test('默认Codex start和resume用stdin完整传递上下文，shell字符保�
     }
     const prompt = path.join(f.root, 'context.md');
     const capture = path.join(f.root, 'stdin-capture.json');
-    const text = 'first line\n$(echo shell-substitution)\n`echo backtick-substitution`\n%ACP_TEST_EXPANSION%\n"quotes" & echo shell-operator\n中文 😀\n';
+    const text = 'first line\n$(echo shell-substitution)\n`echo backtick-substitution`\n%TSP_TEST_EXPANSION%\n"quotes" & echo shell-operator\n中文 😀\n';
     writeFileSync(prompt, text);
-    const env = { PATH: `${bin}${path.delimiter}${process.env.PATH ?? process.env.Path ?? ''}`, ACP_STDIN_CAPTURE_FILE: capture, ACP_TEST_EXPANSION: 'MUST_NOT_EXPAND' };
+    const env = { PATH: `${bin}${path.delimiter}${process.env.PATH ?? process.env.Path ?? ''}`, TSP_STDIN_CAPTURE_FILE: capture, TSP_TEST_EXPANSION: 'MUST_NOT_EXPAND' };
     const first = await parseSuccess(f.run(['start', '--run', CODES.run, '--prompt', prompt], env));
     assert.equal(first.agent_command, 'codex exec -');
     assert.equal(first.launch_kind, 'default');

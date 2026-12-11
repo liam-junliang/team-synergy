@@ -6,7 +6,7 @@ export const CSRF_COOKIE = 'tsp_csrf';
 export const BROWSER_COOKIE = 'tsp_browser';
 const SESSION_AGE = 90 * 24 * 60 * 60;
 export const isSafeMethod = (method: string) => ['GET', 'HEAD', 'OPTIONS'].includes(method);
-const isProduction = () => process.env.NODE_ENV === 'production' || process.env.ACP_ENV === 'production';
+const isProduction = () => process.env.NODE_ENV === 'production' || process.env.TSP_ENV === 'production';
 const loopback = (host: string) => ['localhost', '127.0.0.1', '::1', '[::1]', '::ffff:127.0.0.1'].includes(host.toLowerCase());
 
 /** No forwarded header can silently downgrade a production cookie. */

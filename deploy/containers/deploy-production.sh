@@ -159,7 +159,7 @@ assert api_env["TSP_DB_PORT"] == database_port and api_env["TSP_AUTO_MIGRATE"] =
 assert api_env.get("TSP_DB_NAME", "team_synergy") == database_name
 assert api_env.get("TSP_DB_USER", "tsp") == database_user
 assert api_env["TSP_WEB_ORIGIN"] == origin
-assert api_env["TSP_DB_PASSWORD_FILE"] == password_mount and api_env["ACP_CLI_DIST_DIR"] == cli_mount
+assert api_env["TSP_DB_PASSWORD_FILE"] == password_mount and api_env["TSP_CLI_DIST_DIR"] == cli_mount
 assert web_env["TSP_WEB_PORT"] == web_port and web_env["TSP_API_PORT"] == api_port
 mounts = {mount["Destination"]: mount for mount in api["Mounts"]}
 for destination, source in ((password_mount, password_source), (cli_mount, cli_source)):

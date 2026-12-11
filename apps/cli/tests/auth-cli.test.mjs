@@ -74,9 +74,9 @@ test('agentctl auth login/whoami/logout completes against a real core-api', asyn
     ]);
 
     const login = await ctx.runCli(['auth', 'login', '--api', ctx.apiUrl, '--token', 'bind-cli-token', '--name', 'cli-e2e'], {
-      ACP_API_URL: '',
-      ACP_PRINCIPAL_CODE: '',
-      ACP_TOKEN: '',
+      TSP_API_URL: '',
+      TSP_PRINCIPAL_CODE: '',
+      TSP_TOKEN: '',
     });
     assert.equal(login.status, 0, `${login.out}\n${login.err}`);
     assert.equal(JSON.parse(login.out).data.user_code, cliUser.code);
@@ -101,22 +101,22 @@ test('agentctl auth login/whoami/logout completes against a real core-api', asyn
     });
 
     const mine = await ctx.runCli(['task', 'list'], {
-      ACP_PRINCIPAL_CODE: '',
-      ACP_TOKEN: '',
+      TSP_PRINCIPAL_CODE: '',
+      TSP_TOKEN: '',
     });
     assert.equal(mine.status, 0, `${mine.out}\n${mine.err}`);
     assert.deepEqual(JSON.parse(mine.out).data.map((task) => task.task_code), [testCode(305)]);
 
     const explicitIdentity = await ctx.runCli(['task', 'list'], {
-      ACP_PRINCIPAL_CODE: otherUser.code,
-      ACP_TOKEN: '',
+      TSP_PRINCIPAL_CODE: otherUser.code,
+      TSP_TOKEN: '',
     });
     assert.equal(explicitIdentity.status, 0, `${explicitIdentity.out}\n${explicitIdentity.err}`);
     assert.deepEqual(JSON.parse(explicitIdentity.out).data.map((task) => task.task_code), [testCode(306)]);
 
     const all = await ctx.runCli(['task', 'list', '--all'], {
-      ACP_PRINCIPAL_CODE: '',
-      ACP_TOKEN: '',
+      TSP_PRINCIPAL_CODE: '',
+      TSP_TOKEN: '',
     });
     assert.equal(all.status, 0, `${all.out}\n${all.err}`);
     assert.deepEqual(
@@ -129,7 +129,7 @@ test('agentctl auth login/whoami/logout completes against a real core-api', asyn
     assert.equal(JSON.parse(logout.out).data.logged_out, true);
     assert.equal(existsSync(authFile), false);
 
-    const loggedOutWhoami = await ctx.runCli(['auth', 'whoami'], { ACP_API_URL: '' });
+    const loggedOutWhoami = await ctx.runCli(['auth', 'whoami'], { TSP_API_URL: '' });
     assert.equal(loggedOutWhoami.status, 1);
     assert.equal(JSON.parse(loggedOutWhoami.out).error.code, 'auth_not_logged_in');
 
@@ -170,7 +170,7 @@ test('agentctl auth login-password and auth passwd complete the initial password
     // 初始密码登录：成功但 must_change_password=true，提示需要 passwd。
     const firstLogin = await ctx.runCli(
       ['auth', 'login-password', '--api', ctx.apiUrl, '--account', 'cli.pwd', '--password', 'TEMP1234', '--name', 'pwd-e2e'],
-      { ACP_API_URL: '', ACP_PRINCIPAL_CODE: '', ACP_TOKEN: '' },
+      { TSP_API_URL: '', TSP_PRINCIPAL_CODE: '', TSP_TOKEN: '' },
     );
     assert.equal(firstLogin.status, 0, `${firstLogin.out}\n${firstLogin.err}`);
     const loginData = JSON.parse(firstLogin.out).data;
@@ -197,7 +197,7 @@ test('agentctl auth login-password and auth passwd complete the initial password
 
     const reloginOld = await ctx.runCli(
       ['auth', 'login-password', '--api', ctx.apiUrl, '--account', 'cli.pwd', '--password', 'TEMP1234'],
-      { ACP_API_URL: '', ACP_PRINCIPAL_CODE: '', ACP_TOKEN: '' },
+      { TSP_API_URL: '', TSP_PRINCIPAL_CODE: '', TSP_TOKEN: '' },
     );
     assert.equal(reloginOld.status, 1);
 
@@ -213,7 +213,7 @@ test('agentctl auth login-password and auth passwd complete the initial password
     });
     const oneShotLogin = await ctx.runCli(
       ['auth', 'login-password', '--api', ctx.apiUrl, '--account', 'cli.pwd2', '--password', 'TEMPO234', '--new-password', 'FinalPass9!'],
-      { ACP_API_URL: '', ACP_PRINCIPAL_CODE: '', ACP_TOKEN: '' },
+      { TSP_API_URL: '', TSP_PRINCIPAL_CODE: '', TSP_TOKEN: '' },
     );
     assert.equal(oneShotLogin.status, 0, `${oneShotLogin.out}\n${oneShotLogin.err}`);
     const oneShotData = JSON.parse(oneShotLogin.out).data;

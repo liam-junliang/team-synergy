@@ -20,12 +20,12 @@ export function readApiConfig(): ApiConfig {
       if (raw && typeof raw === 'object') stored = raw;
     } catch { /* Legacy config is optional. */ }
   }
-  const apiUrl = (process.env.TSP_API_URL?.trim() || process.env.ACP_API_URL?.trim() || stored.api_url || '').replace(/\/+$/, '');
-  const overrideToken = process.env.TSP_DEVICE_TOKEN || process.env.TSP_TOKEN || process.env.ACP_DEVICE_TOKEN || process.env.ACP_TOKEN;
+  const apiUrl = (process.env.TSP_API_URL?.trim() || stored.api_url || '').replace(/\/+$/, '');
+  const overrideToken = process.env.TSP_DEVICE_TOKEN || process.env.TSP_TOKEN;
   const profileUrl = stored.api_url?.replace(/\/+$/, '');
-  if (!overrideToken && profileUrl && profileUrl !== apiUrl) throw new AgentdError('auth_profile_mismatch', '当前 API 地址与本机已登录的平台不同，请核对 TSP_API_URL（或 ACP_API_URL）');
+  if (!overrideToken && profileUrl && profileUrl !== apiUrl) throw new AgentdError('auth_profile_mismatch', '当前 API 地址与本机已登录的平台不同，请核对 TSP_API_URL');
   const deviceToken = overrideToken || (profileUrl === apiUrl ? stored.device_token : undefined);
-  if (!apiUrl || !deviceToken) throw new AgentdError('unauthorized', 'agentd 需要 tsp auth login 的设备凭据和 core-api 地址');
+  if (!apiUrl || !deviceToken) throw new AgentdError('unauthorized', 'tspd 需要 tsp auth login 的设备凭据和 core-api 地址');
   const localSession = !overrideToken && profile && profileUrl === apiUrl ? localDeviceSession(apiUrl, profile, directory) : undefined;
   if (stored.device_code && stored.api_url?.replace(/\/+$/, '') === apiUrl) {
     const stable = createHash('sha256').update(`${apiUrl}\ndevice:${stored.device_code}`).digest('hex');

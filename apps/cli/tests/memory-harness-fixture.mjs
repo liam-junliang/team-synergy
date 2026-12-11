@@ -51,7 +51,7 @@ export async function harnessFixture(t) {
   writeFileSync(path.join(member, 'auth.json'), JSON.stringify(auth));
   writeFileSync(path.join(cwd, '.agent', 'bound-project.yaml'), `project_code: P\napi_url: ${api}\nbound_at: fixture\n`);
   const runtime = path.join(root, 'runtime.mjs'); writeFileSync(runtime, "console.log('codex-cli 0.145.0');\n");
-  const env = { ...process.env, AGENTCTL_HOME: member, ACP_API_URL: api };
+  const env = { ...process.env, TSP_HOME: member, TSP_API_URL: api };
   async function run(args, input, extra = {}) {
     const child = spawn(process.execPath, [cli, 'memory', 'native', ...args], { cwd, env: { ...env, ...extra }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     children.add(child); const done = once(child, 'close'); let output = '', error = '';

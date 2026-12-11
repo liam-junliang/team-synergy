@@ -104,7 +104,7 @@ program.command('update')
 
 program.hook('preAction', async (rootProgram, command) => {
   if (rootProgram.opts<{ timing?: boolean }>().timing) enableCliTiming(true);
-  if (!['update', 'version', 'mcp', 'agentd', 'doctor'].includes(command.name())) await notifyCliUpdate();
+  if (!['update', 'version', 'mcp', 'tspd', 'doctor'].includes(command.name())) await notifyCliUpdate();
 });
 
 // ---- 全局配置：身份、数据库、仓库与工作区根 ----
@@ -143,9 +143,8 @@ function failResult(e: unknown): CliErrorResult {
 
 function requireApiClient() {
   if (!apiUrlConfigured()) {
-    throw new DomainError('api_required', '需要配置 TSP_API_URL（兼容 ACP_API_URL）或先执行 tsp auth login 生成本机 auth.json', {
+    throw new DomainError('api_required', '需要配置 TSP_API_URL 或先执行 tsp auth login 生成本机 auth.json', {
       env: 'TSP_API_URL',
-      legacy_env: 'ACP_API_URL',
       auth_file: authFilePath(),
     });
   }
@@ -159,9 +158,8 @@ function requireApiClient() {
 function requireAuthApiUrl(): string {
   const configured = configuredApiUrl() || readAuthConfig()?.api_url || '';
   if (!configured) {
-    throw new DomainError('api_required', '需要配置 TSP_API_URL（兼容 ACP_API_URL）或先执行 tsp auth login 生成本机 auth.json', {
+    throw new DomainError('api_required', '需要配置 TSP_API_URL 或先执行 tsp auth login 生成本机 auth.json', {
       env: 'TSP_API_URL',
-      legacy_env: 'ACP_API_URL',
       auth_file: authFilePath(),
     });
   }
@@ -928,20 +926,6 @@ task
         TSP_SKILLS_INDEX_PATH: outcome.skillsIndexPath,
         TSP_HANDOFF_DOCUMENT_PATHS: JSON.stringify(outcome.handoffDocumentPaths),
         ...(outcome.requirementDocumentPath ? { TSP_REQUIREMENT_DOCUMENT_PATH: outcome.requirementDocumentPath } : {}),
-        ACP_TASK_CODE: taskCode,
-        ACP_RUN_CODE: outcome.runCode,
-        ACP_PROJECT_CODE: outcome.projectCode,
-        ACP_WORKSPACE_ROOT: outcome.workspaceRoot,
-        ACP_BRIEF_PATH: outcome.packPath,
-        ACP_PROJECT_DOCUMENT_PATH: outcome.projectDocumentPath,
-        ACP_REQUIREMENTS_INDEX_PATH: outcome.requirementsIndexPath,
-        ACP_DESIGN_INDEX_PATH: outcome.designIndexPath,
-        ACP_DESIGN_PROTOTYPE_PATHS: JSON.stringify(outcome.designPrototypePaths),
-        ACP_DESIGN_NOTES_PATHS: JSON.stringify(outcome.designNotesPaths),
-        ACP_HANDOFF_INDEX_PATH: outcome.handoffIndexPath,
-        ACP_SKILLS_INDEX_PATH: outcome.skillsIndexPath,
-        ACP_HANDOFF_DOCUMENT_PATHS: JSON.stringify(outcome.handoffDocumentPaths),
-        ...(outcome.requirementDocumentPath ? { ACP_REQUIREMENT_DOCUMENT_PATH: outcome.requirementDocumentPath } : {}),
       };
       // 执行器（codex / 脚本 / 任意命令）在 Run 工作区内运行
       const child = spawn(opts.command, {
@@ -997,7 +981,7 @@ task
 
 task
   .command('status')
-  .description('查看任务状态与派生视图（ACP_API_URL 时读服务端）')
+  .description('查看任务状态与派生视图（TSP_API_URL 时读服务端）')
   .argument('<task_code>')
   .action(async (taskId: string) => {
     try {
@@ -1859,7 +1843,7 @@ user
 // ---- whoami：当前会话身份（Agent 在 Run 会话中确认自己是谁） ----
 program
   .command('whoami')
-  .description('当前会话身份（TSP_PRINCIPAL_CODE / TSP_API_URL，兼容 ACP_*）')
+  .description('当前会话身份（TSP_PRINCIPAL_CODE / TSP_API_URL）')
   .action(() => {
     printResult({
       ok: true,

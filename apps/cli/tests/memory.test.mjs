@@ -117,7 +117,7 @@ async function fixture(t, readBrief, readSources, readDocument) {
   bindProject();
   async function run(args, input = '') {
     const child = spawn(process.execPath, [cli, 'memory', ...args], {
-      cwd, env: { ...process.env, ACP_API_URL: api, AGENTCTL_HOME: account, CODEX_HOME: codex }, windowsHide: true,
+      cwd, env: { ...process.env, TSP_API_URL: api, TSP_HOME: account, CODEX_HOME: codex }, windowsHide: true,
     });
     const exit = once(child, 'close');
     let out = '', err = '';
@@ -132,7 +132,7 @@ async function fixture(t, readBrief, readSources, readDocument) {
   const sync = () => run(['sync', '--session', session]);
   const hook = (overrides = {}) => run(['hook'], JSON.stringify({ hook_event_name: 'Stop', session_id: session, cwd, transcript_path: transcript, ...overrides }));
   const startMcp = (env = {}) => spawn(process.execPath, [cli, 'memory', 'mcp'], {
-    cwd, env: { ...process.env, ACP_API_URL: api, AGENTCTL_HOME: account, CODEX_HOME: codex, ...env }, windowsHide: true,
+    cwd, env: { ...process.env, TSP_API_URL: api, TSP_HOME: account, CODEX_HOME: codex, ...env }, windowsHide: true,
   });
   return { session, run, startMcp, bind, capture, sync, hook, bindProject, transcript, posts, queuePosts, jobs, jobReads, queries, briefs, sourceReads, auth, authFile, bindingReads: () => bindingReads, changeHead: () => { head = 'other-member'; } };
 }

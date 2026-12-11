@@ -35,7 +35,7 @@ flowchart LR
     API --> DB[("PostgreSQL")]
   end
   subgraph Local["Local execution (per member)"]
-    CLI["tsp CLI"] --> Agentd["agentd"]
+    CLI["tsp CLI"] --> Tspd["tspd"]
     Agentd --> Agent["Coding agent"]
     CLI --> Worktree["Run workspace"]
   end
@@ -51,7 +51,7 @@ The control plane owns project facts; the local execution plane owns files and p
 | Application / Domain | Task state machine, run bindings, ownership, evidence gates, versioned documents |
 | Persistence | Drizzle schema and ordered PostgreSQL migrations |
 | CLI | `tsp`: device login, task claim/submit, documents, workspace and repository operations |
-| agentd | Local run-session supervisor |
+| tspd | Local run-session supervisor |
 | Integrations | Git worktree, workspace metadata, handover snapshots |
 
 Design rules:
@@ -69,7 +69,7 @@ Design rules:
 | `apps/core-api` | Control-plane HTTP API and the single source of project state |
 | `apps/web` | Web workspace for projects, requirements, plan, design, tasks, testing, defects, and handovers |
 | `apps/cli` | `tsp` command-line client |
-| `apps/agentd` | Local run-session supervisor |
+| `apps/tspd` | Local run-session supervisor |
 | `packages/contracts` | Shared types, status enums, and validation contracts |
 | `packages/domain` | Task state machine, run bindings, and domain rules |
 | `packages/application` | Use cases, permissions, transactions, and audit |

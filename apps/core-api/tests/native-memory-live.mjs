@@ -46,9 +46,9 @@ async function withDatabase(run) {
 }
 
 export async function invoke(member, args, input = '') {
-  const env = { ...process.env, AGENTCTL_HOME: member.home, CODEX_HOME: member.codexHome };
+  const env = { ...process.env, TSP_HOME: member.home, CODEX_HOME: member.codexHome };
   delete env.TSP_TEST_DATABASE_URL;
-  delete env.ACP_API_URL;
+  delete env.TSP_API_URL;
   delete env.TSP_EVAL_GATEWAY_TOKEN;
   delete env.DEEPSEEK_API_KEY;
   const proc = spawn(process.execPath, [cliFile, ...args], {
@@ -145,7 +145,7 @@ async function withCodex(member, work, options = {}) {
     '[analytics]', 'enabled = false',
     '[mcp_servers.tsp_memory]', 'command = ' + quote(process.execPath),
     'args = [' + (options.mcpArgs ?? [cliFile,'memory','mcp']).map(quote).join(', ') + ']', 'cwd = ' + quote(member.cwd),
-    '[mcp_servers.tsp_memory.env]', 'AGENTCTL_HOME = ' + quote(member.home),
+    '[mcp_servers.tsp_memory.env]', 'TSP_HOME = ' + quote(member.home),
   ].join('\n'));
   const host = spawn(process.env.TSP_PROBE_CODEX, ['app-server', '--stdio'], {
     cwd: member.cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
@@ -481,7 +481,7 @@ async function run() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.env.ACP_ALLOW_LEGACY_IDENTITY = '0';
+  process.env.TSP_ALLOW_LEGACY_IDENTITY = '0';
   process.env.TSP_MEMORY_ENABLED = '1';
   await run();
 }

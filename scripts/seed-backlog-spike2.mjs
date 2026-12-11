@@ -1,18 +1,18 @@
 // 把本项目剩余开发工作批量录入平台（dogfooding：看板反映真实 backlog）。
-// 用法：node scripts/seed-backlog-spike2.mjs（需 core-api 运行在 ACP_API_URL）
+// 用法：node scripts/seed-backlog-spike2.mjs（需 core-api 运行在 TSP_API_URL）
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(here, '../apps/cli/dist/index.js');
-const apiUrl = process.env.ACP_API_URL ?? 'http://127.0.0.1:8080';
-const projectCode = process.env.ACP_PROJECT_CODE;
-if (!projectCode) throw new Error('请设置 ACP_PROJECT_CODE（公开项目编码）');
+const apiUrl = process.env.TSP_API_URL ?? 'http://127.0.0.1:8080';
+const projectCode = process.env.TSP_PROJECT_CODE;
+if (!projectCode) throw new Error('请设置 TSP_PROJECT_CODE（公开项目编码）');
 
 function run(args) {
   const r = spawnSync(process.execPath, [cli, ...args], {
-    env: { ...process.env, ACP_API_URL: apiUrl },
+    env: { ...process.env, TSP_API_URL: apiUrl },
     encoding: 'utf8',
   });
   const parsed = JSON.parse(r.stdout.trim());
@@ -36,8 +36,8 @@ function createTask(t, featureCode) {
 const spike2FeatureCode = createFeature('Spike 2: Agent Client Protocol');
 
 const spike2 = [
-  { taskId: 'TASK-201', title: 'agentd：Run 生命周期内 Session 创建与恢复（Codex 优先）', profile: 'builder',
-    acceptance: [{ id: 'AC-1', text: 'agentd 能创建/恢复 Codex Session 并绑定 Run' }, { id: 'AC-2', text: 'Session 状态与 Run 事实同步落库' }] },
+  { taskId: 'TASK-201', title: 'tspd：Run 生命周期内 Session 创建与恢复（Codex 优先）', profile: 'builder',
+    acceptance: [{ id: 'AC-1', text: 'tspd 能创建/恢复 Codex Session 并绑定 Run' }, { id: 'AC-2', text: 'Session 状态与 Run 事实同步落库' }] },
   { taskId: 'TASK-202', title: '三 Harness 验证：Codex / Claude Code / OpenCode 的 Session 创建与恢复', profile: 'builder',
     acceptance: [{ id: 'AC-1', text: '三种 Agent 至少各跑通一次 session 创建/恢复' }, { id: 'AC-2', text: '差异与适配点记录回流 docs' }] },
   { taskId: 'TASK-203', title: '流式事件、权限请求、取消与异常退出的协议验证', profile: 'builder',

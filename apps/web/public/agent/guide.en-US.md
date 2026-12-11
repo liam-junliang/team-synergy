@@ -23,7 +23,7 @@ search_tools  {"projectCode":"PROJECT_CODE","module":"tasks","query":"draft"}
 
 ### Connect with the local CLI
 
-Choose Local CLI on the Agent connection page for local worktrees, device-bound runs, or explicit session capture. After installing and authorizing `tsp`, run `tsp doctor` to inspect the executable path, environment variables, credentials, and API connectivity latency in one step. Add global `--timing` (or set `TSP_TIMING=1`) to print per-stage timing diagnostics to `stderr`. Environment variables use `TSP_*` as the primary naming (`TSP_API_URL`, `TSP_HOME`, `TSP_WORKSPACES_DIR`) while remaining backward-compatible with legacy `ACP_*` and `AGENTCTL_HOME`. Use `tsp tools list` to inspect lookup schemas, and pass JSON through `--input` and the target project through `--project`.
+Choose Local CLI on the Agent connection page for local worktrees, device-bound runs, or explicit session capture. After installing and authorizing `tsp`, run `tsp doctor` to inspect the executable path, environment variables, credentials, and API connectivity latency in one step. Add global `--timing` (or set `TSP_TIMING=1`) to print per-stage timing diagnostics to `stderr`. Environment variables use `TSP_*` exclusively (`TSP_API_URL`, `TSP_HOME`, `TSP_WORKSPACES_DIR`, with credentials stored under `~/.team-synergy` by default). Use `tsp tools list` to inspect lookup schemas, and pass JSON through `--input` and the target project through `--project`.
 
 ```bash
 tsp doctor
@@ -218,7 +218,7 @@ tsp task attach TASK_CODE --profile builder --workspace .
 
 ### Work in this run's worktree
 
-Claim from a private working directory. Set `TSP_WORKSPACES_DIR` (backward-compatible with `ACP_WORKSPACES_DIR`) to choose a workspace root. Keep the returned `run_code` and `pack`. Enter `TSP_WORKSPACES_DIR/RUN_CODE/repo`, or `.worktrees/RUN_CODE/repo` under the claim directory if unset (when using `task attach`, continue directly in the attached workspace). Read the run brief and work within the authorized scope. Follow the project's Git rules for branches and commits.
+Claim from a private working directory. Set `TSP_WORKSPACES_DIR` to choose a workspace root. Keep the returned `run_code` and `pack`. Enter `TSP_WORKSPACES_DIR/RUN_CODE/repo`, or `.worktrees/RUN_CODE/repo` under the claim directory if unset (when using `task attach`, continue directly in the attached workspace). Read the run brief and work within the authorized scope. Follow the project's Git rules for branches and commits.
 
 ### Prepare the branch and PR under project rules
 

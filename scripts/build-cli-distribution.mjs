@@ -40,7 +40,7 @@ async function* tarEntries(directory, prefix = '') {
     }
     const text = (value, at, length) => header.write(value, at, length, 'utf8');
     const octal = (value, at, length) => text(value.toString(8).padStart(length - 1, '0') + '\0', at, length);
-    text(name, 0, 100); octal(entry.isDirectory() || ['runtime/node', 'tsp', 'agentd'].includes(relative) ? 0o755 : 0o644, 100, 8);
+    text(name, 0, 100); octal(entry.isDirectory() || ['runtime/node', 'tsp', 'tspd'].includes(relative) ? 0o755 : 0o644, 100, 8);
     octal(0, 108, 8); octal(0, 116, 8); octal(bytes.length, 124, 12); octal(0, 136, 12);
     header.fill(32, 148, 156); text(entry.isDirectory() ? '5' : '0', 156, 1); text('ustar\0', 257, 6); text('00', 263, 2); text(namePrefix, 345, 155);
     const checksum = header.reduce((sum, byte) => sum + byte, 0); text(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 8);
@@ -80,7 +80,7 @@ async function copyDependencies(packageDirectory) {
 }
 
 try {
-  const workspacePackages = ['apps/cli', 'apps/agentd', 'packages/contracts', 'packages/domain', 'packages/integrations'];
+  const workspacePackages = ['apps/cli', 'apps/tspd', 'packages/contracts', 'packages/domain', 'packages/integrations'];
   for (const relative of workspacePackages) {
     const source = path.join(root, relative); const destination = path.join(payload, relative);
     await copyTree(path.join(source, 'dist'), path.join(destination, 'dist'), (name) => !name.endsWith('.map'));
@@ -116,7 +116,7 @@ try {
     await fs.copyFile(path.join(nodeRoot, 'LICENSE'), path.join(payload, 'runtime/LICENSE'));
   }
   if (platform !== 'win32') await fs.chmod(path.join(payload, 'runtime/node'), 0o755);
-  for (const [command, app] of [['tsp', 'cli'], ['agentd', 'agentd']]) {
+  for (const [command, app] of [['tsp', 'cli'], ['tspd', 'tspd']]) {
     await fs.writeFile(path.join(payload, `${command}.cmd`), `@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0apps\\${app}\\dist\\index.js" %*\r\n`);
     await fs.writeFile(path.join(payload, `${command}.ps1`), command === 'tsp'
       ? [
@@ -147,8 +147,8 @@ try {
     await fs.writeFile(path.join(payload, command), `#!/bin/sh\nTSP_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$TSP_ROOT/runtime/node" "$TSP_ROOT/apps/${app}/dist/index.js" "$@"\n`, { mode: 0o755 });
   }
   const version = JSON.parse(await fs.readFile(path.join(root, 'apps/cli/package.json'), 'utf8')).version;
-  const agentdVersion = JSON.parse(await fs.readFile(path.join(root, 'apps/agentd/package.json'), 'utf8')).version;
-  if (version !== agentdVersion || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('tsp and agentd must have the same release version');
+  const tspdVersion = JSON.parse(await fs.readFile(path.join(root, 'apps/tspd/package.json'), 'utf8')).version;
+  if (version !== tspdVersion || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('tsp and tspd must have the same release version');
   const revision = option('--source-revision', process.env.GITHUB_SHA);
   if (revision && !/^[a-f0-9]{40}$/.test(revision)) throw new Error('Provide the exact 40-character source revision');
   if (revision !== undefined) {

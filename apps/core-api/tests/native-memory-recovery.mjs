@@ -25,7 +25,7 @@ const readAudit=async file=>{try{return (await readFile(file,'utf8')).trim().spl
 const memoryRows=turn=>turn.audit.filter(row=>row.kind==='memory').flatMap(row=>row.rows);
 
 async function preflight(member,args) {
-  const env={...process.env,AGENTCTL_HOME:member.home};
+  const env={...process.env,TSP_HOME:member.home};
   for(const key of ['TSP_EVAL_GATEWAY_TOKEN','DEEPSEEK_API_KEY','TSP_TEST_DATABASE_URL','TSP_MEMORY_SESSION'])delete env[key];
   const child=spawn(process.execPath,args,{cwd:member.cwd,env,windowsHide:true,stdio:['pipe','pipe','ignore']});
   const done=once(child,'close'),lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();

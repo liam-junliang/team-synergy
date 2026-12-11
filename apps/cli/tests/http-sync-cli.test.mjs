@@ -77,7 +77,7 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
       'workspace', 'init', project.code,
       '--dir', projectWorkspaceDir,
       '--name', 'Builder 项目工作空间',
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     const initialized = JSON.parse(workspaceInit.out);
     assert.equal(initialized.ok, true, workspaceInit.out);
     assert.equal(initialized.data.binding.project_code, project.code);
@@ -85,7 +85,7 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     assert.equal(existsSync(path.join(projectWorkspaceDir, '.git')), true);
     assert.match(readFileSync(path.join(projectWorkspaceDir, '.gitignore'), 'utf8'), /^\/code\/$/m);
 
-    const repositoryList = await ctx.runCli(['repository', 'list'], { ACP_PRINCIPAL_CODE: builder.code }, { cwd: projectWorkspaceDir });
+    const repositoryList = await ctx.runCli(['repository', 'list'], { TSP_PRINCIPAL_CODE: builder.code }, { cwd: projectWorkspaceDir });
     assert.deepEqual(JSON.parse(repositoryList.out).data.map((item) => ({ code: item.repository_code, status: item.checkout_status })), [
       { code: projectRepository.code, status: 'not_checked_out' },
     ]);
@@ -94,21 +94,21 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     assert.equal(addRemote.status, 0, addRemote.stderr);
     const attachedRepository = await ctx.runCli([
       'repository', 'attach', projectRepository.code, '--dir', localCheckout,
-    ], { ACP_PRINCIPAL_CODE: builder.code }, { cwd: projectWorkspaceDir });
+    ], { TSP_PRINCIPAL_CODE: builder.code }, { cwd: projectWorkspaceDir });
     assert.equal(JSON.parse(attachedRepository.out).ok, true, attachedRepository.out);
-    const repositoryStatus = await ctx.runCli(['repository', 'status'], { ACP_PRINCIPAL_CODE: builder.code }, { cwd: projectWorkspaceDir });
+    const repositoryStatus = await ctx.runCli(['repository', 'status'], { TSP_PRINCIPAL_CODE: builder.code }, { cwd: projectWorkspaceDir });
     assert.deepEqual(JSON.parse(repositoryStatus.out).data.map((item) => ({ code: item.repository_code, status: item.checkout_status, dirty: item.dirty })), [
       { code: projectRepository.code, status: 'ready', dirty: false },
     ]);
 
-    const whoami = await ctx.runCli(['whoami'], { ACP_PRINCIPAL_CODE: builder.code });
+    const whoami = await ctx.runCli(['whoami'], { TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(whoami.out).data.sync_mode, 'http');
 
     const attached = await ctx.runCli([
       'task', 'attach', externalTask.code,
       '--profile', 'builder',
       '--workspace', repoDir,
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     const attachedData = JSON.parse(attached.out);
     assert.equal(attachedData.ok, true, attached.out);
     assert.equal(attachedData.data.execution_mode, 'external_shared');
@@ -119,16 +119,16 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     assert.match(attachedBrief, /当前共享工作目录/);
     assert.doesNotMatch(attachedBrief, /Run 工作区的 `repo\//);
 
-    const list = await ctx.runCli(['task', 'list'], { ACP_PRINCIPAL_CODE: builder.code });
+    const list = await ctx.runCli(['task', 'list'], { TSP_PRINCIPAL_CODE: builder.code });
     const listed = JSON.parse(list.out);
     assert.equal(listed.ok, true, list.out);
     assert.equal(listed.data.some((item) => item.task_code === task.code), true);
     assert.equal(listed.data.some((item) => item.task_code === externalTask.code), true);
 
-    const status = await ctx.runCli(['task', 'status', task.code], { ACP_PRINCIPAL_CODE: builder.code });
+    const status = await ctx.runCli(['task', 'status', task.code], { TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(status.out).data.base_snapshot, 1);
 
-    const claim = await ctx.runCli(['task', 'claim', task.code, '--profile', 'builder', '--repo', repoDir], { ACP_PRINCIPAL_CODE: builder.code });
+    const claim = await ctx.runCli(['task', 'claim', task.code, '--profile', 'builder', '--repo', repoDir], { TSP_PRINCIPAL_CODE: builder.code });
     const claimed = JSON.parse(claim.out);
     assert.equal(claimed.ok, true, claim.out);
     assert.equal(claimed.data.status, 'running');
@@ -137,7 +137,7 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     const brief = readFileSync(path.join(workspaceRoot, '.agent', 'project-state', 'brief.md'), 'utf8');
     assert.ok(brief.includes('AC-1'));
 
-    const runningStatus = await ctx.runCli(['task', 'status', task.code], { ACP_PRINCIPAL_CODE: builder.code });
+    const runningStatus = await ctx.runCli(['task', 'status', task.code], { TSP_PRINCIPAL_CODE: builder.code });
     const status2 = JSON.parse(runningStatus.out);
     assert.equal(status2.data.status, 'running');
     assert.equal(status2.data.base_snapshot, 2);
@@ -152,7 +152,7 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
       '--evidence-result', 'pass',
       '--acceptance-refs', 'AC-1',
       '--evidence-command', 'node --test',
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(submit.out).data.status, 'submitted');
 
     const hijack = await ctx.runCli([
@@ -164,15 +164,15 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
       '--evidence-type', 'self_test',
       '--evidence-result', 'pass',
       '--acceptance-refs', 'AC-1',
-    ], { ACP_PRINCIPAL_CODE: owner.code });
+    ], { TSP_PRINCIPAL_CODE: owner.code });
     assert.equal(JSON.parse(hijack.out).ok, false);
 
-    const history = await ctx.runCli(['task', 'history', task.code], { ACP_PRINCIPAL_CODE: owner.code });
+    const history = await ctx.runCli(['task', 'history', task.code], { TSP_PRINCIPAL_CODE: owner.code });
     const actions = JSON.parse(history.out).data.map((event) => event.action);
     assert.ok(actions.includes('task.claimed'));
     assert.ok(actions.includes('task.submitted'));
 
-    const requirementCreate = await ctx.runCli(['requirement', 'create', '--feature', feature.code, '--title', 'CLI 需求', '--body', '由 agentctl 创建'], { ACP_PRINCIPAL_CODE: builder.code });
+    const requirementCreate = await ctx.runCli(['requirement', 'create', '--feature', feature.code, '--title', 'CLI 需求', '--body', '由 agentctl 创建'], { TSP_PRINCIPAL_CODE: builder.code });
     const requirementCode = JSON.parse(requirementCreate.out).data.requirement_code;
     assert.match(requirementCode, /^[0-9A-HJKMNP-TV-Z]{20}$/);
 
@@ -180,13 +180,13 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     await ctx.db.update(schema.tasks).set({ requirement_id: null }).where(eq(schema.tasks.id, task.id));
     await ctx.db.update(schema.tasks).set({ requirement_id: requirementRow.id }).where(eq(schema.tasks.id, task.id));
 
-    const requirementList = await ctx.runCli(['requirement', 'list', '--project', project.code], { ACP_PRINCIPAL_CODE: builder.code });
+    const requirementList = await ctx.runCli(['requirement', 'list', '--project', project.code], { TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(requirementList.out).data.some((item) => item.requirement_code === requirementCode), true);
 
-    const requirementSearch = await ctx.runCli(['requirement', 'search', 'CLI', '--project', project.code], { ACP_PRINCIPAL_CODE: builder.code });
+    const requirementSearch = await ctx.runCli(['requirement', 'search', 'CLI', '--project', project.code], { TSP_PRINCIPAL_CODE: builder.code });
     assert.deepEqual(JSON.parse(requirementSearch.out).data.map((item) => item.requirement_code), [requirementCode]);
 
-    const requirementShow = await ctx.runCli(['requirement', 'show', requirementCode], { ACP_PRINCIPAL_CODE: builder.code });
+    const requirementShow = await ctx.runCli(['requirement', 'show', requirementCode], { TSP_PRINCIPAL_CODE: builder.code });
     assert.deepEqual(JSON.parse(requirementShow.out).data.tasks.map((item) => item.task_code), [task.code]);
 
     const designFile = path.join(ctx.tmp, 'design-prototype.html');
@@ -198,18 +198,18 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
       '--title', 'CLI 交互原型', '--summary', 'Agent 上传的 HTML 原型',
       '--file', designFile, '--notes-file', designNotesFile,
       '--requirements', requirementCode, '--status', 'ready',
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     const designCreated = JSON.parse(designCreate.out);
     assert.equal(designCreated.ok, true, designCreate.out);
     const prototypeCode = designCreated.data.prototype_code;
     assert.match(prototypeCode, /^[0-9A-HJKMNP-TV-Z]{20}$/);
 
-    const designList = await ctx.runCli(['design', 'list', '--project', project.code, '--query', 'CLI'], { ACP_PRINCIPAL_CODE: builder.code });
+    const designList = await ctx.runCli(['design', 'list', '--project', project.code, '--query', 'CLI'], { TSP_PRINCIPAL_CODE: builder.code });
     assert.deepEqual(JSON.parse(designList.out).data.map((item) => item.prototype_code), [prototypeCode]);
 
     const exportPath = path.join(ctx.tmp, 'exported-prototype.html');
     const notesExportPath = path.join(ctx.tmp, 'exported-prototype.md');
-    const designShow = await ctx.runCli(['design', 'show', prototypeCode, '--output', exportPath, '--notes-output', notesExportPath], { ACP_PRINCIPAL_CODE: builder.code });
+    const designShow = await ctx.runCli(['design', 'show', prototypeCode, '--output', exportPath, '--notes-output', notesExportPath], { TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(designShow.out).data.exported_path, exportPath);
     assert.equal(JSON.parse(designShow.out).data.notes_exported_path, notesExportPath);
     assert.match(readFileSync(exportPath, 'utf8'), /原型 v1/);
@@ -219,7 +219,7 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     writeFileSync(designNotesFile, '# 数据逻辑\n\n- 从任务接口读取当前状态。', 'utf8');
     const designRevise = await ctx.runCli([
       'design', 'revise', prototypeCode, '--file', designFile, '--notes-file', designNotesFile, '--change', '补齐开发前主路径',
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(designRevise.out).data.current_revision, 2, designRevise.out);
 
     const [designTask] = await ctx.db.insert(schema.tasks).values({
@@ -239,7 +239,7 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     }).returning();
     const designClaim = await ctx.runCli([
       'task', 'claim', designTask.code, '--profile', 'builder', '--repo', repoDir,
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     const designClaimed = JSON.parse(designClaim.out);
     assert.equal(designClaimed.ok, true, designClaim.out);
     assert.ok(existsSync(designClaimed.data.design_index));
@@ -253,7 +253,7 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     const urlCreate = await ctx.runCli([
       'design', 'create', '--project', project.code, '--title', '外部设计链接',
       '--url', 'https://example.com/design?frame=one', '--requirements', requirementCode,
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     const urlCreated = JSON.parse(urlCreate.out);
     assert.equal(urlCreated.ok, true, urlCreate.out);
     assert.equal(urlCreated.data.content_kind, 'url');
@@ -263,7 +263,7 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     writeFileSync(originalFile, originalBytes);
     const fileRevision = await ctx.runCli([
       'design', 'revise', urlCreated.data.prototype_code, '--attachment', originalFile, '--change', '保存原始设计文件',
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     const fileRevised = JSON.parse(fileRevision.out);
     assert.equal(fileRevised.ok, true, fileRevision.out);
     assert.equal(fileRevised.data.content_kind, 'file');
@@ -271,25 +271,25 @@ test('HTTP 同步模式：agentctl 经 core-api 完成状态同步与 requiremen
     assert.equal('file_content_base64' in fileRevised.data, false);
     const fileMetadataRevision = await ctx.runCli([
       'design', 'revise', urlCreated.data.prototype_code, '--title', '设计源文件', '--change', '仅更新名称',
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(fileMetadataRevision.out).data.file_sha256, fileRevised.data.file_sha256, fileMetadataRevision.out);
     const originalDownload = path.join(ctx.tmp, 'original-design-revision.fig');
     const download = await ctx.runCli([
       'design', 'download', urlCreated.data.prototype_code, '--revision', '2', '--out', originalDownload,
-    ], { ACP_PRINCIPAL_CODE: builder.code });
+    ], { TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(download.out).ok, true, download.out);
     assert.deepEqual(readFileSync(originalDownload), originalBytes);
 
-    const memberUpdate = await ctx.runCli(['requirement', 'update', requirementCode, '--title', '成员更新', '--body', '不应写入'], { ACP_PRINCIPAL_CODE: builder.code });
+    const memberUpdate = await ctx.runCli(['requirement', 'update', requirementCode, '--title', '成员更新', '--body', '不应写入'], { TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(memberUpdate.out).error.code, 'requirement_forbidden');
 
-    const ownerUpdate = await ctx.runCli(['requirement', 'update', requirementCode, '--title', 'Owner 更新', '--body', '更新后的正文'], { ACP_PRINCIPAL_CODE: owner.code });
+    const ownerUpdate = await ctx.runCli(['requirement', 'update', requirementCode, '--title', 'Owner 更新', '--body', '更新后的正文'], { TSP_PRINCIPAL_CODE: owner.code });
     const updated = JSON.parse(ownerUpdate.out);
     assert.equal(updated.ok, true, ownerUpdate.out);
     assert.equal(updated.data.title, 'Owner 更新');
     assert.equal(updated.data.body, '更新后的正文');
 
-    const down = await ctx.runCli(['task', 'list'], { ACP_API_URL: 'http://127.0.0.1:1', ACP_PRINCIPAL_CODE: builder.code });
+    const down = await ctx.runCli(['task', 'list'], { TSP_API_URL: 'http://127.0.0.1:1', TSP_PRINCIPAL_CODE: builder.code });
     assert.equal(JSON.parse(down.out).error.code, 'api_unreachable');
   } finally {
     await ctx.cleanup();

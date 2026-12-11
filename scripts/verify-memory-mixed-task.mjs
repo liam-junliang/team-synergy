@@ -97,7 +97,7 @@ async function testDevice(q, actor, now) {
 
 function startMcp({ root, account, address, project, needs }) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(Path|PathExt|SystemRoot|ComSpec|Temp|Tmp)$/iu.test(key)));
-  Object.assign(env, { AGENTCTL_HOME: account, ACP_API_URL: address, CODEX_HOME: path.join(root, 'codex'), XDG_CONFIG_HOME: path.join(root, 'config') });
+  Object.assign(env, { TSP_HOME: account, TSP_API_URL: address, CODEX_HOME: path.join(root, 'codex'), XDG_CONFIG_HOME: path.join(root, 'config') });
   const child = spawn(process.execPath, [cli, 'mcp', '--project', project, '--lock-project', '--require-memory-turn',
     '--memory-task-id', 'accepted-single-question', ...(needs.length ? ['--memory-task-needs', needs.join(',')] : [])],
     { cwd: root, env, windowsHide: true });

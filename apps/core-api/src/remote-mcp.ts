@@ -27,7 +27,7 @@ export function configuredRemoteMcpUrl(env: NodeJS.ProcessEnv = process.env): st
   const value = env.TSP_REMOTE_MCP_URL?.trim();
   if (!value) return;
   const resource = new URL(value);
-  const production = env.NODE_ENV === 'production' || env.ACP_ENV === 'production';
+  const production = env.NODE_ENV === 'production' || env.TSP_ENV === 'production';
   const localHttp = !production && resource.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(resource.hostname);
   if ((resource.protocol !== 'https:' && !localHttp) || resource.username || resource.password ||
       resource.search || resource.hash || resource.pathname !== '/api/mcp' ||

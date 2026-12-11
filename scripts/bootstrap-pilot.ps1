@@ -8,7 +8,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
   throw 'bootstrap-pilot.ps1 requires PowerShell 7+ (pwsh). PS 5.x cannot pass JSON args reliably.'
 }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$env:ACP_API_URL = if ($env:ACP_API_URL) { $env:ACP_API_URL } else { 'http://127.0.0.1:8080' }
+$env:TSP_API_URL = if ($env:TSP_API_URL) { $env:TSP_API_URL } else { 'http://127.0.0.1:8080' }
 
 function Invoke-AgentCtl {
   param([string[]]$CmdArgs)
@@ -25,8 +25,8 @@ $projectCode = $project.data.project_code
 Invoke-AgentCtl @('project', 'bind', $projectCode) | Out-Null
 
 Write-Host '== 1. optional member =='
-if ($env:ACP_PILOT_MEMBER_CODE) {
-  Invoke-AgentCtl @('team', 'add', $teamCode, $env:ACP_PILOT_MEMBER_CODE, '--role', 'member') | Out-Null
+if ($env:TSP_PILOT_MEMBER_CODE) {
+  Invoke-AgentCtl @('team', 'add', $teamCode, $env:TSP_PILOT_MEMBER_CODE, '--role', 'member') | Out-Null
 }
 
 Write-Host '== 2. feature =='
@@ -49,4 +49,4 @@ Invoke-AgentCtl @('task', 'create', '--feature', $featureCode, '--title', 'tsp r
 Write-Host '== 4. board =='
 Invoke-AgentCtl @('task', 'list') | ConvertTo-Json -Depth 8
 
-Write-Host "== done. api: $env:ACP_API_URL =="
+Write-Host "== done. api: $env:TSP_API_URL =="

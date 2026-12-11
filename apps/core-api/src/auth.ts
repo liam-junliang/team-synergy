@@ -154,13 +154,13 @@ export function registerAuthMiddleware(app: FastifyInstance, db: Db, connectorRo
 /**
  * Legacy 身份过渡通道（docs/23）：无 Bearer 凭据时允许 x-principal-code 声明身份。
  * 该通道不做凭据验证，仅限本机开发/测试使用；默认关闭，需显式开启：
- *   - 显式设置 ACP_ALLOW_LEGACY_IDENTITY=1 开启；
- *   - 未设置时仅在 NODE_ENV !== 'production' 且 ACP_ENV !== 'production' 的开发/测试环境放行。
+ *   - 显式设置 TSP_ALLOW_LEGACY_IDENTITY=1 开启；
+ *   - 未设置时仅在 NODE_ENV !== 'production' 且 TSP_ENV !== 'production' 的开发/测试环境放行。
  */
 export function allowLegacyIdentity(env: NodeJS.ProcessEnv = process.env): boolean {
-  const flag = env.ACP_ALLOW_LEGACY_IDENTITY;
+  const flag = env.TSP_ALLOW_LEGACY_IDENTITY;
   if (flag !== undefined && flag.length > 0) return flag === '1' || flag.toLowerCase() === 'true';
-  return env.NODE_ENV !== 'production' && env.ACP_ENV !== 'production';
+  return env.NODE_ENV !== 'production' && env.TSP_ENV !== 'production';
 }
 
 /** Route helper: only the authenticated middleware identity can act. */

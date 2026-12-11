@@ -33,8 +33,8 @@ async function start(options: StartOptions, previous?: Session): Promise<Session
   if (launchKind === 'default' && !existsSync(promptPath)) throw new AgentdError('prompt_not_found', `Prompt 文件不存在：${promptPath}`);
   const command = options.agentCommand ?? (launchKind === 'custom' ? previous?.agent_command : 'codex exec -');
   if (!command) throw new AgentdError('session_command_missing', '缺少 Agent 启动命令');
-  const suppliedToken = (options.leaseToken?.trim() || process.env.TSP_RUN_LEASE_TOKEN?.trim() || process.env.ACP_RUN_LEASE_TOKEN?.trim()) || undefined;
-  const rawEpoch = options.executionEpoch ?? ((process.env.TSP_EXECUTION_EPOCH?.trim() || process.env.ACP_EXECUTION_EPOCH?.trim()) || context.execution_epoch);
+  const suppliedToken = (options.leaseToken?.trim() || process.env.TSP_RUN_LEASE_TOKEN?.trim()) || undefined;
+  const rawEpoch = options.executionEpoch ?? (process.env.TSP_EXECUTION_EPOCH?.trim() || context.execution_epoch);
   const epoch = Number(rawEpoch);
   let lease: Lease;
   if (suppliedToken) lease = await apiRequest<Lease>(config, 'POST', `/runs/${context.run_code}/lease/renew`, { lease_token: suppliedToken, execution_epoch: epoch });
@@ -51,10 +51,9 @@ async function start(options: StartOptions, previous?: Session): Promise<Session
   writeJournal(file, journal);
   const child = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'supervisor.js'), file], {
     cwd: repoPath,
-    env: { ...process.env, TSP_HOME: config.authDirectory, AGENTCTL_HOME: config.authDirectory, TSP_API_URL: config.apiUrl, ACP_API_URL: config.apiUrl,
+    env: { ...process.env, TSP_HOME: config.authDirectory, TSP_API_URL: config.apiUrl,
       TSP_DEVICE_TOKEN: currentSessionCode ? undefined : config.deviceToken,
-      ACP_DEVICE_TOKEN: currentSessionCode ? undefined : config.deviceToken,
-      ACP_DEVICE_SESSION_CODE: currentSessionCode, TSP_DATABASE_URL: undefined },
+      TSP_DEVICE_SESSION_CODE: currentSessionCode, TSP_DATABASE_URL: undefined },
     detached: true, windowsHide: true, stdio: 'ignore',
   });
   journal.processId = child.pid ?? null; journal.session.process_id = child.pid ?? null; writeJournal(file, journal);
@@ -97,8 +96,8 @@ async function stop(options: { session?: string; run?: string }) {
   return { run_code: options.run ?? targets[0]?.journal.runCode, sessions: targets.map(({ journal }) => journal.session), local_stopped: true };
 }
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version as string;
-const program = new Command().name('agentd').description('通过设备鉴权 HTTP 管理本机 Agent Session').version(version).exitOverride();
-function launchOptions(command: Command): Command { return command.requiredOption('--run <run_code>', 'Run 编码').option('--prompt <file>', '本机 Prompt 文件').option('--agent-command <cmd>', '自定义本机 Agent 命令').option('--workspace <path>', '本机 Workspace 路径').option('--lease-token <token>', '执行租约，建议使用 ACP_RUN_LEASE_TOKEN').option('--execution-epoch <epoch>', '执行代数').option('--start-key <key>', '幂等启动 key'); }
+const program = new Command().name('tspd').description('通过设备鉴权 HTTP 管理本机 Agent Session').version(version).exitOverride();
+function launchOptions(command: Command): Command { return command.requiredOption('--run <run_code>', 'Run 编码').option('--prompt <file>', '本机 Prompt 文件').option('--agent-command <cmd>', '自定义本机 Agent 命令').option('--workspace <path>', '本机 Workspace 路径').option('--lease-token <token>', '执行租约，建议使用 TSP_RUN_LEASE_TOKEN').option('--execution-epoch <epoch>', '执行代数').option('--start-key <key>', '幂等启动 key'); }
 launchOptions(program.command('start')).action(async options => { try { print(await start(options)); } catch (error) { failure(error); } });
 launchOptions(program.command('resume')).action(async (options: StartOptions) => {
   try {

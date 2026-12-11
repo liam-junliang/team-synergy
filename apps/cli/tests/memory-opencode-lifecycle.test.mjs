@@ -6,7 +6,7 @@ import {test} from 'node:test';
 import plugin,{createMemoryOpencodeLifecycle} from '../dist/memory-opencode-lifecycle.js';
 
 const config=()=>({hostSessionId:'ses_native',memorySession:'member-memory',cwd:process.cwd(),memberHome:tmpdir(),cliPath:path.join(process.cwd(),'apps/cli/dist/index.js')});
-const native=base=>({mcp:{tsp_memory:{type:'local',environment:{TSP_MEMORY_SESSION:base.memorySession,AGENTCTL_HOME:base.memberHome}}}});
+const native=base=>({mcp:{tsp_memory:{type:'local',environment:{TSP_MEMORY_SESSION:base.memorySession,TSP_HOME:base.memberHome}}}});
 const tool=(sessionID='ses_native',name='tsp_memory_read_memory_brief')=>({sessionID,tool:name,callID:'call-native'});
 const compacted=(sessionID='ses_native')=>({event:{type:'session.compacted',properties:{sessionID}}});
 
@@ -79,7 +79,7 @@ test('native plugin validates workspace and invokes fixed CLI argv without forwa
   const originalNodePath=process.execPath;
   try {
     process.env.TSP_EVAL_GATEWAY_TOKEN='synthetic-secret-not-for-cli';
-    writeFileSync(cliPath,"import fs from 'node:fs';fs.writeFileSync("+JSON.stringify(log)+",JSON.stringify({args:process.argv.slice(2),home:process.env.AGENTCTL_HOME,key:process.env.TSP_EVAL_GATEWAY_TOKEN??null}));console.log(JSON.stringify({ok:true}));");
+    writeFileSync(cliPath,"import fs from 'node:fs';fs.writeFileSync("+JSON.stringify(log)+",JSON.stringify({args:process.argv.slice(2),home:process.env.TSP_HOME,key:process.env.TSP_EVAL_GATEWAY_TOKEN??null}));console.log(JSON.stringify({ok:true}));");
     const base={...config(),cliPath,memberHome:directory,nodePath:originalNodePath};
     const hooks=await plugin.server({directory:process.cwd()},base);
     await hooks.config(native(base));

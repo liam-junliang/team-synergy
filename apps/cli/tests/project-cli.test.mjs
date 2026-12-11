@@ -27,7 +27,7 @@ const cliEntry = path.resolve(here, '../dist/index.js');
 test('project bind/current：写入当前目录并可从子目录向上识别', () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'acp-project-bind-'));
   try {
-    const env = { ...process.env, ACP_API_URL: 'http://127.0.0.1:8080', ACP_PRINCIPAL_CODE: '00000000000000000009' };
+    const env = { ...process.env, TSP_API_URL: 'http://127.0.0.1:8080', TSP_PRINCIPAL_CODE: '00000000000000000009' };
     const bound = spawnSync(process.execPath, [cliEntry, 'project', 'bind', '00000000000000000001'], {
       cwd: directory, encoding: 'utf8', env,
     });
@@ -122,7 +122,7 @@ test('handoff upload：通过 HTTP 递归创建云端目录并上传 Markdown �
 
     const uploaded = await context.runCli(
       ['handoff', 'upload', source, '--project', project.code, '--kind', 'auto'],
-      { ACP_PRINCIPAL_CODE: user.code },
+      { TSP_PRINCIPAL_CODE: user.code },
     );
     assert.equal(uploaded.status, 0, uploaded.err || uploaded.out);
     const result = JSON.parse(uploaded.out);

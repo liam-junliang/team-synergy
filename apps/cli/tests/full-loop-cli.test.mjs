@@ -51,8 +51,8 @@ test('CLI 全链路：feature → task → assign → claim → submit → verif
     const fixture = await seedProjectMembers(ctx.db);
     const repoDir = ctx.makeRepo('full-loop-repo');
 
-    const envChen = { ACP_PRINCIPAL_CODE: fixture.chen.code };
-    const envWang = { ACP_PRINCIPAL_CODE: fixture.wang.code };
+    const envChen = { TSP_PRINCIPAL_CODE: fixture.chen.code };
+    const envWang = { TSP_PRINCIPAL_CODE: fixture.wang.code };
 
     const moduleResult = await ctx.runCli([
       'module', 'create', '--project', fixture.project.code, '--name', '交付',

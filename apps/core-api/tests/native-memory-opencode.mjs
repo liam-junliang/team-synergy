@@ -60,7 +60,7 @@ export async function runCase({ member, prompt, system, mcpArgs, dir }) {
       models:{[alias]:{id:model,name:model,tool_call:true,limit:{context:16384,output:provider.gateway ? 2048 : 768}}},
     } },
     mcp: { tsp_memory: {type:'local',command:[process.execPath,...mcpArgs],
-      environment:{AGENTCTL_HOME:member.home,TSP_EVAL_GATEWAY_TOKEN:'',OPENCODE_CONFIG_CONTENT:''},timeout:15000} },
+      environment:{TSP_HOME:member.home,TSP_EVAL_GATEWAY_TOKEN:'',OPENCODE_CONFIG_CONTENT:''},timeout:15000} },
   });
   const options = {cwd:member.cwd,env,timeout:180000,maxBuffer:1024*1024,windowsHide:true,encoding:'utf8'};
   try {

@@ -33,31 +33,6 @@ importers:
         specifier: ^8.68.0
         version: 8.68.0(eslint@9.39.5(jiti@2.7.0))(typescript@5.9.3)
 
-  apps/agentd:
-    dependencies:
-      '@team-synergy/contracts':
-        specifier: workspace:*
-        version: link:../../packages/contracts
-      commander:
-        specifier: ^14.0.2
-        version: 14.0.3
-    devDependencies:
-      '@team-synergy/persistence':
-        specifier: workspace:*
-        version: link:../../packages/persistence
-      '@types/node':
-        specifier: ^22.17.0
-        version: 22.20.1
-      drizzle-orm:
-        specifier: ^0.44.7
-        version: 0.44.7(@opentelemetry/api@1.10.0)(@types/pg@8.21.0)(pg@8.23.0)
-      pg:
-        specifier: ^8.16.3
-        version: 8.23.0
-      typescript:
-        specifier: ^5.9.3
-        version: 5.9.3
-
   apps/cli:
     dependencies:
       '@team-synergy/contracts':
@@ -152,6 +127,31 @@ importers:
       tsx:
         specifier: ^4.20.6
         version: 4.23.12
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+
+  apps/tspd:
+    dependencies:
+      '@team-synergy/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      commander:
+        specifier: ^14.0.2
+        version: 14.0.3
+    devDependencies:
+      '@team-synergy/persistence':
+        specifier: workspace:*
+        version: link:../../packages/persistence
+      '@types/node':
+        specifier: ^22.17.0
+        version: 22.20.1
+      drizzle-orm:
+        specifier: ^0.44.7
+        version: 0.44.7(@opentelemetry/api@1.10.0)(@types/pg@8.21.0)(pg@8.23.0)
+      pg:
+        specifier: ^8.16.3
+        version: 8.23.0
       typescript:
         specifier: ^5.9.3
         version: 5.9.3

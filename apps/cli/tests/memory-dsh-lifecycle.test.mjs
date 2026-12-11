@@ -66,7 +66,7 @@ test('production bridge invokes a fixed node argv with explicit member home and 
   const previous=process.env.DEEPSEEK_API_KEY;
   try {
     process.env.DEEPSEEK_API_KEY='synthetic-key-must-not-propagate';
-    writeFileSync(file,"import fs from 'node:fs';fs.writeFileSync("+JSON.stringify(log)+",JSON.stringify({args:process.argv.slice(2),home:process.env.AGENTCTL_HOME,keyPresent:!!process.env.DEEPSEEK_API_KEY}));console.log(JSON.stringify({ok:true,data:{epoch:2}}));");
+    writeFileSync(file,"import fs from 'node:fs';fs.writeFileSync("+JSON.stringify(log)+",JSON.stringify({args:process.argv.slice(2),home:process.env.TSP_HOME,keyPresent:!!process.env.DEEPSEEK_API_KEY}));console.log(JSON.stringify({ok:true,data:{epoch:2}}));");
     const lifecycle=createMemoryDshLifecycle({...config(),cliPath:file,memberHome:dir});
     lifecycle.created({agent:{session:own},source:'resume'});
     assert.deepEqual(JSON.parse(readFileSync(log,'utf8')),{args:['memory','context','reset','--session','member-memory','--reason','resume'],home:dir,keyPresent:false});

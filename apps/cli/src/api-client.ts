@@ -1,6 +1,6 @@
 /**
  * agentctl HTTP 同步客户端（TASK-111，docs/15 局域网共享 MVP）：
- * ACP_API_URL 设置时，任务状态一律通过 core-api HTTP 同步（服务端是状态真相源）；
+ * TSP_API_URL 设置时，任务状态一律通过 core-api HTTP 同步（服务端是状态真相源）；
  * 本地 git 操作（worktree 创建）仍在 CLI 侧完成。
  * 输出与本地模式相同 envelope：{ ok, data } / { ok: false, error }。
  */
@@ -52,7 +52,7 @@ export function createApiClient(opts: ApiClientOptions) {
   const profile = !opts.skipAuth && !opts.principalCode && !overrideToken ? storedAuth : null;
   const session = profile && storedApi === baseUrl ? localDeviceSession(baseUrl, profile) : undefined;
   async function resolveDeviceToken() {
-    if (profile && !session) throw new DeviceSessionError('auth_profile_mismatch', '当前 API 地址与本机已登录的平台不同，请核对 TSP_API_URL（或 ACP_API_URL）');
+    if (profile && !session) throw new DeviceSessionError('auth_profile_mismatch', '当前 API 地址与本机已登录的平台不同，请核对 TSP_API_URL');
     return session ? session.token() : overrideToken;
   }
 
@@ -571,7 +571,7 @@ export function createApiClient(opts: ApiClientOptions) {
 }
 
 export function apiUrlConfigured(): boolean {
-  // 已配置 TSP_API_URL / ACP_API_URL 或本机存在登录凭据（auth.json）时，命令走 core-api 同步通道
+  // 已配置 TSP_API_URL 或本机存在登录凭据（auth.json）时，命令走 core-api 同步通道
   const configuredUrl = configuredApiUrl() || readAuthConfig()?.api_url.trim() || '';
   return configuredUrl.length > 0;
 }

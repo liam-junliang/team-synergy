@@ -28,7 +28,7 @@ test('CLI reports defect facts and mixed evidence over HTTP, downloads exact byt
     users[name] = token;
   }
   async function cli(name, args, expectedStatus = 0) {
-    const result = await context.runCli(['defect', ...args], { ACP_DEVICE_TOKEN: users[name] }, { cwd: context.tmp });
+    const result = await context.runCli(['defect', ...args], { TSP_DEVICE_TOKEN: users[name] }, { cwd: context.tmp });
     assert.equal(result.status, expectedStatus, result.err || result.out);
     const envelope = JSON.parse(result.out);
     assert.equal(envelope.ok, expectedStatus === 0, result.out);

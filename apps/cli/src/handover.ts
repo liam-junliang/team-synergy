@@ -82,7 +82,7 @@ function renderContinuationPack(code: string, context: DownloadedContext, summar
 function client() {
   const bound = identifyBoundProject(process.cwd());
   const baseUrl = configuredApiUrl() || readAuthConfig()?.api_url || bound?.binding.api_url;
-  if (!baseUrl) throw new DomainError('api_required', '请先登录或绑定项目并设置 TSP_API_URL（或 ACP_API_URL）');
+  if (!baseUrl) throw new DomainError('api_required', '请先登录或绑定项目并设置 TSP_API_URL');
   return createApiClient({ baseUrl });
 }
 async function mutate<T>(code: string, operation: string, body: unknown = {}, method: 'POST' | 'PUT' = 'POST', route?: string): Promise<T> {
@@ -96,11 +96,11 @@ async function mutate<T>(code: string, operation: string, body: unknown = {}, me
   return unwrap(await client().request<T>(method, route ?? `/handovers/${encodeURIComponent(code)}/${operation}`, state.requests?.[slot] ?? body, { 'Idempotency-Key': state.keys[slot] }));
 }
 async function detail(code: string): Promise<Detail> { return unwrap(await client().request<Detail>('GET', `/handovers/${encodeURIComponent(code)}`)); }
-function agentd(args: string[], environment: NodeJS.ProcessEnv = {}) {
-  const entry = fileURLToPath(new URL('../../agentd/dist/index.js', import.meta.url));
+function tspd(args: string[], environment: NodeJS.ProcessEnv = {}) {
+  const entry = fileURLToPath(new URL('../../tspd/dist/index.js', import.meta.url));
   const result = spawnSync(process.execPath, [entry, ...args], { encoding: 'utf8', env: { ...process.env, ...environment }, maxBuffer: 1024 * 1024 });
   let envelope: ApiResult<unknown>;
-  try { envelope = JSON.parse(result.stdout) as ApiResult<unknown>; } catch { throw new DomainError('handover_agentd_failed', 'agentd 未返回有效结果', { stderr: result.stderr?.trim() }); }
+  try { envelope = JSON.parse(result.stdout) as ApiResult<unknown>; } catch { throw new DomainError('handover_tspd_failed', 'tspd 未返回有效结果', { stderr: result.stderr?.trim() }); }
   return unwrap(envelope);
 }
 function repository(options: { repo: string; repository?: string; remote: string }) {
@@ -120,7 +120,7 @@ export function registerHandoverCommands(program: Command, task: Command): void 
   const handover = task.command('handover').description('固定上下文与代码，交给另一位成员在其电脑上继续');
   handover.command('prepare <task_code>').requiredOption('--target <user_code>').requiredOption('--run <source_run_code>').requiredOption('--summary <file>', '已审阅的结构化摘要 JSON')
     .option('--repo <path>', '源仓库根目录', '.').option('--repository <code>').option('--remote <name>', 'Git 远端', 'origin').option('--paths <files...>', '明确选择仓库内文件；默认选取安全的变更文件')
-    .option('--agent-stopped', '明确确认外部 Agent 已停止').option('--managed-agent', '通过本机 agentd 停止托管 Agent')
+    .option('--agent-stopped', '明确确认外部 Agent 已停止').option('--managed-agent', '通过本机 tspd 停止托管 Agent')
     .action(execute(async (taskCode: string, options: { target: string; run: string; summary: string; repo: string; repository?: string; remote: string; paths?: string[]; agentStopped?: boolean; managedAgent?: boolean }) => {
       if (!options.agentStopped && !options.managedAgent) throw new DomainError('source_stop_required', '停止外部 Agent 后传 --agent-stopped，或传 --managed-agent 停止本机托管进程');
       const summary = HandoverSummarySchema.parse(JSON.parse(readFileSync(options.summary, 'utf8')));
@@ -144,7 +144,7 @@ export function registerHandoverCommands(program: Command, task: Command): void 
       const state = load(prepared.handover_code);
       Object.assign(state, { preparation_grant: prepared.preparation_grant, source_run_code: options.run }); save(prepared.handover_code, state);
       if (options.managedAgent) {
-        const stopped = agentd(['stop', '--run', options.run]) as { local_stopped?: boolean; sessions?: unknown[] };
+        const stopped = tspd(['stop', '--run', options.run]) as { local_stopped?: boolean; sessions?: unknown[] };
         if (!stopped.local_stopped || !stopped.sessions?.length) throw new DomainError('source_stop_unconfirmed', '本机没有该 Run 的托管停止记录；请人工核实外部 Agent 后使用 --agent-stopped');
       }
       await mutate(prepared.handover_code, 'source-stop-ack', { preparation_grant: prepared.preparation_grant, stopped: true, assurance: options.managedAgent ? 'managed_process' : 'manual_confirmation' });
@@ -196,7 +196,7 @@ export function registerHandoverCommands(program: Command, task: Command): void 
     state.credential_fingerprint = fingerprint;
     state.activated = activated; save(code, state);
     if (options.agentCommand) { state.keys['agent-start'] ??= randomUUID(); save(code, state); }
-    const started = options.agentCommand ? agentd(['start', '--run', activated.run_code, '--workspace', state.workspace_path, '--agent-command', options.agentCommand, '--prompt', briefPath, '--start-key', state.keys['agent-start'] ?? ''], { TSP_RUN_LEASE_TOKEN: activated.lease.lease_token, TSP_EXECUTION_EPOCH: String(activated.execution_epoch), ACP_RUN_LEASE_TOKEN: activated.lease.lease_token, ACP_EXECUTION_EPOCH: String(activated.execution_epoch) }) : undefined;
+    const started = options.agentCommand ? tspd(['start', '--run', activated.run_code, '--workspace', state.workspace_path, '--agent-command', options.agentCommand, '--prompt', briefPath, '--start-key', state.keys['agent-start'] ?? ''], { TSP_RUN_LEASE_TOKEN: activated.lease.lease_token, TSP_EXECUTION_EPOCH: String(activated.execution_epoch) }) : undefined;
     return { run_code: activated.run_code, workspace_code: activated.workspace_code, execution_epoch: activated.execution_epoch, workspace_path: state.workspace_path, context_path: contextPath, brief_path: briefPath, ...(started ? { session: started } : {}) };
   }));
   const context = program.command('context').description('读取固定版本共享上下文和版本漂移');

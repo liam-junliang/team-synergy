@@ -9,7 +9,7 @@ import { withNativeMemoryProject } from './native-memory-live.mjs';
 import { buildServer } from '../dist/server.js';
 import { loadMemoryEngines, projectNextMemory } from '../dist/memory-engines.js';
 
-process.env.ACP_ALLOW_LEGACY_IDENTITY = '0';
+process.env.TSP_ALLOW_LEGACY_IDENTITY = '0';
 process.env.TSP_MEMORY_ENABLED = '1';
 const output = new URL('../../../docs/experiments/memory-platform-rollout/management-live.json', import.meta.url);
 const hash = text => createHash('sha256').update(text).digest('hex');

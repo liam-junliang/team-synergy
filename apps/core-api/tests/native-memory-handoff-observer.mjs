@@ -38,7 +38,7 @@ function observeFetch(audit) {
 }
 
 async function relay(audit) {
-  const env = Object.fromEntries(['PATH','SystemRoot','AGENTCTL_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME']
+  const env = Object.fromEntries(['PATH','SystemRoot','TSP_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME']
     .filter(k => process.env[k]).map(k => [k,process.env[k]]));
   const child = spawn(process.execPath, ['--import',import.meta.url,cli,'memory','mcp'], {
     stdio:['pipe','pipe','ignore'],windowsHide:true,env:{...env,TSP_HANDOFF_HTTP_AUDIT:audit},

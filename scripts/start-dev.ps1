@@ -164,7 +164,7 @@ if (-not (Test-TcpPort -HostName $databaseHost -Port $databasePort)) {
 }
 
 $env:TSP_DATABASE_URL = $DatabaseUrl
-$env:ACP_CORE_API_URL = "http://127.0.0.1:$ApiPort"
+$env:TSP_CORE_API_URL = "http://127.0.0.1:$ApiPort"
 $env:NO_PROXY = '127.0.0.1,localhost'
 $env:no_proxy = '127.0.0.1,localhost'
 

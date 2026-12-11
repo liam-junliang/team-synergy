@@ -22,7 +22,7 @@ function runCli(args, env = {}, cwd) {
   return new Promise((resolve) => {
     const cleanEnv = { ...process.env };
     for (const key of Object.keys(cleanEnv)) {
-      if (key.startsWith('TSP_') || key.startsWith('ACP_') || key === 'AGENTCTL_HOME') delete cleanEnv[key];
+      if (key.startsWith('TSP_') || key.startsWith('ACP_') || key === 'TSP_HOME') delete cleanEnv[key];
     }
     const child = spawn(process.execPath, [CLI_ENTRY, ...args], {
       cwd,

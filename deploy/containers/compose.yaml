@@ -36,14 +36,14 @@ services:
       PORT: ${TSP_API_PORT:-8080}
       TSP_DB_PORT: ${TSP_DB_PORT:-15432}
       TSP_AUTO_MIGRATE: 'false'
-      ACP_ALLOW_LEGACY_IDENTITY: '0'
+      TSP_ALLOW_LEGACY_IDENTITY: '0'
       TSP_WEB_ORIGIN: ${TSP_WEB_ORIGIN:?Set the exact browser origin}
       TSP_MEMORY_ENABLED: ${TSP_MEMORY_ENABLED:-0}
       TSP_CODE_ANALYSIS_ENABLED: ${TSP_CODE_ANALYSIS_ENABLED:-0}
       TSP_SYSTEM_AGENT_ENABLED: ${TSP_SYSTEM_AGENT_ENABLED:-0}
       TSP_SYSTEM_AGENT_WORKSPACE_ROOT: /var/lib/team-synergy/system-agent
       TSP_CODE_ANALYSIS_ROOT: /var/lib/team-synergy/code-analysis
-      ACP_CLI_DIST_DIR: /opt/team-synergy/cli-distribution
+      TSP_CLI_DIST_DIR: /opt/team-synergy/cli-distribution
     secrets: [db-password]
     depends_on:
       db: {condition: service_healthy}

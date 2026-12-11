@@ -32,7 +32,7 @@ test('real tsp prepare/submit/preview/review/apply crosses HTTP with member/owne
   bindProject(workspace, project.code, context.apiUrl);
   writeFileSync(path.join(workspace, '.agent', 'repositories.local.yaml'), `repositories:\n  - repository_code: "${repository.code}"\n    path: ${JSON.stringify(source)}\n    remote_name: "origin"\n`);
   async function run(name, args) {
-    const result = await context.runCli(['intake', ...args], { ACP_DEVICE_TOKEN: users[name].token }, { cwd: workspace });
+    const result = await context.runCli(['intake', ...args], { TSP_DEVICE_TOKEN: users[name].token }, { cwd: workspace });
     return { ...result, ...JSON.parse(result.out || assert.fail(result.err)) };
   }
   function success(result) { assert.equal(result.status, 0, result.err || result.out); assert.equal(result.ok, true, result.out); return result.data; }

@@ -84,7 +84,7 @@ function planCodex(source: Stdio, root: string, home: string, runtime: string): 
   return { matches: prior !== undefined, apply() {
     const current = list();
     if (current !== undefined) { if (!expected(current)) conflict(); return; }
-    hostsRun(runtime, ['mcp', 'add', name, '--env', 'AGENTCTL_HOME=' + source.env.AGENTCTL_HOME,
+    hostsRun(runtime, ['mcp', 'add', name, '--env', 'TSP_HOME=' + source.env.TSP_HOME,
       '--', source.command, ...source.args], root, env);
     if (!expected(list())) throw new DomainError('agent_config_unverified', 'Codex 未读回本次配置，请核对宿主清单');
   } };
@@ -147,7 +147,7 @@ function planClaude(source: Stdio, root: string, runtime: string): Change {
   return { matches: prior !== undefined, apply() {
     const live = current();
     if (live !== undefined) { if (!fromEntry(live, source)) conflict(); return; }
-    hostsRun(runtime, ['mcp', 'add', '--env', 'AGENTCTL_HOME=' + source.env.AGENTCTL_HOME,
+    hostsRun(runtime, ['mcp', 'add', '--env', 'TSP_HOME=' + source.env.TSP_HOME,
       '--transport', 'stdio', '--scope', 'local', name, '--', source.command, ...source.args], root, process.env);
     if (!fromEntry(current(), source)) throw new DomainError('agent_config_unverified', 'Claude Code 未读回本次本地项目连接');
   } };
@@ -188,7 +188,7 @@ export async function connectAgent(options: Options) {
   const source: Stdio = { command: process.execPath, args: [fileURLToPath(new URL('./index.js', import.meta.url)),
     'mcp', '--project', projectCode, '--lock-project', ...(options.readOnly ? ['--read-only'] : []),
     ...(options.requireMemoryTurn ? ['--require-memory-turn'] : []),
-    ...experienceScopes.map(scope => `--allow-${scope}-experience-write`)], env: { AGENTCTL_HOME: memberHome } };
+    ...experienceScopes.map(scope => `--allow-${scope}-experience-write`)], env: { TSP_HOME: memberHome } };
   const runtime = harness !== 'opencode' || options.capture ? harnessRuntimePath(harness, options.runtime) : undefined;
   const home = path.resolve(options.hostHome ?? (harness === 'codex' ? process.env.CODEX_HOME ?? path.join(homedir(), '.codex')
     : harness === 'dsh' ? process.env.DSH_HOME ?? path.join(homedir(), '.dsh')

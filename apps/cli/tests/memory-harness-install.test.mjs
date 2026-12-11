@@ -194,7 +194,7 @@ test('Codex lifecycle sends an observed test through the local outbox and live A
       const app = await buildServer({ db, logger: false });
       try {
         const api = await app.listen({ host: '127.0.0.1', port: 0 });
-        f.env.ACP_API_URL = api;
+        f.env.TSP_API_URL = api;
         writeFileSync(path.join(f.member, 'auth.json'), JSON.stringify({ ...f.auth, api_url: api, user_code: owner.code, device_token: token }));
         writeFileSync(path.join(f.cwd, '.agent', 'bound-project.yaml'), `project_code: ${project.code}\napi_url: ${api}\nbound_at: fixture\n`);
         const request = async (route, payload, credential = token) => {
