@@ -4,7 +4,7 @@ import type { ProjectSummary } from './api';
 import { t, type Locale } from './i18n';
 import { handleMarkdownAnchorClick, MarkdownDocument } from './MarkdownDocument';
 import { useLocale } from './useLocale';
-import { agentWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { agentFleetWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 
 type GuideHeading = { id: string; title: string };
 type GuideChapter = GuideHeading & { sections: GuideHeading[] };
@@ -55,7 +55,7 @@ export function buildConciseAgentGuidePrompt(locale: Locale, projectCode?: strin
       '   - Item (partial update): `tsp requirement update REQ_CODE --body-file req.md`',
       '5. Independent verification:',
       '   - `tsp task claim TASK_CODE --profile verifier --repo "REVIEW_REPO_PATH"` -> `tsp task verify TASK_CODE ...`',
-      '   - Inspect memory & capture records under Agent integrations -> Memory (`/agent/memory`).',
+      '   - Inspect memory and capture records under Agent Center → Memory (`/agent/memory`).',
     ].join('\n');
   }
   return [
@@ -77,7 +77,7 @@ export function buildConciseAgentGuidePrompt(locale: Locale, projectCode?: strin
     '   - 条目（支持部分字段更新）：`tsp requirement update REQ_CODE --body-file req.md`',
     '5. 独立验收与记忆中心：',
     '   - 验收：`tsp task claim TASK_CODE --profile verifier --repo "REVIEW_REPO_PATH"` → `tsp task verify TASK_CODE ...`',
-    '   - 记忆查看与采集记录：平台顶部「Agent 集成 → 记忆」（`/agent/memory`）。',
+    '   - 记忆查看与采集记录：平台顶部「Agent 中心 → 记忆」（`/agent/memory`）。',
   ].join('\n');
 }
 
@@ -174,7 +174,7 @@ export function AgentUsageGuide({ route, project }: { route: WorkspaceRoute; pro
           </div>
           <div className="flex flex-wrap gap-2">
             {renderedGuide && <button type="button" className="ui-button ui-button-secondary" onClick={() => void copyConciseBrief()}>{t(copiedBrief ? '已复制精简指引' : '复制精简指引给 Agent')}</button>}
-            <a className="ui-button ui-button-secondary" href={agentWorkspacePath('connect', route)}>{t('查看接入方式')}</a>
+            <a className="ui-button ui-button-secondary" href={agentFleetWorkspacePath(route, { drawer: 'connect' })}>{t('查看接入方式')}</a>
             <a className="ui-button ui-button-primary" href={sourcePath} type="text/markdown">{t('读取 Markdown')}</a>
           </div>
         </header>

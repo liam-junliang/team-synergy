@@ -9,7 +9,7 @@ import { ExperienceWorkbench } from './ExperienceWorkbench';
 import { ProjectMemorySummary } from './ProjectMemoryPanel';
 import { getMemoryCenter, memoryCenterKey, type MemoryCenterView } from './memoryCenterApi';
 import { setExperienceRecall, type ProjectMemoryManagementView } from './memoryManagementApi';
-import { agentWorkspacePath, requirementWorkspacePath } from './workspaceRouting';
+import { agentFleetWorkspacePath, requirementWorkspacePath } from './workspaceRouting';
 import { registerWorkspaceNavigationGuard } from './workspaceNavigation';
 
 export type MemoryCenterTab = 'overview' | 'projects' | 'personal' | 'experiences' | 'processing';
@@ -105,6 +105,7 @@ export function MemoryCenterWorkbench({
   initialProject,
   initialTab,
   initialNodeKey,
+  personalProject,
   embeddedInAgent = false,
   onRouteChange,
 }: {
@@ -112,6 +113,7 @@ export function MemoryCenterWorkbench({
   initialProject?: string;
   initialTab?: MemoryCenterTab;
   initialNodeKey?: string;
+  personalProject?: string;
   embeddedInAgent?: boolean;
   onRouteChange?: (next: { projectCode?: string; tab?: MemoryCenterTab; nodeKey?: string }) => void;
 }) {
@@ -179,7 +181,7 @@ export function MemoryCenterWorkbench({
 
   const selectProject = value && <label className="flex flex-wrap items-center gap-3 text-sm text-slate-700"><span>{t('查看有权项目')}</span><select aria-label={t('查看有权项目')} disabled={privateBusy} value={project} onChange={event => handleSelectProject(event.target.value)} className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-2"><option value="">{t('选择项目')}</option>{value.projects.map(item => <option key={item.code} value={item.code}>{item.name}</option>)}</select></label>;
   return <main className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-6 lg:p-8"><div className={`mx-auto space-y-4 ${embeddedInAgent ? 'max-w-[1440px]' : 'max-w-6xl'}`}>
-    <header className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-xs font-semibold text-cyan-700">{t(embeddedInAgent ? 'AGENT 集成 · 记忆与知识图谱' : '个人与项目空间')}</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">{t('记忆中心')}</h1>
+    <header className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-xs font-semibold text-cyan-700">{t(embeddedInAgent ? 'Agent 中心 · 记忆与知识图谱' : '个人与项目空间')}</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">{t('记忆中心')}</h1>
       <p className="mt-1 text-sm leading-6 text-slate-500">{t('项目资料 Wiki 知识图谱与共享来源按项目权限可见，个人记忆树与采集事件仅本人可见。')}</p></div>
       <div className="flex gap-3"><button type="button" disabled={query.isFetching} onClick={() => { void query.refetch(); if (project) void detail.refetch(); }} className="ui-context-action">{t('刷新')}</button><a href="/account" className="ui-context-action">{t('个人设置')}</a></div></header>
     <MemoryCenterTabs selected={tab} onSelect={handleSelectTab} disabled={privateBusy} />
@@ -192,7 +194,7 @@ export function MemoryCenterWorkbench({
       </div>
       {personalMode === 'tree'
         ? <PersonalMemoryGraph ownerCode={ownerCode} onJumpToProjectNode={handleJumpToProjectNode} />
-        : <PersonalMemoryWorkbench ownerCode={ownerCode} initialProject={embeddedInAgent ? undefined : initialProject} embedded onBusyChange={setPrivateBusy} />}
+        : <PersonalMemoryWorkbench ownerCode={ownerCode} initialProject={embeddedInAgent ? personalProject : initialProject} embedded onBusyChange={setPrivateBusy} />}
     </div> : query.isPending ? <p role="status" className={card}>{t('正在读取记忆中心…')}</p> : query.error || !value ?
       <div role="alert" className={card}><p className="text-sm text-rose-800">{t('记忆中心暂时无法读取，请重试。')}</p><button className="ui-context-action mt-3" onClick={() => void query.refetch()}>{t('重试')}</button></div> :
       tab === 'overview' ? <MemoryCenterOverview value={value} onSelect={handleSelectTab} /> : tab === 'experiences' ? <div className="space-y-4">
@@ -237,7 +239,7 @@ export function MemoryCenterWorkbench({
               <p className="mt-2 text-xs leading-5 text-slate-600">{t(value.serviceEnabled ? '服务接收开关已开启，客户端是否安装、信任或启动仍未知。' : '服务接收开关未开启，已有记录仍可查阅。')}</p>
               <p className="mt-1 text-xs leading-5 text-slate-600">{t('在 Agent 接入查看本机诊断命令，再用终端返回的采集编号核对下方记录。')}</p>
             </div>
-            <a className="ui-context-action" href={`${agentWorkspacePath('connect')}?setup=capture`}>{t('查看本机接入与诊断')}</a>
+            <a className="ui-context-action" href={agentFleetWorkspacePath({ projectCode: project || undefined }, { drawer: 'connect', setup: 'capture' })}>{t('查看本机接入与诊断')}</a>
           </div>
         </section>
         <MemoryModelPanel value={value} />

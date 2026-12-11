@@ -1,3 +1,4 @@
+import type { CreateRegisteredAgentInput, RegisteredAgentSummary } from '../../../packages/contracts/src/agent-network';
 import { fetchEnvelope } from './api';
 
 export type McpRefreshFailureReason = 'idle_expired' | 'authorization_expired' | 'authorization_revoked' | 'access_lost' | 'scope_changed' | 'refresh_token_reused';
@@ -48,9 +49,14 @@ export interface McpAuthorizationRequest {
   requestedPersonalExperienceWrite?: boolean;
   requestedProjectExperienceWrite?: boolean;
   requestedPersonalPlugins?: boolean;
+  available_agents?: Array<Pick<RegisteredAgentSummary, 'agent_code' | 'display_name' | 'handle'> & Partial<Pick<RegisteredAgentSummary, 'revoked_at'>>>;
 }
 
-export type McpAuthorizationDecision = { decision: 'deny' } | (Omit<CreateMcpConnectionInput, 'name'> & { decision: 'allow' });
+type McpAgentBinding = { agent_code?: never; new_agent?: never }
+  | { agent_code: string; new_agent?: never }
+  | { agent_code?: never; new_agent: CreateRegisteredAgentInput };
+
+export type McpAuthorizationDecision = { decision: 'deny' } | (Omit<CreateMcpConnectionInput, 'name'> & { decision: 'allow' } & McpAgentBinding);
 
 function authorizationRequestPath(request: string): string {
   return `/mcp/oauth/requests/${encodeURIComponent(request)}`;

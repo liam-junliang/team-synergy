@@ -1,5 +1,4 @@
 export default {
-  'Agent 集成': 'Agent integrations',
   'Agent 接入': 'Agent connection',
   'Agent 接入方式': 'Agent connection methods',
   '日常查询和协作使用 HTTP Connector。需要本机工作树或会话采集时，选择本地接入。': 'Use the HTTP Connector for everyday lookups and collaboration. Choose local setup for worktrees or session capture.',

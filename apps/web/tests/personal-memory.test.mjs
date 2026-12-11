@@ -36,16 +36,17 @@ function renderWorkbench(owner, value, options = {}) {
   finally { client.clear(); }
 }
 
-test('personal memory has its own signed-in route and is not restricted to project or admin navigation', async () => {
+test('old account memory links resolve to Agent Center and retain the personal source filter', async () => {
   assert.equal(isWorkspacePath('/account/memory'), true);
   assert.equal(isWorkspacePath('/account/memory/extra'), false);
-  assert.deepEqual(parseWorkspacePath('/account/memory'), { view: 'personal-memory' });
-  assert.deepEqual(parseWorkspacePath('/account/memory?project=PROJECT-A'), { view: 'personal-memory', personalMemoryProject: 'PROJECT-A' });
-  assert.equal(personalMemoryWorkspacePath('项目/A'), '/account/memory?project=%E9%A1%B9%E7%9B%AE%2FA');
-  for (const admin of [false, true]) assert.equal(workspacePathAfterLogin('http://localhost/account/memory', admin), '/account/memory');
-  const app = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /view === 'personal-memory'[\s\S]*?<MemoryCenterWorkbench key=\{`\$\{session.code\}/);
-  assert.match(app, /ownerCode=\{session.code\}/);
+  assert.deepEqual(parseWorkspacePath('/account/memory'), { view: 'agent', agentTab: 'memory' });
+  assert.deepEqual(parseWorkspacePath('/account/memory?project=PROJECT-A'), {
+    view: 'agent', agentTab: 'memory', memoryView: 'personal', personalMemoryProject: 'PROJECT-A',
+  });
+  assert.equal(personalMemoryWorkspacePath('项目/A'), '/agent/memory?memory_view=personal&source_project=%E9%A1%B9%E7%9B%AE%2FA');
+  for (const admin of [false, true]) assert.equal(workspacePathAfterLogin('http://localhost/account/memory', admin), '/agent/memory');
+  const agent = await readFile(new URL('../src/AgentWorkspace.tsx', import.meta.url), 'utf8');
+  assert.match(agent, /<MemoryCenterWorkbench\s+key=\{user.code\}\s+ownerCode=\{user.code\}/);
 });
 
 test('details keep ownership and applicability distinct and expose source, revisions and cleanup truth', () => {

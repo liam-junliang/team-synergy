@@ -38,11 +38,11 @@ test('Agent routes survive direct loading, login and project switching without l
   for (const unsafe of ['//example.com', '/\\example.com', 'https://example.com', '/api/skills', '/agent/connect?return=/agent/skills', '/projects/Q/documents']) assert.equal(routing.safeAgentReturnPath(unsafe, 'P'), '/projects/P/overview');
 });
 
-test('Agent integration entry is visibly named and original navigation retains Testing before Defects', () => {
+test('Agent Center is visibly named and project navigation retains Testing before Defects', () => {
   const source = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(source, /aria-label=\{t\('Agent 集成'\)\}/);
+  assert.match(source, /aria-label=\{t\('Agent 中心'\)\}/);
   assert.match(source, /aria-current=\{view === 'agent' \? 'page' : undefined\}/);
-  assert.ok(source.indexOf("aria-label={t('Agent 集成')}") < source.indexOf('<ProjectSwitcher route='));
+  assert.ok(source.indexOf("aria-label={t('Agent 中心')}") < source.indexOf('<ProjectSwitcher route='));
   assert.doesNotMatch(source, />← \{t\(session\.is_system_admin/);
   assert.equal(routing.PROJECT_SECTIONS.at(-3), 'testing'); assert.equal(routing.PROJECT_SECTIONS.at(-2), 'defects'); assert.equal(routing.PROJECT_SECTIONS.at(-1), 'handovers');
 });
@@ -58,7 +58,7 @@ test('Connector consent resumes after login with a single opaque request identif
     assert.equal(routing.workspacePathAfterLogin(`https://app.example${validPath}&request=${request}`, isAdmin), consentPath);
   }
   assert.equal(routing.parseWorkspacePath(`${consentPath}?request=invalid`).mcpConsentRequest, undefined);
-  assert.equal(switching.projectSwitchPath(routing.parseWorkspacePath(validPath), 'Q'), '/agent/connect?project=Q');
+  assert.equal(switching.projectSwitchPath(routing.parseWorkspacePath(validPath), 'Q'), '/agent/fleet?project=Q&drawer=connect');
 });
 
 test('Connector authorization accepts only absolute HTTPS or loopback HTTP callback URLs', () => {
@@ -105,19 +105,21 @@ test('Connector consent authorizes the account with optional permissions and no 
   assert.match(html, /<button type="submit"(?![^>]*disabled=)[^>]*>确认授权/);
 });
 
-test('Agent usage guide sits between setup and skills and preserves the current return path', () => {
-  assert.deepEqual(routing.AGENT_WORKSPACE_TABS, ['connect', 'guide', 'skills', 'plugins', 'memory']);
-  const route = { view: 'agent', agentTab: 'guide', projectCode: 'P', teamCode: 'T', agentReturnPath: '/projects/P/understanding' };
-  const path = routing.agentWorkspacePath('guide', route);
+test('The Agent guide drawer retains its context when reached from a legacy URL', () => {
+  assert.deepEqual(routing.AGENT_WORKSPACE_TABS, ['collab', 'fleet', 'skills', 'plugins', 'memory']);
+  const route = { view: 'agent', agentTab: 'fleet', agentDrawer: 'guide', projectCode: 'P', teamCode: 'T', agentReturnPath: '/projects/P/understanding' };
+  const path = routing.agentFleetWorkspacePath(route, { drawer: 'guide' });
   assert.ok(routing.isWorkspacePath(path));
   assert.deepEqual(routing.parseWorkspacePath(path), route);
   assert.equal(routing.workspacePathAfterLogin(`http://localhost${path}`, false), path);
-  assert.deepEqual(routing.parseWorkspacePath(switching.projectSwitchPath(route, 'Q')), { view: 'agent', agentTab: 'guide', projectCode: 'Q' });
+  const legacyPath = path.replace('/agent/fleet', '/agent/guide').replace('&drawer=guide', '');
+  assert.equal(routing.workspacePathAfterLogin(`http://localhost${legacyPath}`, false), path);
+  assert.deepEqual(routing.parseWorkspacePath(switching.projectSwitchPath(route, 'Q')), { view: 'agent', agentTab: 'fleet', agentDrawer: 'guide', projectCode: 'Q' });
 });
 
 test('Agent usage guide links and renders the corresponding Markdown manual independently of project context', () => {
   const user = { code: 'U', username: 'member', display_name: 'Member' };
-  const route = { view: 'agent', agentTab: 'guide' };
+  const route = { view: 'agent', agentTab: 'fleet', agentDrawer: 'guide' };
   const noProject = render(agent.AgentWorkspace, { route, user });
   assert.match(noProject, /href="\/agent\/guide\.zh-CN\.md"[^>]*>读取 Markdown<\/a>/);
   assert.match(noProject, /正在读取使用指南/);

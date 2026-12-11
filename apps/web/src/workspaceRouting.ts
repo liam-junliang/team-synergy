@@ -1,13 +1,17 @@
+import type { A2ACollabScope } from '../../../packages/contracts/src/agent-network';
+
 export const PROJECT_SECTIONS = ['overview', 'documents', 'understanding', 'plan', 'requirements', 'design', 'board', 'testing', 'defects', 'handovers'] as const;
 export type ProjectSection = (typeof PROJECT_SECTIONS)[number];
-export type WorkspaceView = 'teams' | 'account' | 'personal-memory' | 'agent' | 'admin' | ProjectSection;
+export type WorkspaceView = 'teams' | 'account' | 'agent' | 'admin' | ProjectSection;
 export type AdminSection = 'teams' | 'users' | 'settings' | 'plugins';
 export type PluginWorkspaceView = 'market' | 'my' | 'project';
 export type AgentMemoryView = 'overview' | 'projects' | 'personal' | 'experiences' | 'processing';
 export type ProjectWorkspaceTab = 'overview' | 'structure' | 'architecture' | 'intake';
-export const AGENT_WORKSPACE_TABS = ['connect', 'guide', 'skills', 'plugins', 'memory'] as const;
+export const AGENT_WORKSPACE_TABS = ['collab', 'fleet', 'skills', 'plugins', 'memory'] as const;
 export const MCP_CONSENT_PATH = '/agent/connect/authorize';
 type AgentWorkspaceTab = (typeof AGENT_WORKSPACE_TABS)[number];
+type AgentWorkspaceContext = { projectCode?: string; teamCode?: string; agentReturnPath?: string };
+type AgentDrawer = 'connect' | 'guide';
 
 function isAgentWorkspaceTab(tab: string | undefined): tab is AgentWorkspaceTab {
   return AGENT_WORKSPACE_TABS.some(section => section === tab);
@@ -27,6 +31,11 @@ export interface WorkspaceRoute {
   testingCode?: string;
   testingRevision?: string;
   agentTab?: AgentWorkspaceTab | 'authorize' | 'mcp-consent';
+  agentDrawer?: AgentDrawer;
+  agentSetup?: 'capture';
+  agentCollabScope?: A2ACollabScope;
+  agentThreadCode?: string;
+  agentCollabSearch?: string;
   authorizationCode?: string;
   mcpConsentRequest?: string;
   teamCode?: string;
@@ -47,7 +56,7 @@ export interface WorkspaceRoute {
 }
 
 export function parseWorkspacePath(pathname: string): WorkspaceRoute {
-  const [path, query = ''] = pathname.split('#', 1)[0].split('?');
+  const [path, query = ''] = (migratedAgentWorkspacePath(pathname) ?? pathname).split('#', 1)[0].split('?');
   const parts = (path ?? '').split('/').filter(Boolean);
   if (parts[0] === 'admin') {
     return { view: 'admin', adminTab: parts[1] === 'settings' || parts[1] === 'users' || parts[1] === 'plugins' ? parts[1] : 'teams' };
@@ -68,6 +77,22 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
     const returnPath = params.get('return');
     const route: WorkspaceRoute = { view: 'agent', agentTab: parts[1], ...(projectCode ? { projectCode } : {}), ...(teamCode ? { teamCode } : {}),
       ...(returnPath && safeAgentReturnPath(returnPath, projectCode) === returnPath ? { agentReturnPath: returnPath } : {}) };
+    if (route.agentTab === 'collab') {
+      const scope = params.get('scope');
+      if (scope === 'all' || scope === 'pending' || scope === 'public' || scope === 'private') route.agentCollabScope = scope;
+      const task = params.get('task');
+      const thread = params.get('thread');
+      const search = params.get('q');
+      if (task) route.taskCode = task;
+      if (thread) route.agentThreadCode = thread;
+      if (search) route.agentCollabSearch = search;
+    }
+    if (route.agentTab === 'fleet') {
+      const drawer = params.get('drawer');
+      if (params.get('setup') === 'capture') route.agentSetup = 'capture';
+      if (drawer === 'connect' || drawer === 'guide') route.agentDrawer = drawer;
+      else if (route.agentSetup) route.agentDrawer = 'connect';
+    }
     if (route.agentTab === 'plugins') {
       const view = params.get('view');
       if (view === 'market' || view === 'my' || view === 'project') route.pluginView = view;
@@ -91,6 +116,8 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
       }
       const node = params.get('node');
       if (node && /^[A-Za-z0-9:_-]{3,80}$/u.test(node)) route.memoryNode = node;
+      const sourceProject = params.get('source_project');
+      if (route.memoryView === 'personal' && sourceProject) route.personalMemoryProject = sourceProject;
     }
     return route;
   }
@@ -159,10 +186,6 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
     }
     return route;
   }
-  if (parts[0] === 'account' && parts[1] === 'memory' && parts.length === 2) {
-    const project = new URLSearchParams(query).get('project') || undefined;
-    return { view: 'personal-memory', ...(project ? { personalMemoryProject: project } : {}) };
-  }
   if (parts[0] === 'account') return { view: 'account' };
   return { view: 'teams' };
 }
@@ -176,7 +199,7 @@ export function taskWorkspacePath(projectCode: string, taskCode: string): string
 }
 
 export function personalMemoryWorkspacePath(projectCode?: string): string {
-  return `/account/memory${projectCode ? `?${new URLSearchParams({ project: projectCode })}` : ''}`;
+  return agentMemoryWorkspacePath({}, { view: 'personal', sourceProject: projectCode });
 }
 
 export function codeUnderstandingPath(projectCode: string, selection: { repository?: string; run?: string; node?: string; view?: string } = {}): string {
@@ -193,12 +216,30 @@ export function safeAgentReturnPath(path?: string | null, projectCode?: string):
   return projectCode ? projectWorkspacePath(projectCode) : '/teams';
 }
 
-export function agentWorkspacePath(tab: AgentWorkspaceTab = 'connect', context: { projectCode?: string; teamCode?: string; agentReturnPath?: string } = {}): string {
+export function agentWorkspacePath(tab: AgentWorkspaceTab = 'collab', context: AgentWorkspaceContext = {}): string {
   const params = new URLSearchParams();
   if (context.projectCode) params.set('project', context.projectCode);
   if (context.teamCode) params.set('team', context.teamCode);
   if (context.agentReturnPath) params.set('return', safeAgentReturnPath(context.agentReturnPath, context.projectCode));
   return `/agent/${tab}${params.size ? `?${params}` : ''}`;
+}
+
+export function agentCollabWorkspacePath(context: AgentWorkspaceContext = {}, selection: {
+  taskCode?: string; threadCode?: string; scope?: A2ACollabScope; q?: string;
+} = {}): string {
+  const url = new URL(agentWorkspacePath('collab', context), 'https://workspace.invalid');
+  if (selection.taskCode) url.searchParams.set('task', selection.taskCode);
+  if (selection.threadCode) url.searchParams.set('thread', selection.threadCode);
+  if (selection.scope) url.searchParams.set('scope', selection.scope);
+  if (selection.q) url.searchParams.set('q', selection.q);
+  return url.pathname + url.search;
+}
+
+export function agentFleetWorkspacePath(context: AgentWorkspaceContext = {}, selection: { drawer?: AgentDrawer; setup?: 'capture' } = {}): string {
+  const url = new URL(agentWorkspacePath('fleet', context), 'https://workspace.invalid');
+  if (selection.drawer) url.searchParams.set('drawer', selection.drawer);
+  if (selection.setup) url.searchParams.set('setup', selection.setup);
+  return url.pathname + url.search;
 }
 
 export function pluginWorkspacePath(
@@ -216,12 +257,13 @@ export function pluginWorkspacePath(
 
 export function agentMemoryWorkspacePath(
   context: { projectCode?: string; teamCode?: string; agentReturnPath?: string } = {},
-  selection: { view?: AgentMemoryView; node?: string } = {},
+  selection: { view?: AgentMemoryView; node?: string; sourceProject?: string } = {},
 ): string {
   const url = agentWorkspacePath('memory', context);
   const values = new URLSearchParams();
   if (selection.view) values.set('memory_view', selection.view);
   if (selection.node) values.set('node', selection.node);
+  if (selection.view === 'personal' && selection.sourceProject) values.set('source_project', selection.sourceProject);
   return values.size ? url + (url.includes('?') ? '&' : '?') + values.toString() : url;
 }
 
@@ -259,6 +301,27 @@ export function migratedProjectStructurePath(path: string): string | null {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
+export function migratedAgentWorkspacePath(path: string): string | null {
+  if (!/^\/(?:agent(?:\/(?:connect|guide))?|account\/memory)\/?(?:[?#]|$)/.test(path)) return null;
+  const url = new URL(path, 'https://workspace.invalid');
+  const pathname = url.pathname.replace(/\/$/, '');
+  if (pathname === '/agent') url.pathname = '/agent/collab';
+  else if (pathname === '/account/memory') {
+    url.pathname = '/agent/memory';
+    const sourceProject = url.searchParams.get('project');
+    if (sourceProject) {
+      url.searchParams.delete('project');
+      url.searchParams.set('source_project', sourceProject);
+      if (!url.searchParams.has('memory_view') && !url.searchParams.has('view')) url.searchParams.set('memory_view', 'personal');
+    }
+  }
+  else {
+    url.pathname = '/agent/fleet';
+    url.searchParams.set('drawer', pathname === '/agent/connect' ? 'connect' : 'guide');
+  }
+  return url.pathname + url.search + url.hash;
+}
+
 export function projectDocumentWorkspacePath(projectCode: string, documentCode: string): string {
   return `${projectWorkspacePath(projectCode, 'documents')}?${new URLSearchParams({ document: documentCode }).toString()}`;
 }
@@ -284,9 +347,9 @@ export function isWorkspacePath(path: string): boolean {
   const pathname = path.split(/[?#]/, 1)[0];
   if (pathname === MCP_CONSENT_PATH || pathname === `${MCP_CONSENT_PATH}/`) return true;
   if (/^\/(?:teams\/?|account\/?)?$/.test(pathname)) return true;
-  if (/^\/account\/memory\/?$/.test(pathname)) return true;
+  if (/^\/(?:account\/memory|agent)\/?$/.test(pathname)) return true;
   const agent = /^\/agent\/([^/]+)\/?$/.exec(pathname);
-  if (agent) return agent[1] === 'authorize' || isAgentWorkspaceTab(agent[1]);
+  if (agent) return agent[1] === 'authorize' || agent[1] === 'connect' || agent[1] === 'guide' || isAgentWorkspaceTab(agent[1]);
   if (/^\/admin(?:\/(?:teams|users|settings|plugins))?\/?$/.test(pathname)) return true;
   const match = /^\/projects\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname);
   if (!match) return false;
@@ -309,8 +372,11 @@ export function workspacePathAfterLogin(href: string, isSystemAdmin: boolean): s
   const legacy = legacyWorkspacePath(location.hash);
   const consent = parseWorkspacePath(`${location.pathname}${location.search}`);
   if (consent.agentTab === 'mcp-consent') return MCP_CONSENT_PATH + (consent.mcpConsentRequest ? `?request=${consent.mcpConsentRequest}` : '');
-  if (legacy) return isSystemAdmin && parseWorkspacePath(legacy).view === 'teams' ? '/admin/teams' : legacy;
+  if (legacy) return isSystemAdmin && parseWorkspacePath(legacy).view === 'teams' ? '/admin/teams' : migratedAgentWorkspacePath(legacy) ?? legacy;
   if (isSystemAdmin && /^\/(?:teams\/?)?$/.test(location.pathname)) return '/admin/teams';
-  if (location.pathname !== '/' && isWorkspacePath(location.pathname)) return `${location.pathname}${location.search}${location.hash}`;
+  if (location.pathname !== '/' && isWorkspacePath(location.pathname)) {
+    const path = `${location.pathname}${location.search}${location.hash}`;
+    return migratedAgentWorkspacePath(path) ?? path;
+  }
   return isSystemAdmin ? '/admin/teams' : '/teams';
 }
