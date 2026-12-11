@@ -16,7 +16,7 @@
 | R4 · 三宿主原生多 Agent 协作插件包（Claude Code / Codex / DSH）打包与分发 | `XRWMZEF4E9G9PQ4WSVYB` | r2 · `confirmed` |
 | Design Prototype | `FS3E7D9891KX03549XAG` | r3 · `ready` · Revision `GXB0HR0DPWWSHR09RAQJ` · 关联 R1–R4 |
 
-四项任务的 Profile 为 `builder`，来源为 `requirement`，分派给 Liam（`K6Y68E19MDXVHGY9GT72`）。目前四项均为 `assigned`。依赖校验发生在 Claim 时，每个前置任务必须达到 `closed`。Phase 0 停在分派状态，首个可领取任务为 Slice 1。
+四项任务的 Profile 为 `builder`，来源为 `requirement`，分派给 Liam（`K6Y68E19MDXVHGY9GT72`）。Phase 0 回读时四项均为 `assigned`。依赖校验发生在 Claim 时，每个前置任务必须达到 `closed`。Phase 0 停在分派状态，首个可领取任务为 Slice 1。
 
 | 任务 | Task Code | 关联需求 | 领取前必须关闭 |
 | --- | --- | --- | --- |
@@ -158,9 +158,36 @@ $repoRoot = (git rev-parse --show-toplevel).Trim()
 
 3. 接管后在下表记录每项 Run、HEAD、PR、CI 和证据。随每次转态更新，注明下一步、阻塞原因和恢复方式。登记 SDK 锁文件、迁移编号冲突、跨 Slice 写入或验收歧义等实际决定。Phase 0 使用现有 Agent 模块，并按任务范围将 OAuth 服务端授权契约安排在 Slice 1，现有 Web 选择器接线及浏览器验收安排在 Slice 3。
 
-| Slice | Run / Worktree | HEAD / PR / CI | AC 证据 | 当前状态和下一动作 |
-| --- | --- | --- | --- | --- |
-| 1 | 待领取 | 待实现 | 待执行 | `assigned` · Phase 1 可领取 |
-| 2 | 待领取 | 待实现 | 待执行 | `assigned` · 等待 Slice 1 关闭 |
-| 3 | 待领取 | 待实现 | 待执行 | `assigned` · 等待 Slice 1、2 关闭 |
-| 4 | 待领取 | 待实现 | 待执行 | `assigned` · 等待 Slice 2 关闭 |
+### 2026-12-11 集成记录
+
+集成分支为 `multi_agent_communication_network`，共享契约基线为 `d176e20`，目标主线为 `ab3e50c`。三个源提交按下表顺序进入线性历史，逐一核对了稳定补丁 ID、中文提交正文及 Lore trailers。四个 Slice 共用一个集成 PR。上方验收清单留给独立验收人勾选。可在 [GitHub 集成 PR](https://github.com/liam-junliang/team-synergy/pulls?q=is%3Apr+head%3Amulti_agent_communication_network) 查看当前 HEAD 的 CI。
+
+| Slice | 源工作树与提交 | 集成提交 | AC 与复核入口 |
+| --- | --- | --- | --- |
+| 1 · 分身身份 | `a2a-wt-backend` · `e790246` | `64b9e24` | AC-S1-01 至 04。0077 升级、旧 Grant、OAuth 绑定、独立会话、心跳及撤权见持久层迁移、`agent-identity`、`remote-mcp-oauth`、`web-agent-fleet-consent` 与 tspd 测试。 |
+| 2 · 协作服务 | `a2a-wt-backend` · `e790246` | `64b9e24` | AC-S2-01 至 05。`a2a-transport`、`a2a-task-store`、`a2a-inbox` 和 `agent-collab-governance` 覆盖 SDK、64 KiB 上限、离线续接、双域可见性、一次性审批及裁决。 |
+| 3 · Agent 中心 | `a2a-wt-web` · `05ea34f` | `973198d` | AC-S3-01 至 05。`agent-center-collab` 覆盖旧链接、账号切换及三栏工作台。`web-agent-collab`、`web-agent-fleet-consent`、`web-agent-experience-adoption` 将前端客户端连到真实 HTTP 与隔离 PG，回读任务证据、议题提案、项目经验修订及授权结果。 |
+| 4 · 插件 | `a2a-wt-plugins` · `1e1708d` | `0842aa0` | AC-S4-01 至 03。`collab-plugin-bundles` 检查三宿主归档、只读会话与离线续接。`plugins` 和 `plugin-workbench` 检查已登录下载、内容摘要、大小及市场入口。 |
+
+跨边界集成提交为 `ef0572e`。插件元数据和三个下载入口使用同一份构建清单。分身选择来自当前 OAuth 请求，审批呈现服务端回执，任务证据可跳回来源会话。启用项目经验写入时，有证据的采纳会创建正式修订。历史整理回执可补充真实来源后转为经验，重复请求不会创建第二份资产。
+
+#### 集成门槛
+
+本机使用 Node 22.21.1、pnpm 10.33.0 和已登记的 PostgreSQL 16 测试实例。主检出的 `scripts/run-tests.mjs` 分配隔离租约，集成工作树中的 `pnpm test` 和孤儿检查继承并重新验证该租约。回归提交 `efd0dc7` 校准了 Windows 旧版本升级夹具、OAuth 授权选择断言及 Chromium 正常退出检查。
+
+| 检查 | 结果 |
+| --- | --- |
+| `pnpm migration:check` | 78 个迁移文件、46 个冻结历史文件，策略测试 3/3。源码和发行目录的 0078 文件 SHA-256 相同。 |
+| `pnpm build`、`pnpm typecheck`、`pnpm lint` | 9 个工作区包构建和类型检查通过。ESLint 0 个错误，69 个警告。 |
+| `pnpm test` | 串行工作区运行共 2085 项，2082 项通过，0 项失败、取消或待办，3 项因宿主条件跳过。下列 Linux 符号链接、固定版本 DSH 和原生代码理解引擎复测分别通过了这 3 项，合计覆盖 2085/2085。 |
+| 各包用例数 | web 495、contracts 75、domain 25、integrations 25、persistence 65、tspd 19、application 429、core-api 667、cli 285。core-api 常规运行 665 项通过、2 项跳过，cli 为 284 项通过、1 项跳过。 |
+| 提交消息 | 从 `origin/main` 到本次交付记录共 7 个提交，逐笔运行 `node scripts/check-commit-message.mjs --rev <sha>`。 |
+| `pnpm test:db:check` | 租约及数据库隔离测试 6/6。 |
+| `node scripts/run-tests.mjs -- node scripts/check-orphans-ci.mjs` | 有数据的夹具执行 560 项检查，正常状态孤儿数为 0，人为引入的孤儿被拒绝。 |
+| Web 与插件 HTTP 专项 | 20/20，包括 Web 客户端的 Cookie、CSRF、OAuth、采纳写入及三宿主归档下载。 |
+| 容器镜像与部署守卫 | BuildKit 导出实际构建上下文，核对 83 条变更的生产路径（含白名单）。`Dockerfile.api` 和 `Dockerfile.web` 构建成功。API 最终层的 0078 及三个归档均通过摘要核对。Linux 部署守卫 18/18。 |
+| Windows 跨版本回归 | 使用真实 0.1.0 安装包、`ab3e50c` 桥接包和本分支 CLI 包，在显式配置的独立目录中实测登录、项目绑定和运行中任务跨升级及回滚保留，专项 1/1。旧版默认目录 `.agentctl` 与新版 `.team-synergy` 之间的自动迁移不在此用例范围。 |
+| Linux 文件符号链接 | Windows 当前用户缺少创建文件符号链接的权限。同一套 CLI 分发测试在 Linux 容器中运行 7/7，包含符号链接不得读出分发目录外文件的用例。 |
+| 固定版本 DSH | 单独安装仓库指定的 DSH 0.2.1-rc.2，以 `TSP_SYSTEM_AGENT_TEST_DSH_BIN` 运行系统 Agent 宿主测试 14/14。真实进程启动受限配置，未公布工具，测试不调用模型。 |
+| 原生代码理解引擎 | 指定 Understand Anything 2.9.8（提交 `4e6d3299`）及 CodeGraph 1.6.2（内置 Node 24.16.0）执行 CLI 插件测试 2/2。验证语义节点、索引和关联查询，查询前后索引字节相同。 |
+| 构建镜像的端到端访问 | 在隔离网络和临时 PostgreSQL 上，从 Nginx 访问首页、就绪探针及标准 AgentCard 均为 200。普通账号登录后，元数据和三份下载均为 200，响应字节与镜像内文件一致。匿名请求上述四个插件端点均为 401。 |
