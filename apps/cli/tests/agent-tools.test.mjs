@@ -53,7 +53,7 @@ function workspaceClient(t, api, projectCode) {
   writeFileSync(path.join(cwd, '.agent', 'bound-project.yaml'), `project_code: ${projectCode}\napi_url: ${api}\nbound_at: today\n`);
   async function command(args, input = '', env = {}) {
     const child = spawn(process.execPath, [cli, ...args], { cwd, windowsHide: true,
-      env: { ...process.env, AGENTCTL_HOME: account, ACP_API_URL: api, ...env } });
+      env: { ...process.env, TSP_HOME: account, TSP_API_URL: api, ...env } });
     let out = '', err = ''; child.stdout.setEncoding('utf8').on('data', x => out += x);
     child.stderr.setEncoding('utf8').on('data', x => err += x);
     const closing = once(child, 'close'); child.stdin.end(input); const [code] = await closing;

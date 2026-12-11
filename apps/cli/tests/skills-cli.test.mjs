@@ -41,7 +41,7 @@ async function setup(t) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const api = `http://127.0.0.1:${server.address().port}`; bindProject(root, 'project-one', api);
   async function run(...args) {
-    const child = spawn(process.execPath, [cli, 'skill', ...args], { cwd: root, env: { ...process.env, AGENTCTL_HOME: path.join(root, 'auth'), ACP_API_URL: api, ACP_TOKEN: 'skill-test-token', ACP_DEVICE_TOKEN: '', ACP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [cli, 'skill', ...args], { cwd: root, env: { ...process.env, TSP_HOME: path.join(root, 'auth'), TSP_API_URL: api, TSP_TOKEN: 'skill-test-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; let err = ''; child.stdout.on('data', chunk => { out += chunk; }); child.stderr.on('data', chunk => { err += chunk; });
     const status = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
     return { status, ...JSON.parse(out || assert.fail(err)) };

@@ -27,7 +27,7 @@ test('a clean member workspace discovers and syncs the complete released platfor
   const workspace = path.join(context.tmp, 'clean-member-workspace');
   mkdirSync(workspace);
   async function cli(user, args) {
-    const r = await context.runCli(args, { ACP_DEVICE_TOKEN: user.code, ACP_PRINCIPAL_CODE: '', ACP_PRINCIPAL_ID: '' }, { cwd:workspace });
+    const r = await context.runCli(args, { TSP_DEVICE_TOKEN: user.code, TSP_PRINCIPAL_CODE: '', TSP_PRINCIPAL_ID: '' }, { cwd:workspace });
     return JSON.parse(r.out);
   }
   const globalCatalog = await cli(member, ['skill', 'catalog', '--platform']);
@@ -114,7 +114,7 @@ test('real tsp/API cross-team skills preserve exact adopted bytes and enforce so
   ]);
   for (const [name, bytes] of original) writeFileSync(path.join(source, ...name.split('/')), bytes);
   async function run(name, args, cwd = workspace) {
-    const result = await context.runCli(args, { ACP_PRINCIPAL_CODE: '', ACP_PRINCIPAL_ID: '', ACP_TOKEN: '', ACP_DEVICE_TOKEN: users[name].token }, { cwd });
+    const result = await context.runCli(args, { TSP_PRINCIPAL_CODE: '', TSP_PRINCIPAL_ID: '', TSP_TOKEN: '', TSP_DEVICE_TOKEN: users[name].token }, { cwd });
     let envelope;
     try { envelope = JSON.parse(result.out); } catch { assert.fail(`CLI returned invalid JSON: ${result.err || result.out}`); }
     return { ...result, ...envelope };

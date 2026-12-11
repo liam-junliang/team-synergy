@@ -176,7 +176,7 @@ test('withdrawal skips new synchronous and retried events while a bound Codex Ho
       await writeFile(transcript, metadata);
       async function run(args, input = '') {
         const child = spawn(process.execPath, [cli, 'memory', ...args], {
-          cwd, env: { ...process.env, ACP_API_URL: api, AGENTCTL_HOME: account, CODEX_HOME: codex }, windowsHide: true,
+          cwd, env: { ...process.env, TSP_API_URL: api, TSP_HOME: account, CODEX_HOME: codex }, windowsHide: true,
         });
         const done = once(child, 'close');
         let out = '', error = '';

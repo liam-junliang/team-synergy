@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 
 const config=JSON.parse(await readFile(process.argv[2],'utf8'));
 const cli=fileURLToPath(new URL('../../cli/dist/index.js',import.meta.url));
-const env=Object.fromEntries(['PATH','SystemRoot','AGENTCTL_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME']
+const env=Object.fromEntries(['PATH','SystemRoot','TSP_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME']
   .filter(key=>process.env[key]).map(key=>[key,process.env[key]]));
 if(config.memorySession) env.TSP_MEMORY_SESSION=config.memorySession;
 env.TSP_HANDOFF_HTTP_AUDIT=config.audit;

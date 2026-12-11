@@ -9,14 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { normalizeApiUrl, readOrCreateDeviceIdentity } from '../dist/device-identity.js';
 import { verificationUrl } from '../dist/browser-auth.js';
 import { writeAuthConfig, localDeviceFingerprint, matchesLocalDeviceFingerprint, removeAuthConfig } from '../dist/auth-store.js';
-import { credentialFingerprint, matchesCredentialFingerprint, readApiConfig } from '../../agentd/dist/api.js';
+import { credentialFingerprint, matchesCredentialFingerprint, readApiConfig } from '../../tspd/dist/api.js';
 import { createHash } from 'node:crypto';
 import { localDeviceSession, readDeviceProfile, writeDeviceProfile } from '@team-synergy/contracts/device-session';
 
 test('CLI installation identity persists across logout, is platform-scoped and fails closed on corruption', () => {
   const home = mkdtempSync(path.join(tmpdir(), 'tsp-identity-'));
-  const previous = process.env.AGENTCTL_HOME;
-  process.env.AGENTCTL_HOME = home;
+  const previous = process.env.TSP_HOME;
+  process.env.TSP_HOME = home;
   try {
     const first = readOrCreateDeviceIdentity('https://platform.test/api/');
     assert.deepEqual(readOrCreateDeviceIdentity('https://platform.test/api'), first);
@@ -30,7 +30,7 @@ test('CLI installation identity persists across logout, is platform-scoped and f
     for (const file of readdirSync(path.join(home, 'devices'))) writeFileSync(path.join(home, 'devices', file), '{broken');
     assert.throws(() => readOrCreateDeviceIdentity('https://platform.test/api'), error => error.code === 'auth_identity_invalid');
   } finally {
-    if (previous === undefined) delete process.env.AGENTCTL_HOME; else process.env.AGENTCTL_HOME = previous;
+    if (previous === undefined) delete process.env.TSP_HOME; else process.env.TSP_HOME = previous;
     rmSync(home, { recursive: true, force: true });
   }
 });
@@ -44,12 +44,12 @@ test('authorization URLs use the selected platform and reject embedded credentia
   }
 });
 
-test('same-device reauthorization preserves local handover and agentd ownership, including legacy journals', () => {
+test('same-device reauthorization preserves local handover and tspd ownership, including legacy journals', () => {
   const home = mkdtempSync(path.join(tmpdir(), 'tsp-relogin-'));
-  const names = ['AGENTCTL_HOME', 'ACP_API_URL', 'ACP_TOKEN', 'ACP_DEVICE_TOKEN'];
+  const names = ['TSP_HOME', 'TSP_API_URL', 'TSP_TOKEN', 'TSP_DEVICE_TOKEN'];
   const previous = Object.fromEntries(names.map(name => [name, process.env[name]]));
   for (const name of names) delete process.env[name];
-  process.env.AGENTCTL_HOME = home;
+  process.env.TSP_HOME = home;
   try {
     const api = 'https://platform.test/api';
     const config = { api_url: api, user_code: 'USER', device_name: 'Laptop', device_code: 'DEVICE-A', device_token: 'session-one' };
@@ -68,7 +68,7 @@ test('same-device reauthorization preserves local handover and agentd ownership,
     writeAuthConfig({ ...config, device_code: 'DEVICE-B', device_token: 'other-device' });
     assert.equal(matchesLocalDeviceFingerprint(api, 'other-device', oldHandover), false);
     assert.equal(matchesCredentialFingerprint(readApiConfig(), oldJournal), false);
-    process.env.ACP_DEVICE_TOKEN = 'unrelated-override';
+    process.env.TSP_DEVICE_TOKEN = 'unrelated-override';
     assert.equal(readApiConfig().deviceCode, undefined, 'Explicit unrelated token must not borrow stored device identity');
   } finally {
     for (const name of names) { if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name]; }
@@ -78,8 +78,8 @@ test('same-device reauthorization preserves local handover and agentd ownership,
 
 test('temporary renewal failure permits still-valid access and preserves the request key for the next attempt', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'tsp-renew-retry-'));
-  const previous = process.env.AGENTCTL_HOME;
-  process.env.AGENTCTL_HOME = home;
+  const previous = process.env.TSP_HOME;
+  process.env.TSP_HOME = home;
   const access = 'a'.repeat(64);
   const successor = 'b'.repeat(64);
   const refresh = 'c'.repeat(64);
@@ -122,7 +122,7 @@ test('temporary renewal failure permits still-valid access and preserves the req
     assert.equal(keys.length, 2, 'Access already capped by the absolute deadline needs no further refresh');
   } finally {
     await new Promise(resolve => service.close(resolve));
-    if (previous === undefined) delete process.env.AGENTCTL_HOME; else process.env.AGENTCTL_HOME = previous;
+    if (previous === undefined) delete process.env.TSP_HOME; else process.env.TSP_HOME = previous;
     rmSync(home, { recursive: true, force: true });
   }
 });
@@ -153,7 +153,7 @@ async function runBrowserLogin(response, options = {}) {
   try {
     const result = await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [entry, 'auth', 'login', '--api', api, '--no-browser', '--name', 'Test laptop'], {
-        env: { ...process.env, AGENTCTL_HOME: home, ACP_TOKEN: '', ACP_DEVICE_TOKEN: '', ACP_API_URL: '', ACP_PRINCIPAL_CODE: '' },
+        env: { ...process.env, TSP_HOME: home, TSP_TOKEN: '', TSP_DEVICE_TOKEN: '', TSP_API_URL: '', TSP_PRINCIPAL_CODE: '' },
         stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
       });
       let out = ''; let err = '';

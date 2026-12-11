@@ -51,7 +51,7 @@ function submittedBody(raw) {
   return Number.isSafeInteger(fields.version) && fields.version > 0 ? raw.slice(0, trailer.index) : raw;
 }
 try {
-  process.env.TSP_MEMORY_ENABLED = '1'; process.env.ACP_ALLOW_LEGACY_IDENTITY = '0';
+  process.env.TSP_MEMORY_ENABLED = '1'; process.env.TSP_ALLOW_LEGACY_IDENTITY = '0';
   for (iterationNumber = 1; iterationNumber <= iterations; iterationNumber++) {
     const item = { iteration: iterationNumber, attempts: [], readbacks: [], cleanup: {}, firstAttemptFailed: false }; report.iterations.push(item); await save();
     await withNativeMemoryProject({ project: 'Native personal projection diagnostic' }, async f => {

@@ -76,12 +76,12 @@ export async function createHttpTestContext(metaUrl) {
       TSP_RUN_LEASE_TOKEN: '',
       TSP_EXECUTION_EPOCH: '',
       TSP_TIMING: '',
-      ACP_API_URL: apiUrl,
-      ACP_PRINCIPAL_CODE: '',
-      ACP_PRINCIPAL_ID: '',
-      ACP_TOKEN: '',
-      AGENTCTL_HOME: authHome,
-      ACP_WORKSPACES_DIR: workspacesDir,
+      TSP_API_URL: apiUrl,
+      TSP_PRINCIPAL_CODE: '',
+      TSP_PRINCIPAL_ID: '',
+      TSP_TOKEN: '',
+      TSP_HOME: authHome,
+      TSP_WORKSPACES_DIR: workspacesDir,
       ...extra,
     };
   }

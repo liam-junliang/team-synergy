@@ -9,7 +9,7 @@ import { withNativeMemoryProject } from './native-memory-live.mjs';
 import { withScratchMemoryEngines } from './native-memory-engines.mjs';
 import { projectNextMemory, searchMemoryEngineDetailed } from '../dist/memory-engines.js';
 
-process.env.ACP_ALLOW_LEGACY_IDENTITY = '0';
+process.env.TSP_ALLOW_LEGACY_IDENTITY = '0';
 process.env.TSP_MEMORY_ENABLED = '1';
 const output = new URL('../../../docs/experiments/memory-project-documents/projection-live.json', import.meta.url);
 const hash = text => createHash('sha256').update(text).digest('hex');

@@ -52,7 +52,7 @@ function observeFetch(file) {
 }
 
 async function relay(file) {
-  const env=Object.fromEntries(['PATH','SystemRoot','WINDIR','AGENTCTL_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME']
+  const env=Object.fromEntries(['PATH','SystemRoot','WINDIR','TSP_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME']
     .filter(key=>process.env[key]).map(key=>[key,process.env[key]]));
   const child=spawn(process.execPath,['--import',import.meta.url,cli,'memory','mcp'],{
     env:{...env,TSP_DOCUMENT_HANDOFF_AUDIT:file},windowsHide:true,stdio:['pipe','pipe','ignore'],
@@ -88,7 +88,7 @@ async function memberFor(f,base,dir) {
 }
 
 async function main() {
-  process.env.ACP_ALLOW_LEGACY_IDENTITY='0';process.env.TSP_MEMORY_ENABLED='1';
+  process.env.TSP_ALLOW_LEGACY_IDENTITY='0';process.env.TSP_MEMORY_ENABLED='1';
   assert.equal(process.env.TSP_EVAL_MODEL,'workbuddy/deepseek-v4.1-flash','Run through the Magpie documents wrapper');
   const program=process.env.TSP_PROBE_OPENCODE||path.join(process.env.APPDATA,'npm/node_modules/opencode-ai/node_modules/opencode-windows-x64/bin/opencode.exe');
   assert.equal(execFileSync(program,['--version'],{encoding:'utf8',timeout:15000,windowsHide:true}).trim(),'1.14.21');

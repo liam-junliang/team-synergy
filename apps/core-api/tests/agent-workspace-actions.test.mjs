@@ -86,7 +86,7 @@ async function fixture(t) {
     await writeFile(path.join(home, 'auth.json'), JSON.stringify({ ...device.data, api_url: server }));
     const run = async (...args) => {
       const { stdout } = await execute(process.execPath, [cli, ...args], {
-        cwd: home, env: { ...process.env, AGENTCTL_HOME: home, ACP_API_URL: server }, timeout: 15000, windowsHide: true,
+        cwd: home, env: { ...process.env, TSP_HOME: home, TSP_API_URL: server }, timeout: 15000, windowsHide: true,
       });
       const answer = JSON.parse(stdout);
       assert.equal(answer.ok, true, stdout);

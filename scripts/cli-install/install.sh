@@ -86,7 +86,7 @@ assert_no_links "$versions"; assert_no_links "$bin"
 if [ "$rollback" = 1 ]; then
   if ! valid_slot "$previous" || [ "$previous" = "$current" ]; then echo 'No previous CLI release is available.' >&2; exit 1; fi
   previous_root="$versions/$previous"
-  for relative in runtime/node apps/cli/dist/index.js apps/agentd/dist/index.js tsp agentd; do
+  for relative in runtime/node apps/cli/dist/index.js apps/tspd/dist/index.js tsp tspd; do
     assert_no_links "$previous_root/$relative"
     if [ ! -f "$previous_root/$relative" ]; then echo 'The previous CLI release is incomplete.' >&2; exit 1; fi
   done
@@ -114,7 +114,7 @@ if grep -E '(^/|(^|/)\.\.(/|$))' "$stage/entries" >/dev/null; then echo 'Unsafe 
 if tar -tvzf "$stage/release.tar.gz" | grep -E '^[lh]' >/dev/null; then echo 'Archive links are not supported.' >&2; exit 1; fi
 mkdir "$stage/payload"
 tar -xzf "$stage/release.tar.gz" -C "$stage/payload"
-for relative in runtime/node apps/cli/dist/index.js apps/agentd/dist/index.js tsp agentd; do
+for relative in runtime/node apps/cli/dist/index.js apps/tspd/dist/index.js tsp tspd; do
   if [ ! -f "$stage/payload/$relative" ]; then echo 'Incomplete CLI release.' >&2; exit 1; fi
 done
 mkdir -p "$versions" "$bin"
@@ -122,7 +122,7 @@ assert_no_links "$versions"; assert_no_links "$bin"
 installed_release="$release-$(basename "$stage" | cut -c 8-)"
 mv "$stage/payload" "$versions/$installed_release"
 if [ ! -f "$pointer" ] && [ -n "$current" ]; then write_pointer "$current" '' "$installed_origin"; fi
-for command in tsp agentd; do
+for command in tsp tspd; do
   printf '#!/bin/sh\nTSP_BIN=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nIFS= read -r TSP_CURRENT < "$TSP_BIN/../.tsp-current" || exit 1\ncase "$TSP_CURRENT" in *[!a-zA-Z0-9.-]*|.|..|"") exit 1 ;; esac\nexec "$TSP_BIN/../versions/$TSP_CURRENT/%s" "$@"\n' "$command" > "$stage/$command"
   chmod 755 "$stage/$command" "$versions/$installed_release/$command" "$versions/$installed_release/runtime/node"
   assert_no_links "$bin/$command"

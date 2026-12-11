@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 const cli = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 function git(cwd, ...args) { const result = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); return result.stdout.trim(); }
 async function run(cwd, home, url, token, args) {
-  const child = spawn(process.execPath, [cli, ...args], { cwd, env: { ...process.env, AGENTCTL_HOME: home, ACP_API_URL: url, ACP_TOKEN: token, ACP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [cli, ...args], { cwd, env: { ...process.env, TSP_HOME: home, TSP_API_URL: url, TSP_TOKEN: token, TSP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = ''; let stderr = '';
   child.stdout.on('data', (chunk) => { stdout += chunk; }); child.stderr.on('data', (chunk) => { stderr += chunk; });
   await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });

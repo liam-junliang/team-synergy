@@ -17,7 +17,7 @@ export function createDshEvalPatch(member, mcpArgs, gateway, model, system, head
     id: 'tsp-memory', name: '@deepseek-ai/dsh-mcp-client', config: {
       serverName: 'tsp_memory', transport: 'stdio', command: process.execPath,
       cwd: member.cwd, args: mcpArgs,
-      env: { AGENTCTL_HOME: member.home, DEEPSEEK_API_KEY: '', TSP_EVAL_GATEWAY_TOKEN: '' }, failOnStartupError: true,
+      env: { TSP_HOME: member.home, DEEPSEEK_API_KEY: '', TSP_EVAL_GATEWAY_TOKEN: '' }, failOnStartupError: true,
     }
   };
   const common = [

@@ -48,7 +48,7 @@ async function fixture(t, kind = 'commit') {
   bindProject(root, project, api);
   write(root, '.agent/repositories.local.yaml', `repositories:\n  - repository_code: "${repository}"\n    path: "repo"\n    remote_name: "origin"\n`);
   const invoke = async args => {
-    const child = spawn(process.execPath, [cli, 'intake', ...args], { cwd: root, env: { ...process.env, ACP_API_URL: api, ACP_TOKEN: 'fixture-token', ACP_DEVICE_TOKEN: '', ACP_PRINCIPAL_CODE: '', AGENTCTL_HOME: path.join(root, 'auth') }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(process.execPath, [cli, 'intake', ...args], { cwd: root, env: { ...process.env, TSP_API_URL: api, TSP_TOKEN: 'fixture-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '', TSP_HOME: path.join(root, 'auth') }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '', stderr = ''; child.stdout.on('data', data => { stdout += data; }); child.stderr.on('data', data => { stderr += data; });
     const status = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
     return { status, ...JSON.parse(stdout || assert.fail(stderr)) };

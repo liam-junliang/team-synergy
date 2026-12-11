@@ -52,8 +52,8 @@ async function setup(t) {
   bindProject(root, 'project-one', url);
   const run = async (...args) => {
     const child = spawn(process.execPath, [cli, 'test', ...args], {
-      cwd: root, env: { ...process.env, AGENTCTL_HOME: path.join(root, 'auth'), ACP_API_URL: url,
-        ACP_TOKEN: 'testing-cli-token', ACP_DEVICE_TOKEN: '', ACP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: root, env: { ...process.env, TSP_HOME: path.join(root, 'auth'), TSP_API_URL: url,
+        TSP_TOKEN: 'testing-cli-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = ''; let err = '';
     child.stdout.on('data', chunk => { out += chunk; }); child.stderr.on('data', chunk => { err += chunk; });

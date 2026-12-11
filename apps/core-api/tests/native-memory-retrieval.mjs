@@ -39,7 +39,7 @@ function decodedRows(result) {
 // use the installed CLI and its actual authenticated API; no result is simulated.
 async function proxy(variant, audit) {
   assert.ok(arms.includes(variant));
-  const env = Object.fromEntries(['PATH','SystemRoot','AGENTCTL_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME'].filter(k => process.env[k]).map(k => [k,process.env[k]]));
+  const env = Object.fromEntries(['PATH','SystemRoot','TSP_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME'].filter(k => process.env[k]).map(k => [k,process.env[k]]));
   const child = spawn(process.execPath,[cli,'memory','mcp'],{stdio:['pipe','pipe','inherit'],windowsHide:true,env});
   const sent = new Map();
   const send = value => process.stdout.write(JSON.stringify(value)+'\n');

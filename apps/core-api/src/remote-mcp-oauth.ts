@@ -39,7 +39,7 @@ function loopback(host: string): boolean {
 
 function validateResource(raw: string): URL {
   const url = new URL(raw);
-  const testLoopback = process.env.NODE_ENV !== 'production' && process.env.ACP_ENV !== 'production'
+  const testLoopback = process.env.NODE_ENV !== 'production' && process.env.TSP_ENV !== 'production'
     && url.protocol === 'http:' && loopback(url.hostname);
   if ((!testLoopback && url.protocol !== 'https:') || !url.pathname.endsWith('/mcp')
     || url.username || url.password || url.search || url.hash || url.href !== raw) {

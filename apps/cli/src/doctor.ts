@@ -144,7 +144,7 @@ export function registerDoctorCommand(
         const effectiveCredentialSource = explicitToken
           ? tokenSource
           : explicitPrincipal
-            ? (process.env.TSP_PRINCIPAL_CODE?.trim() ? 'TSP_PRINCIPAL_CODE' : 'ACP_PRINCIPAL_CODE')
+            ? 'TSP_PRINCIPAL_CODE'
             : authConfig
               ? 'device_profile'
               : 'none';
@@ -201,8 +201,8 @@ export function registerDoctorCommand(
           issues.push({
             code: 'legacy_env_vars_in_use',
             severity: 'warn',
-            message: `检测到旧前缀环境变量：${legacyEnvVars.join(', ')}（当前仍向下兼容）`,
-            hint: '建议逐步切换为统一的 TSP_* 前缀（如 TSP_API_URL、TSP_PRINCIPAL_CODE、TSP_HOME、TSP_WORKSPACES_DIR）。',
+            message: `检测到已废弃的旧前缀环境变量：${legacyEnvVars.join(', ')}（当前版本已不再读取）`,
+            hint: '请替换为统一的 TSP_* 前缀（如 TSP_API_URL、TSP_PRINCIPAL_CODE、TSP_HOME、TSP_WORKSPACES_DIR），并清理旧变量。',
           });
         }
 

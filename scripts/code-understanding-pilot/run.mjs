@@ -18,7 +18,7 @@ const SYSTEM = 'You investigate static conditional source semantics for a collab
   + 'Use only host-provided read-only source/native results. Do not execute commands, access external resources, or infer runtime guarantees. '
   + 'Keep actor, identity, conditions, exceptions, order and errors explicit. Missing native edges do not prove missing source calls. '
   + 'Cite only source evidence IDs actually returned by inspect. Distinguish static observations, inference and unknowns.';
-const productIntent = 'Understand task submit/verification and handover/agentd cooperation: who may act, identity propagation, '
+const productIntent = 'Understand task submit/verification and handover/tspd cooperation: who may act, identity propagation, '
   + 'Run/task state preconditions, guard/lease exceptions, execution ordering, device supervision and failures. '
   + 'The goal is a small useful conditional architecture dossier, not exhaustive file summaries or claims of runtime enforcement.';
 const list = (value, max, label) => {

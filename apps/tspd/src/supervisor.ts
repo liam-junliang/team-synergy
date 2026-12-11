@@ -27,8 +27,7 @@ async function supervise(file: string): Promise<void> {
   writeJournal(file, journal);
   await apiRequest(config, 'POST', `/agent-sessions/${journal.session.session_code}/state`, { status: 'running', process_id: process.pid, lease_token: journal.lease.lease_token, execution_epoch: journal.lease.execution_epoch });
   const env = { ...process.env, TSP_DATABASE_URL: undefined,
-    TSP_RUN_CODE: journal.runCode, TSP_TASK_CODE: journal.taskCode, TSP_WORKSPACE_ROOT: journal.workspace, TSP_BRIEF_PATH: journal.session.prompt_path ?? '', TSP_RUN_LEASE_TOKEN: journal.lease.lease_token, TSP_EXECUTION_EPOCH: String(journal.lease.execution_epoch),
-    ACP_RUN_CODE: journal.runCode, ACP_TASK_CODE: journal.taskCode, ACP_WORKSPACE_ROOT: journal.workspace, ACP_BRIEF_PATH: journal.session.prompt_path ?? '', ACP_RUN_LEASE_TOKEN: journal.lease.lease_token, ACP_EXECUTION_EPOCH: String(journal.lease.execution_epoch) };
+    TSP_RUN_CODE: journal.runCode, TSP_TASK_CODE: journal.taskCode, TSP_WORKSPACE_ROOT: journal.workspace, TSP_BRIEF_PATH: journal.session.prompt_path ?? '', TSP_RUN_LEASE_TOKEN: journal.lease.lease_token, TSP_EXECUTION_EPOCH: String(journal.lease.execution_epoch) };
   let child: ChildProcess;
   if (journal.session.launch_kind === 'default') {
     if (!journal.session.prompt_path) throw new Error('默认 Agent 需要 Prompt 文件');
@@ -63,7 +62,7 @@ async function supervise(file: string): Promise<void> {
       }
     } finally { watchdogBusy = false; }
   };
-  const pollMs = Math.max(250, Math.min(5000, Number(process.env.AGENTD_WATCHDOG_INTERVAL_MS) || 5000));
+  const pollMs = Math.max(250, Math.min(5000, Number(process.env.TSPD_WATCHDOG_INTERVAL_MS) || 5000));
   const timer = setInterval(() => { void checkLease(); }, pollMs);
   await new Promise<void>(resolve => {
     const finish = async (exitCode: number|null, error: string|null) => {

@@ -6,7 +6,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { invoke, withNativeMemoryProject } from './native-memory-live.mjs';
 
-process.env.ACP_ALLOW_LEGACY_IDENTITY = '0';
+process.env.TSP_ALLOW_LEGACY_IDENTITY = '0';
 process.env.TSP_MEMORY_ENABLED = '1';
 const cli = fileURLToPath(new URL('../../cli/dist/index.js', import.meta.url));
 const output = new URL('../../../docs/experiments/memory-project-documents/native-read.json', import.meta.url);
@@ -31,7 +31,7 @@ await withNativeMemoryProject({}, async f => {
   const cliPage = await invoke(f.bob, ['memory', 'document', source, '--query', '验证标记', '--limit', '400']);
   assert.match(cliPage.data.text, /验证标记为青松/u);
   const child = spawn(process.execPath, [cli, 'memory', 'mcp'], {
-    cwd: f.bob.cwd, env: { ...process.env, AGENTCTL_HOME: f.bob.home }, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+    cwd: f.bob.cwd, env: { ...process.env, TSP_HOME: f.bob.home }, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
   });
   const done = once(child, 'close'); let raw = '';
   child.stdout.setEncoding('utf8').on('data', chunk => { raw += chunk; });

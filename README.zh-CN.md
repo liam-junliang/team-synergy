@@ -35,7 +35,7 @@ flowchart LR
     API --> DB[("PostgreSQL")]
   end
   subgraph Local["本地执行面（每位成员）"]
-    CLI["tsp CLI"] --> Agentd["agentd"]
+    CLI["tsp CLI"] --> Tspd["tspd"]
     Agentd --> Agent["编码 Agent"]
     CLI --> Worktree["Run 工作区"]
   end
@@ -51,7 +51,7 @@ flowchart LR
 | Application / Domain | 任务状态机、Run 绑定、所有权、证据门槛、版本文档 |
 | Persistence | Drizzle Schema 与按序执行的 PostgreSQL 迁移 |
 | CLI | `tsp`：设备登录、任务领取/提交、文档、工作区与仓库操作 |
-| agentd | 本地 Run 会话托管 |
+| tspd | 本地 Run 会话托管 |
 | Integrations | Git worktree、工作区元数据、交接快照 |
 
 设计原则：
@@ -69,7 +69,7 @@ flowchart LR
 | `apps/core-api` | 控制面 HTTP API，项目状态的唯一真相源 |
 | `apps/web` | Web 工作台：项目、需求、计划、设计、任务、测试、缺陷、交接 |
 | `apps/cli` | `tsp` 命令行客户端 |
-| `apps/agentd` | 本地 Run 会话托管 |
+| `apps/tspd` | 本地 Run 会话托管 |
 | `packages/contracts` | 共享类型、状态枚举与校验契约 |
 | `packages/domain` | 任务状态机、Run 绑定与领域规则 |
 | `packages/application` | 用例、权限、事务与审计 |

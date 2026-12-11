@@ -152,14 +152,14 @@ export async function runCliUpdate(options: { check?: boolean; rollback?: boolea
   if (options.rollback) {
     if (!installation.previous || !slotPattern.test(installation.previous)) return error('cli_update_no_rollback', '没有可回退的上一版本。');
     const previous = installation.previous.slice(0, -9);
-    if (!await confirmed(`将后续启动的 CLI 和 agentd 切换到 ${previous}？`, options.yes ?? false)) return { cancelled: true };
+    if (!await confirmed(`将后续启动的 CLI 和 tspd 切换到 ${previous}？`, options.yes ?? false)) return { cancelled: true };
     await bundledInstaller(installation);
     return { version: previous.split('-')[0], release: previous, rolled_back: true };
   }
 
   const { artifact, ...result } = await check(installation, 10_000);
   if (options.check || !result.update_available) return result;
-  if (!await confirmed(`将 CLI 和 agentd 从 ${result.current} 升级到 ${result.available}？`, options.yes ?? false)) return { ...result, cancelled: true };
+  if (!await confirmed(`将 CLI 和 tspd 从 ${result.current} 升级到 ${result.available}？`, options.yes ?? false)) return { ...result, cancelled: true };
   await bundledInstaller(installation, artifact);
   return { ...result, updated: true };
 }

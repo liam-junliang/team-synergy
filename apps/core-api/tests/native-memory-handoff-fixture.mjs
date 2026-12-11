@@ -176,7 +176,7 @@ async function verifyVectorStorage(runtime, cfg, project, expected) {
 
 // The same database and device serve both conditions. Tokens and engine keys stay outside the agent-visible memory corpus.
 export async function withHandoffFixture(corpus, work) {
-  process.env.ACP_ALLOW_LEGACY_IDENTITY = '0';
+  process.env.TSP_ALLOW_LEGACY_IDENTITY = '0';
   process.env.TSP_MEMORY_ENABLED = '1';
   assert.ok(corpus.sources.some(r=>r.scope==='project') && corpus.sources.some(r=>r.scope==='personal'));
   const subject = {project:'TeamSynergy 缺陷交接验证',feature:'TeamSynergy', topic:corpus.title ?? '开发缺陷交接资料',

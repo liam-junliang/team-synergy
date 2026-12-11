@@ -45,7 +45,7 @@ async function safeFile(directory: string, filename: string) {
 }
 
 export function registerCliDistributionRoutes(app: FastifyInstance, options: { directory?: string } = {}) {
-  const directory = options.directory ?? process.env.ACP_CLI_DIST_DIR ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../output/cli-distribution');
+  const directory = options.directory ?? process.env.TSP_CLI_DIST_DIR ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../output/cli-distribution');
   app.get<{ Querystring: { format?: string } }>('/cli/manifest.json', async (request, reply) => {
     try {
       const manifest = await readManifest(directory);

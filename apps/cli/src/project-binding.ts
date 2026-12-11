@@ -67,7 +67,7 @@ export function bindProject(
   options: { projectWorkspaceCode?: string; schemaVersion?: number } = {},
 ): IdentifiedBoundProject {
   if (!projectCode) throw new DomainError('project_code_required', 'project_code 不能为空');
-  if (!apiUrl) throw new DomainError('api_url_required', '绑定项目需要 TSP_API_URL（或 ACP_API_URL）或已登录的 API 地址');
+  if (!apiUrl) throw new DomainError('api_url_required', '绑定项目需要 TSP_API_URL 或已登录的 API 地址');
   const agentDir = path.join(path.resolve(startDir), '.agent');
   const bindingPath = path.join(agentDir, 'bound-project.yaml');
   const binding: BoundProject = {

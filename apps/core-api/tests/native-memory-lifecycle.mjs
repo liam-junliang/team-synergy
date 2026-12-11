@@ -52,7 +52,7 @@ function authorizationBoundaries() {
 }
 
 async function withMemoryRpc(member,work,mcpArgs=[cli,'memory','mcp']) {
-  const env={...process.env,AGENTCTL_HOME:member.home};
+  const env={...process.env,TSP_HOME:member.home};
   for(const key of ['TSP_EVAL_GATEWAY_TOKEN','DEEPSEEK_API_KEY','TSP_TEST_DATABASE_URL']) delete env[key];
   const child=spawn(process.execPath,mcpArgs,{cwd:member.cwd,env,windowsHide:true,stdio:['pipe','pipe','ignore']});
   const done=once(child,'close');

@@ -9,7 +9,7 @@ export const REPOSITORY = 'team-synergy';
 export const TARGETS = ['apps/core-api/src/routes/tasks.ts', 'apps/core-api/src/routes/handovers.ts', 'apps/core-api/src/routes/execution.ts',
   ...['task-service', 'project-use-cases', 'execution-guard', 'execution-use-cases', 'project-access', 'handover-use-cases'].map(n => `packages/application/src/${n}.ts`),
   'packages/domain/src/task-state-machine.ts', 'packages/contracts/src/handover.ts', 'packages/integrations/src/handover-workspace.ts',
-  ...['index', 'runtime', 'supervisor', 'api'].map(n => `apps/agentd/src/${n}.ts`)];
+  ...['index', 'runtime', 'supervisor', 'api'].map(n => `apps/tspd/src/${n}.ts`)];
 export function loadContext() {
   const parent = path.dirname(SOURCE), snapshot = JSON.parse(fs.readFileSync(path.join(parent, 'snapshot.json')));
   const native = JSON.parse(fs.readFileSync(path.join(parent, 'codegraph-projection.json')));

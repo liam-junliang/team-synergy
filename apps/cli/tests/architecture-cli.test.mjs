@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url';
 const cli = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 async function run(root, url, args) {
   const child = spawn(process.execPath, [cli, 'architecture', ...args], {
-    cwd: root, env: { ...process.env, AGENTCTL_HOME: path.join(root, 'auth'), ACP_API_URL: url,
-      ACP_TOKEN: 'architecture-test-token', ACP_DEVICE_TOKEN: '', ACP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: root, env: { ...process.env, TSP_HOME: path.join(root, 'auth'), TSP_API_URL: url,
+      TSP_TOKEN: 'architecture-test-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = ''; let errors = '';
   child.stdout.on('data', chunk => { output += chunk; });

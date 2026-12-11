@@ -101,7 +101,7 @@ async function fixture(t, { auth = true, bound } = {}) {
   }
   if (auth) writeAuth();
   if (bound) bind(bound);
-  const env = { ...process.env, AGENTCTL_HOME: account, ACP_API_URL: api };
+  const env = { ...process.env, TSP_HOME: account, TSP_API_URL: api };
   delete env.TSP_MEMORY_SESSION; delete env.TSP_MEMORY_CONTEXT_MODE;
   t.after(async () => {
     const closing = [...children].map(child => once(child, 'close'));
@@ -363,7 +363,7 @@ test('one-click OpenCode connection is interactive, idempotent and preserves unr
   assert.deepEqual(current.mcp.foreign, before.mcp.foreign);
   assert.deepEqual(current.plugin, before.plugin);
   assert.deepEqual(current.mcp.team_synergy_local.command.slice(-4), ['mcp', '--project', projectA, '--lock-project']);
-  assert.deepEqual(current.mcp.team_synergy_local.environment, { AGENTCTL_HOME: f.account });
+  assert.deepEqual(current.mcp.team_synergy_local.environment, { TSP_HOME: f.account });
   const client = await f.mcp(current.mcp.team_synergy_local.command.slice(3));
   const catalog = (await client.rpc('tools/list')).result.tools;
   assert.ok(catalog.some(tool => tool.name === 'request_code_analysis' && tool.annotations.readOnlyHint === false));
@@ -447,8 +447,8 @@ test('one-click Codex uses the native registration command without changing Hook
     "else if (method === 'get') console.log(JSON.stringify(servers.find(row => row.name === args[0])));",
     "else if (method === 'add') {",
     "  const [name, envFlag, env, separator, command, ...mcpArgs] = args;",
-    "  if (envFlag !== '--env' || !env.startsWith('AGENTCTL_HOME=') || separator !== '--') process.exit(1);",
-    "  servers.push({ name, enabled: true, transport: { type: 'stdio', command, args: mcpArgs, env: { AGENTCTL_HOME: env.slice(14) } } });",
+    "  if (envFlag !== '--env' || !env.startsWith('TSP_HOME=') || separator !== '--') process.exit(1);",
+    "  servers.push({ name, enabled: true, transport: { type: 'stdio', command, args: mcpArgs, env: { TSP_HOME: env.slice(14) } } });",
     "  writeFileSync(file, JSON.stringify(servers));",
     "} else process.exit(1);",
   ].join('\n'));

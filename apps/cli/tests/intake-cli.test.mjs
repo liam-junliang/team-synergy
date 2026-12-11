@@ -70,7 +70,7 @@ async function setup(t) {
   bindProject(root, projectCode, api);
   write(root, '.agent/repositories.local.yaml', `repositories:\n  - repository_code: "${repositoryCode}"\n    path: "code"\n    remote_name: "origin"\n`);
   async function run(args, extraEnv = {}) {
-    const child = spawn(process.execPath, [cli, 'intake', ...args], { cwd: root, env: { ...process.env, AGENTCTL_HOME: path.join(root, 'auth'), ACP_API_URL: api, ACP_TOKEN: 'intake-test-token', ACP_DEVICE_TOKEN: '', ACP_PRINCIPAL_CODE: '', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [cli, 'intake', ...args], { cwd: root, env: { ...process.env, TSP_HOME: path.join(root, 'auth'), TSP_API_URL: api, TSP_TOKEN: 'intake-test-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; let err = ''; child.stdout.on('data', chunk => { out += chunk; }); child.stderr.on('data', chunk => { err += chunk; });
     const status = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
     return { status, ...JSON.parse(out || assert.fail(err)) };
@@ -213,7 +213,7 @@ test('preview/status/list/apply/stop preserve project, plan and durable attempt 
 test('prepare fails closed for mismatched platform, absent repository, unsafe scope and incompatible skill before output', async t => {
   const { root, calls, state, run, prepare } = await setup(t);
   const before = calls.length;
-  assert.equal((await run(['prepare', '--repository', repositoryCode, '--scope', '.', '--out', 'out'], { ACP_API_URL: 'http://localhost:12345' })).error.code, 'intake_platform_mismatch');
+  assert.equal((await run(['prepare', '--repository', repositoryCode, '--scope', '.', '--out', 'out'], { TSP_API_URL: 'http://localhost:12345' })).error.code, 'intake_platform_mismatch');
   assert.equal((await run(['prepare', '--repository', 'E'.repeat(20), '--scope', '.', '--out', 'out'])).error.code, 'intake_repository_not_bound');
   for (const scope of ['../outside', '/absolute', 'C:/absolute', 'src\\windows', '.env', 'node_modules']) assert.equal((await prepare('out', [scope])).error.code, 'intake_scope_invalid');
   assert.equal(calls.length, before, 'Unsafe local arguments fail before requests');

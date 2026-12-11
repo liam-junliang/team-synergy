@@ -239,7 +239,7 @@ export function createNativeCaptureBridge(input: NativeCaptureBridgeConfig) {
   const args = (action: string) => [config.cliPath,'memory','native',action,'--harness',config.harness,
     '--host-session',config.hostSessionId,'--session',config.memorySession,'--owner',config.owner];
   const invoke = <T>(action: string, body?: unknown, extra: string[] = []) => new Promise<T>((resolve, reject) => {
-    const child = spawn(config.nodePath,[...args(action),...extra],{ cwd: config.cwd, env: { ...env, AGENTCTL_HOME: config.memberHome },
+    const child = spawn(config.nodePath,[...args(action),...extra],{ cwd: config.cwd, env: { ...env, TSP_HOME: config.memberHome },
       windowsHide: true, stdio: ['pipe','pipe','ignore'] });
     let output = '';
     const timer = setTimeout(() => child.kill(), action === 'drain' ? 65000 : 15000);
@@ -266,7 +266,7 @@ export function createNativeCaptureBridge(input: NativeCaptureBridgeConfig) {
     status: () => invoke<Awaited<ReturnType<typeof inspectNativeCapture>>>('status'),
     drain: () => invoke<Awaited<ReturnType<typeof drainNativeCapture>>>('drain'),
     kick() {
-      const child = spawn(config.nodePath,args('pump'),{ cwd: config.cwd,env: { ...env,AGENTCTL_HOME: config.memberHome },
+      const child = spawn(config.nodePath,args('pump'),{ cwd: config.cwd,env: { ...env,TSP_HOME: config.memberHome },
         windowsHide: true,detached: true,stdio: 'ignore' });
       child.once('error',() => undefined);
       child.unref();
@@ -297,7 +297,7 @@ export async function setupNativeCapture(input: { harness: unknown; hostSessionI
   const config={...base,auditFile:path.join(directory,'capture-audit.ndjson')};
   const configFile=path.join(directory,'capture.config.json');
   writeFileSync(configFile,JSON.stringify(config,null,2)+'\n',{mode:0o600});
-  const mcp={type:'local',command:[config.nodePath,config.cliPath,'memory','mcp'],environment:{AGENTCTL_HOME:config.memberHome,TSP_MEMORY_SESSION:config.memorySession}};
+  const mcp={type:'local',command:[config.nodePath,config.cliPath,'memory','mcp'],environment:{TSP_HOME:config.memberHome,TSP_MEMORY_SESSION:config.memorySession}};
   let profileFile:string;
   if(config.harness==='opencode'){
     const {opencodeNativePluginSource}=await import('./memory-opencode-capture.js');

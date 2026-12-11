@@ -29,7 +29,7 @@ async function nativeEnqueueProcess(t,f,event,onBusy=()=>{}) {
       catch(error){process.send({kind:'result',ok:false,code:error.code,errcode:error.errcode});}finally{process.disconnect();}});
     process.send({kind:'ready'});`;
   const child=spawn(process.execPath,['--input-type=module','-e',program],{cwd:f.config.cwd,
-    env:{...process.env,AGENTCTL_HOME:f.config.memberHome},windowsHide:true,stdio:['ignore','ignore','ignore','ipc']});
+    env:{...process.env,TSP_HOME:f.config.memberHome},windowsHide:true,stdio:['ignore','ignore','ignore','ipc']});
   t.after(()=>{if(child.exitCode===null)child.kill();});
   const done=once(child,'close'),ready=once(child,'message');
   const sqliteErrors=[];let result,notified=false;
@@ -91,7 +91,7 @@ async function fixture(t,harness='dsh',renewable=false) {
   t.after(async()=>{await new Promise(resolve=>server.close(resolve));assert.equal(path.dirname(directory),path.resolve(tmpdir()));rmSync(directory,{recursive:true,force:true});});
   async function loadConfig() {
     const child=spawn(process.execPath,[cliPath,'memory','native','config','--harness',harness,'--host-session','native-host'],{
-      cwd,env:{...process.env,AGENTCTL_HOME:memberHome,...(renewable?{ACP_DEVICE_TOKEN:'other-token',ACP_TOKEN:'other-principal'}:{})},
+      cwd,env:{...process.env,TSP_HOME:memberHome,...(renewable?{TSP_DEVICE_TOKEN:'other-token',TSP_TOKEN:'other-principal'}:{})},
       windowsHide:true,stdio:['ignore','pipe','ignore']});
     const finished=once(child,'close');let output='';child.stdout.setEncoding('utf8').on('data',b=>output+=b);
     assert.equal((await finished)[0],0);const parsed=JSON.parse(output);assert.equal(parsed.ok,true);
@@ -222,7 +222,7 @@ test('generated native profiles include capture, lifecycle and read-only MCP wit
   const f=await fixture(t);
   async function setup(harness,directory){
     const child=spawn(process.execPath,[cliPath,'memory','native','setup','--harness',harness,'--host-session','native-host','--output',directory],{
-      cwd:f.config.cwd,env:{...process.env,AGENTCTL_HOME:f.config.memberHome},windowsHide:true,stdio:['ignore','pipe','ignore']});
+      cwd:f.config.cwd,env:{...process.env,TSP_HOME:f.config.memberHome},windowsHide:true,stdio:['ignore','pipe','ignore']});
     const done=once(child,'close');let raw='';child.stdout.setEncoding('utf8').on('data',b=>raw+=b);
     const [code]=await done;return {code,...JSON.parse(raw)};
   }
@@ -259,7 +259,7 @@ test('older unconfirmed messages cannot hide the 101st valid native message',asy
     console.log(JSON.stringify({first:first.length,next:next.length,nextCursor:next[0].cursor,exact:exact.length,exactId:exact[0].nativeMessageId,accepted:result.accepted}));`;
   assert.ok(path.isAbsolute(source));
   const child=spawn(process.execPath,['--input-type=module','-e',program],{cwd:f.config.cwd,
-    env:{...process.env,AGENTCTL_HOME:f.config.memberHome},windowsHide:true,stdio:['pipe','pipe','ignore']});
+    env:{...process.env,TSP_HOME:f.config.memberHome},windowsHide:true,stdio:['pipe','pipe','ignore']});
   const done=once(child,'close');let raw='';child.stdout.setEncoding('utf8').on('data',b=>raw+=b);child.stdin.end(JSON.stringify(f.config));
   assert.equal((await done)[0],0);
   assert.deepEqual(JSON.parse(raw),{first:100,next:1,nextCursor:101,exact:1,exactId:'candidate-100',accepted:1});

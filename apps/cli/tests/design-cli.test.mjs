@@ -12,7 +12,7 @@ import { renderContextPackFromTask } from '../dist/pack.js';
 const cli = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 async function run(root, url, args) {
   const child = spawn(process.execPath, [cli, 'design', ...args], {
-    cwd: root, env: { ...process.env, AGENTCTL_HOME: path.join(root, 'auth'), ACP_API_URL: url, ACP_TOKEN: 'design-test-token', ACP_DEVICE_TOKEN: '', ACP_PRINCIPAL_CODE: '' },
+    cwd: root, env: { ...process.env, TSP_HOME: path.join(root, 'auth'), TSP_API_URL: url, TSP_TOKEN: 'design-test-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = ''; let errors = '';

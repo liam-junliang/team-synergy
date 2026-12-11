@@ -49,7 +49,7 @@ export async function withNativeOpenCodeCapture({ member, dir, memorySession, ow
       models: { [provider.alias]: { id: provider.model, name: provider.model, tool_call: true, limit: { context: 16384, output: 3072 } } },
     } },
     mcp: { tsp_memory: { type: 'local', command: [process.execPath, ...(mcpArgs ?? [cliPath, 'memory', 'mcp'])],
-      environment: { AGENTCTL_HOME: member.home, TSP_MEMORY_SESSION: memorySession, TSP_EVAL_GATEWAY_TOKEN: '', OPENCODE_CONFIG_CONTENT: '' }, timeout: 15000 } },
+      environment: { TSP_HOME: member.home, TSP_MEMORY_SESSION: memorySession, TSP_EVAL_GATEWAY_TOKEN: '', OPENCODE_CONFIG_CONTENT: '' }, timeout: 15000 } },
   };
   let proc, closed, base, sessionId, phase = 'profile_setup';
   const trace = [];

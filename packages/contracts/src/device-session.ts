@@ -32,7 +32,7 @@ const tokenPattern = /^[a-f0-9]{64}$/;
 const renewEarlyMs = 5 * 60_000;
 
 export function deviceSessionDirectory(): string {
-  return path.resolve(process.env.TSP_HOME?.trim() || process.env.AGENTCTL_HOME?.trim() || path.join(homedir(), '.agentctl'));
+  return path.resolve(process.env.TSP_HOME?.trim() || path.join(homedir(), '.team-synergy'));
 }
 
 export function readDeviceProfile(directory = deviceSessionDirectory()): DeviceProfile | null {
@@ -142,7 +142,7 @@ export function localDeviceSession(api: string, initial: DeviceProfile, director
   function readCurrent() {
     const current = readDeviceProfile(directory);
     if (!current || !sameDeviceProfile(profile, current) || normalizeApi(current.api_url) !== base
-      || process.env.ACP_DEVICE_SESSION_CODE && current.session_code !== process.env.ACP_DEVICE_SESSION_CODE) {
+      || process.env.TSP_DEVICE_SESSION_CODE && current.session_code !== process.env.TSP_DEVICE_SESSION_CODE) {
       throw new DeviceSessionError('auth_profile_changed', '本机设备授权已切换，请重新执行该命令');
     }
     profile = current;

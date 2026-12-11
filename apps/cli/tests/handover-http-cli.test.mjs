@@ -46,9 +46,9 @@ test('real HTTP CLI: two identities and Git clones continue a task, replay old-v
     writeFileSync(path.join(aRepo, 'new.txt'), 'Untracked required implementation\n');
     const indexBefore = readFileSync(path.join(aRepo, '.git', 'index'));
     const summary = path.join(ctx.tmp, 'reviewed-summary.json'); writeFileSync(summary, JSON.stringify({ goal: 'Continue A feature', completed: ['Implemented initial code'], remaining: ['Run fresh tests'], next_actions: ['Verify restored code'] }));
-    const cleanLeaseEnvironment = { ACP_DEVICE_TOKEN: '', ACP_RUN_LEASE_TOKEN: '', ACP_EXECUTION_EPOCH: '' };
-    const runA = (args) => ctx.runCli(args, { ...cleanLeaseEnvironment, AGENTCTL_HOME: aHome }, { cwd: aRepo });
-    const runB = (args, extra = {}) => ctx.runCli(args, { ...cleanLeaseEnvironment, AGENTCTL_HOME: bHome, ...extra }, { cwd: bRepo });
+    const cleanLeaseEnvironment = { TSP_DEVICE_TOKEN: '', TSP_RUN_LEASE_TOKEN: '', TSP_EXECUTION_EPOCH: '' };
+    const runA = (args) => ctx.runCli(args, { ...cleanLeaseEnvironment, TSP_HOME: aHome }, { cwd: aRepo });
+    const runB = (args, extra = {}) => ctx.runCli(args, { ...cleanLeaseEnvironment, TSP_HOME: bHome, ...extra }, { cwd: bRepo });
     const prepareArgs = ['task', 'handover', 'prepare', task.code, '--target', target.code, '--run', sourceRun.code, '--summary', summary, '--repo', aRepo, '--repository', repository.code, '--agent-stopped'];
     const wrongRepositoryArgs = [...prepareArgs]; wrongRepositoryArgs[wrongRepositoryArgs.indexOf(repository.code)] = testCode(9599);
     const wrongRepository = await runA(wrongRepositoryArgs);

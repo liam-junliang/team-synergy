@@ -41,7 +41,7 @@ function resetThroughCli(config: MemoryOpencodeLifecycleConfig, reason: Reason) 
   const env = Object.fromEntries(['SystemRoot', 'WINDIR', 'PATH', 'PATHEXT', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP']
     .filter(key => process.env[key]).map(key => [key, process.env[key]]));
   const output = execFileSync(config.nodePath ?? process.execPath, [config.cliPath, 'memory', 'context', 'reset', '--session', config.memorySession, '--reason', reason], {
-    cwd: config.cwd, env: { ...env, AGENTCTL_HOME: config.memberHome }, timeout: 15000, encoding: 'utf8',
+    cwd: config.cwd, env: { ...env, TSP_HOME: config.memberHome }, timeout: 15000, encoding: 'utf8',
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32768,
   });
   if ((JSON.parse(output) as { ok?: unknown }).ok !== true) throw unavailable();
@@ -94,7 +94,7 @@ export function createMemoryOpencodeLifecycle(input: MemoryOpencodeLifecycleConf
       const environment = value?.environment && typeof value.environment === 'object'
         ? value.environment as Record<string, unknown> : undefined;
       if (value?.type !== 'local' || environment?.TSP_MEMORY_SESSION !== config.memorySession ||
-          !sameDirectory(environment?.AGENTCTL_HOME, config.memberHome)) {
+          !sameDirectory(environment?.TSP_HOME, config.memberHome)) {
         faulted = true;
         throw new DomainError('memory_session_mismatch', 'OpenCode 的记忆连接与宿主聊天配置不匹配。');
       }

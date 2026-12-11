@@ -313,7 +313,23 @@ test('CLI Batch 1: task list filter/compact/verbose, partial requirement update 
   assert.equal(secretUrlDoctor.code, 0);
   assert.equal(secretUrlDoctor.stdout.includes('supersecret'), false);
 
-  // 5. TSP_API_URL + TSP_PRINCIPAL_CODE take priority over ACP_*
+  // 5. Legacy ACP_* / AGENTCTL_HOME env vars are no longer read (TSP_* only)
+  const legacyIgnoredRes = await runNodeCli(['doctor', '--offline'], {
+    ...baseEnv,
+    TSP_HOME: emptyHome,
+    AGENTCTL_HOME: homeDir,
+    ACP_API_URL: apiUrl,
+    ACP_PRINCIPAL_CODE: userCode,
+  }, unboundDir);
+  assert.equal(legacyIgnoredRes.code, 0, legacyIgnoredRes.stdout + legacyIgnoredRes.stderr);
+  const legacyIgnoredData = JSON.parse(legacyIgnoredRes.stdout).data;
+  assert.equal(legacyIgnoredData.healthy, false);
+  assert.ok(legacyIgnoredData.issues.some((i) => i.code === 'api_url_missing'));
+  assert.ok(legacyIgnoredData.issues.some((i) => i.code === 'legacy_env_vars_in_use'));
+  assert.ok(legacyIgnoredData.env.legacy_env_vars.includes('ACP_API_URL'));
+  assert.ok(legacyIgnoredData.env.legacy_env_vars.includes('AGENTCTL_HOME'));
+
+  // 6. TSP_API_URL + TSP_PRINCIPAL_CODE work cleanly even when stale ACP_* exist
   const whoamiRes = await runNodeCli(['whoami'], {
     ...baseEnv,
     TSP_API_URL: apiUrl,

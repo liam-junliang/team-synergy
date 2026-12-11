@@ -21,7 +21,7 @@ async function setup() {
   const project = await insertProject(ctx.db, { code: testCode(number++), teamId: team.id, name: 'Permissions project' });
   await ctx.db.update(schema.projects).set({ owner_principal_id: users.owner.id, created_by: users.owner.id, member_policy: 'private' }).where(eq(schema.projects.id, project.id));
   for (const [key, role] of [['owner', 'admin'], ['admin', 'admin'], ['member', 'member']]) await insertMember(ctx.db, { projectId: project.id, principalId: users[key].id, role, displayName: key });
-  const raw = (user, args) => ctx.runCli(args, { ACP_TOKEN: tokens[user], ACP_DEVICE_TOKEN: '', ACP_PRINCIPAL_CODE: '' }, { cwd: ctx.tmp });
+  const raw = (user, args) => ctx.runCli(args, { TSP_TOKEN: tokens[user], TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '' }, { cwd: ctx.tmp });
   const cli = async (user, args) => {
     const result = await raw(user, args);
     assert.ok(result.out.trim(), result.err);

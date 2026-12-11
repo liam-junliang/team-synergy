@@ -15,7 +15,7 @@ import { inspectNativeCapture } from '../../cli/dist/memory-native-capture.js';
 
 export async function localNativeOpenCodeCapture() {
   const directory = await mkdtemp(path.join(tmpdir(), 'tsp-native-opencode-local-'));
-  const originalDirectory = process.cwd(), previous = Object.fromEntries(['AGENTCTL_HOME', 'TSP_EVAL_GATEWAY_URL', 'TSP_EVAL_GATEWAY_TOKEN', 'TSP_EVAL_MODEL', 'TSP_EVAL_FAMILY'].map(key => [key, process.env[key]]));
+  const originalDirectory = process.cwd(), previous = Object.fromEntries(['TSP_HOME', 'TSP_EVAL_GATEWAY_URL', 'TSP_EVAL_GATEWAY_TOKEN', 'TSP_EVAL_MODEL', 'TSP_EVAL_FAMILY'].map(key => [key, process.env[key]]));
   const home = path.join(directory, 'member'), cwd = path.join(directory, 'project'), auditFile = path.join(directory, 'capture.jsonl');
   const events = new Map(); let requests = 0, modelRequests = 0;
   const server = createServer(async (req, res) => {
@@ -31,7 +31,7 @@ export async function localNativeOpenCodeCapture() {
     await mkdir(home); await mkdir(cwd);
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
     const base = 'http://127.0.0.1:' + server.address().port;
-    Object.assign(process.env, { AGENTCTL_HOME: home, TSP_EVAL_GATEWAY_URL: base + '/v1', TSP_EVAL_GATEWAY_TOKEN: 'local-provider-unused',
+    Object.assign(process.env, { TSP_HOME: home, TSP_EVAL_GATEWAY_URL: base + '/v1', TSP_EVAL_GATEWAY_TOKEN: 'local-provider-unused',
       TSP_EVAL_MODEL: 'workbuddy/deepseek-v4.1-flash', TSP_EVAL_FAMILY: 'deepseek-v4.1-flash' });
     writeAuthConfig({ api_url: base, user_code: '10000000000000000002', device_name: 'native-local-probe', device_token: 'local-native-capture-test-token' });
     bindProject(cwd, '10000000000000000001', base); process.chdir(cwd);

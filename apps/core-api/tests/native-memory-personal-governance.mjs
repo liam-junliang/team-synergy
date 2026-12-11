@@ -92,7 +92,7 @@ export function sharedDiscussionFacts(source, visibleRows, verifiedRows) {
 
 async function invokeTsp(member, args, input = '') {
   const child = spawn(process.execPath, [cli, ...args], { cwd: member.cwd, windowsHide: true,
-    env: { ...cleanEnv(), AGENTCTL_HOME: member.home, CODEX_HOME: member.codexHome }, stdio: ['pipe', 'pipe', 'pipe'] });
+    env: { ...cleanEnv(), TSP_HOME: member.home, CODEX_HOME: member.codexHome }, stdio: ['pipe', 'pipe', 'pipe'] });
   const done = once(child, 'close'); let out = ''; child.stdout.setEncoding('utf8').on('data', value => { out += value; }); child.stderr.resume();
   child.stdin.end(input); const timer = setTimeout(() => child.kill(), 75000);
   try { const [exit] = await done; check(exit === 0, 'cli_' + args.slice(0, 2).join('_') + '_failed');
@@ -104,7 +104,7 @@ async function invokeTsp(member, args, input = '') {
  * keeps source/state/hash metadata and receipts, never memory or model secrets. */
 async function relay(auditFile, memorySession) {
   check(path.isAbsolute(auditFile) && /^[A-Za-z0-9._:-]{1,160}$/u.test(memorySession), 'invalid_relay_binding');
-  const env = Object.fromEntries(['PATH', 'SystemRoot', 'AGENTCTL_HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'HOME']
+  const env = Object.fromEntries(['PATH', 'SystemRoot', 'TSP_HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'HOME']
     .filter(key => process.env[key]).map(key => [key, process.env[key]]));
   const child = spawn(process.execPath, ['--import', observer, cli, 'memory', 'mcp'], { windowsHide: true,
     env: { ...env, TSP_MEMORY_SESSION: memorySession, TSP_HANDOFF_HTTP_AUDIT: auditFile }, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -183,7 +183,7 @@ export async function runPersonalGovernance({ runId, includeOpenCode = false, na
   const stage = async (name, work) => { report.phase = name; await save(); const result = await work(); await save(); return result; };
   const projectionObserver = installProjectionObserver({ baseUrls: [cfg.openviking.baseUrl, cfg.tencent.baseUrl, cfg.tencent.coreBaseUrl],
     entries: report.engineRequests, context: () => ({ phase: report.phase }), save });
-  process.env.ACP_ALLOW_LEGACY_IDENTITY = '0'; process.env.TSP_MEMORY_ENABLED = '1';
+  process.env.TSP_ALLOW_LEGACY_IDENTITY = '0'; process.env.TSP_MEMORY_ENABLED = '1';
   process.env.TSP_MEMORY_PROVIDER = 'openai'; process.env.TSP_MEMORY_BASE_URL = gateway;
   process.env.TSP_MEMORY_API_KEY = process.env.TSP_EVAL_GATEWAY_TOKEN; process.env.TSP_MEMORY_MODEL = model;
   const wiki = async (operation, body, allowMissing = false) => {

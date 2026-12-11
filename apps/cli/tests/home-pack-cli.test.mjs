@@ -118,7 +118,7 @@ test('task attach fetches the bound home documents and makes all required roles 
     const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr);
   }
   const child = spawn(process.execPath, [cli, 'task', 'attach', 'task-one', '--profile', 'builder', '--workspace', root], {
-    cwd: root, env: { ...process.env, AGENTCTL_HOME: path.join(root, 'auth'), ACP_API_URL: `http://127.0.0.1:${server.address().port}`, ACP_TOKEN: 'home-test-token', ACP_DEVICE_TOKEN: '', ACP_PRINCIPAL_CODE: '' },
+    cwd: root, env: { ...process.env, TSP_HOME: path.join(root, 'auth'), TSP_API_URL: `http://127.0.0.1:${server.address().port}`, TSP_TOKEN: 'home-test-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = ''; let errors = '';
@@ -194,8 +194,8 @@ test('docs and legacy handoff list, search and show share original library route
 
 async function runLibraryCli(root, server, args, group = 'docs') {
   const child = spawn(process.execPath, [cli, group, ...args], { cwd: root, env: { ...process.env,
-    AGENTCTL_HOME: path.join(root, 'auth'), ACP_API_URL: `http://127.0.0.1:${server.address().port}`,
-    ACP_TOKEN: 'library-test-token', ACP_DEVICE_TOKEN: '', ACP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    TSP_HOME: path.join(root, 'auth'), TSP_API_URL: `http://127.0.0.1:${server.address().port}`,
+    TSP_TOKEN: 'library-test-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = ''; let errors = '';
   child.stdout.on('data', chunk => { output += chunk; }); child.stderr.on('data', chunk => { errors += chunk; });
   const status = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });

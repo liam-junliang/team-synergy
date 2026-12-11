@@ -10,7 +10,7 @@ import {fileURLToPath} from 'node:url';
 const config=JSON.parse(await readFile(process.argv[2],'utf8'));
 const cli=fileURLToPath(new URL('../../cli/dist/index.js',import.meta.url));
 const observer=new URL('native-memory-handoff-observer.mjs',import.meta.url).href;
-const env=Object.fromEntries(['PATH','SystemRoot','AGENTCTL_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME']
+const env=Object.fromEntries(['PATH','SystemRoot','TSP_HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','HOME']
   .filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
 if(config.mode==='full') env.TSP_MEMORY_CONTEXT_MODE='full';
 env.TSP_HANDOFF_HTTP_AUDIT=config.audit;
