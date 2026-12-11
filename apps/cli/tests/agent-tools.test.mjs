@@ -68,6 +68,28 @@ function workspaceClient(t, api, projectCode) {
   return { cwd, command, mcp, tool };
 }
 
+test('AC-S1-03 tsp mcp --agent isolates the four collaboration tools and keeps the derived token in process', async t => {
+  const observed = [];
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    observed.push({ path: req.url, auth: req.headers.authorization, input: JSON.parse(raw) });
+    res.end(JSON.stringify({ ok: true, data: req.url.endsWith('/derive')
+      ? { session_token: 'derived-only-secret', agent: { agent_code: source } } : { ok: true } }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => server.close());
+  const f = workspaceClient(t, 'http://127.0.0.1:' + server.address().port, project);
+  const frames = await f.mcp([{ id: 2, method: 'tools/list' },
+    { id: 3, method: 'tools/call', params: { name: 'list_project_agents', arguments: { projectCode: project } } }],
+  ['--agent', '@alice/codex']);
+  assert.deepEqual(frames[1].result.tools.map(v => v.name).sort(), ['list_project_agents', 'poll_agent_inbox', 'reply_agent_task', 'send_agent_message']);
+  assert.deepEqual(observed.map(o => [o.path, o.auth]), [
+    ['/agents/sessions/derive', 'Bearer member-device'], ['/agents/' + source + '/heartbeat', 'Bearer derived-only-secret'],
+    ['/agents/tools/list_project_agents', 'Bearer derived-only-secret'],
+  ]);
+  assert.equal(JSON.stringify(frames).includes('derived-only-secret'), false);
+  assert.equal(readFileSync(path.join(f.cwd, '..', 'account', 'auth.json'), 'utf8').includes('derived-only-secret'), false);
+});
+
 test('CLI retains the stdio schemas and adds the shared HTTP workspace tools', async t => {
   const f = await fixture(t);
   const cliTools = (await f.command(['tools', 'list'])).json().data;

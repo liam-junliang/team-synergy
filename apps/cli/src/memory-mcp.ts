@@ -10,6 +10,7 @@ import { AgentToolInputError, agentCapabilityDefinitions, agentRequiresMemoryTur
   platformSkillDefinitions, hasPlatformSkillCapability, executePlatformSkillCapability, type AgentToolOptions } from './agent-capabilities.js';
 import { createAgentConnection } from './agent-connection.js';
 import { MemoryTaskTurn, type RunToolMemoryTurn } from './memory-task.js';
+import { createCollaborationSession } from './collaboration-session.js';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const receiptSchema = { type: 'string', minLength: 1, maxLength: 64 };
@@ -384,8 +385,9 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
 }
 
 // MCP stdio uses newline-delimited JSON-RPC. Stdout contains protocol frames only.
-export async function serveMemoryMcp(options: AgentToolOptions & { memoryTaskId?: string; memoryTaskNeeds?: string } = {}) {
-  const strict = agentRequiresMemoryTurn(options);
+export async function serveMemoryMcp(options: AgentToolOptions & { agent?: string; memoryTaskId?: string; memoryTaskNeeds?: string } = {}) {
+  const handle = options.agent ?? (process.env.TSP_AGENT_SESSION_TOKEN ? process.env.TSP_AGENT_HANDLE : undefined);
+  const strict = !!handle || agentRequiresMemoryTurn(options);
   const taskId = options.memoryTaskId ?? process.env.TSP_MEMORY_TASK_ID;
   if (taskId !== undefined && (!strict || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/u.test(taskId))) {
     throw new DomainError('memory_task_invalid', '单题任务需要简短的任务 ID 和严格轮次模式。');
@@ -396,7 +398,8 @@ export async function serveMemoryMcp(options: AgentToolOptions & { memoryTaskId?
     throw new DomainError('memory_task_invalid', '指定取证要求时需要单题任务，类型支持 project_original 和 personal_preference。');
   }
   const task = taskId === undefined ? undefined : new MemoryTaskTurn(needs.data);
-  const session = createAgentToolSession(options, task);
+  const collaboration = handle ? await createCollaborationSession(handle, options) : undefined;
+  const session = collaboration ?? createAgentToolSession(options, task);
   let initialized = false;
   const reply = (id: unknown, fields: Record<string, unknown>) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...fields }) + '\n');
   const fail = (id: unknown, code: number, message: string) => reply(id, { error: { code, message } });
@@ -413,8 +416,8 @@ export async function serveMemoryMcp(options: AgentToolOptions & { memoryTaskId?
       if (typeof params.protocolVersion !== 'string') { fail(id, -32602, 'Missing protocolVersion'); return; }
       initialized = true;
       reply(id, { result: { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
-        capabilities: { tools: {}, ...(!strict ? { resources: {} } : {}) }, serverInfo: { name: 'tsp-memory', version: '0.3.1' },
-        instructions: [
+        capabilities: { tools: {}, ...(!strict ? { resources: {} } : {}) }, serverInfo: { name: collaboration ? 'tsp-agent' : 'tsp-memory', version: '0.3.1' },
+        instructions: collaboration ? '使用当前注册分身进行项目发现、委派、收件与回复。' : [
           ...(options.readOnly ? ['该 MCP 仅提供只读检索。'] : []),
           options.lockProject && options.projectCode ? '此连接固定当前项目。用 get_connection_context 核实账号和项目，后续调用沿用此项目。'
             : '平台连接与项目选择相互独立。首次需要项目资料但默认项目不明时，用 get_connection_context 查看账号和默认项目，list_projects 按操作者意图查找准确项目；随后在工具参数中传 projectCode，或使用启动 --project。不要自动选第一个项目，不要在 DSH 等宿主的安装目录创建工作区绑定。已明确项目后不必每题重复发现；不同项目的回执不能混用。',
@@ -425,7 +428,7 @@ export async function serveMemoryMcp(options: AgentToolOptions & { memoryTaskId?
         ].join('\n') } });
     } else if (msg.method === 'ping') reply(id, { result: {} });
     else if (!initialized) fail(id, -32002, 'Initialize the server first');
-    else if (msg.method === 'tools/list') reply(id, { result: { tools: listAgentTools(options, Boolean(task)) } });
+    else if (msg.method === 'tools/list') reply(id, { result: { tools: collaboration?.tools ?? listAgentTools(options, Boolean(task)) } });
     else if (msg.method === 'resources/list' || msg.method === 'resources/templates/list') {
       if (params.cursor !== undefined) { fail(id, -32602, 'Invalid cursor'); return; }
       reply(id, { result: msg.method === 'resources/list' ? { resources: strict ? [] : resources } : { resourceTemplates: [] } });

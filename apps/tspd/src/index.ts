@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
+import { AgentHandleSchema } from '@team-synergy/contracts';
 import { AgentdError, apiRequest, credentialFingerprint, matchesCredentialFingerprint, readApiConfig, type ApiConfig } from './api.js';
 import { isProcessAlive, journalPath, journals, readJournal, terminateProcessTree, writeJournal, type Journal, type Lease, type Session } from './runtime.js';
 
@@ -13,7 +14,7 @@ function failure(error: unknown): void {
   process.stdout.write(`${JSON.stringify({ ok: false, error: { code: error instanceof AgentdError ? error.code : 'internal_error', message: error instanceof Error ? error.message : String(error), ...(error instanceof AgentdError && error.details !== undefined ? { details: error.details } : {}) } }, null, 2)}\n`);
   process.exitCode = 1;
 }
-interface StartOptions { run: string; prompt?: string; agentCommand?: string; workspace?: string; leaseToken?: string; executionEpoch?: string; startKey?: string }
+interface StartOptions { run: string; agent?: string; prompt?: string; agentCommand?: string; workspace?: string; leaseToken?: string; executionEpoch?: string; startKey?: string }
 async function start(options: StartOptions, previous?: Session): Promise<Session> {
   const config = readApiConfig();
   const fingerprint = credentialFingerprint(config);
@@ -21,6 +22,11 @@ async function start(options: StartOptions, previous?: Session): Promise<Session
   if (context.status !== 'active') throw new AgentdError('run_not_active', `Run 当前不可启动：${context.status}`);
   const startKey = options.startKey ?? randomUUID();
   const local = journals().find(({ journal }) => journal.runCode === context.run_code && journal.startKey === startKey && matchesCredentialFingerprint(config, journal.credentialFingerprint));
+  const agentHandle = options.agent ?? (previous && journals().find(({ journal }) => journal.session.session_code === previous.session_code
+    && matchesCredentialFingerprint(config, journal.credentialFingerprint))?.journal.agentHandle);
+  if (agentHandle !== undefined && !AgentHandleSchema.safeParse(agentHandle).success) throw new AgentdError('invalid_agent_handle', '分身名称无效');
+  const handleKey = agentHandle?.replace(/^@/, '').toLowerCase();
+  if (local && local.journal.agentHandle !== handleKey) throw new AgentdError('conflict', '启动 key 已用于另一分身');
   if (local && options.agentCommand && options.agentCommand !== local.journal.session.agent_command) throw new AgentdError('conflict', '启动 key 已用于另一条命令');
   if (local && options.workspace && path.resolve(options.workspace) !== local.journal.workspace) throw new AgentdError('conflict', '启动 key 已用于另一工作区');
   if (local && options.prompt && path.resolve(options.prompt) !== local.journal.session.prompt_path) throw new AgentdError('conflict', '启动 key 已用于另一 Prompt');
@@ -33,6 +39,9 @@ async function start(options: StartOptions, previous?: Session): Promise<Session
   if (launchKind === 'default' && !existsSync(promptPath)) throw new AgentdError('prompt_not_found', `Prompt 文件不存在：${promptPath}`);
   const command = options.agentCommand ?? (launchKind === 'custom' ? previous?.agent_command : 'codex exec -');
   if (!command) throw new AgentdError('session_command_missing', '缺少 Agent 启动命令');
+  const derived = handleKey ? await apiRequest<{ session_token: string; agent: { agent_code: string } }>(
+    config, 'POST', '/agents/sessions/derive', { handle: handleKey }) : undefined;
+  if (handleKey && (!derived?.session_token || !derived.agent?.agent_code)) throw new AgentdError('invalid_agent_session', '服务端返回了无效分身会话');
   const suppliedToken = (options.leaseToken?.trim() || process.env.TSP_RUN_LEASE_TOKEN?.trim()) || undefined;
   const rawEpoch = options.executionEpoch ?? (process.env.TSP_EXECUTION_EPOCH?.trim() || context.execution_epoch);
   const epoch = Number(rawEpoch);
@@ -47,12 +56,13 @@ async function start(options: StartOptions, previous?: Session): Promise<Session
   // absolute profile directory before the detached process switches to repoPath.
   const currentSessionCode = config.localSession?.currentSessionCode();
   const file = journalPath(session.session_code);
-  const journal: Journal = { session, runCode: context.run_code, taskCode: context.task_code, workspace, repoPath, credentialFingerprint: fingerprint, lease, startKey, completed: false, exitCode: null, error: null, output: '', processId: null };
+  const journal: Journal = { session, agentHandle: handleKey, runCode: context.run_code, taskCode: context.task_code, workspace, repoPath, credentialFingerprint: fingerprint, lease, startKey, completed: false, exitCode: null, error: null, output: '', processId: null };
   writeJournal(file, journal);
   const child = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'supervisor.js'), file], {
     cwd: repoPath,
     env: { ...process.env, TSP_HOME: config.authDirectory, TSP_API_URL: config.apiUrl,
       TSP_DEVICE_TOKEN: currentSessionCode ? undefined : config.deviceToken,
+      TSP_AGENT_HANDLE: handleKey, TSP_AGENT_CODE: derived?.agent.agent_code, TSP_AGENT_SESSION_TOKEN: derived?.session_token,
       TSP_DEVICE_SESSION_CODE: currentSessionCode, TSP_DATABASE_URL: undefined },
     detached: true, windowsHide: true, stdio: 'ignore',
   });
@@ -97,7 +107,7 @@ async function stop(options: { session?: string; run?: string }) {
 }
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version as string;
 const program = new Command().name('tspd').description('通过设备鉴权 HTTP 管理本机 Agent Session').version(version).exitOverride();
-function launchOptions(command: Command): Command { return command.requiredOption('--run <run_code>', 'Run 编码').option('--prompt <file>', '本机 Prompt 文件').option('--agent-command <cmd>', '自定义本机 Agent 命令').option('--workspace <path>', '本机 Workspace 路径').option('--lease-token <token>', '执行租约，建议使用 TSP_RUN_LEASE_TOKEN').option('--execution-epoch <epoch>', '执行代数').option('--start-key <key>', '幂等启动 key'); }
+function launchOptions(command: Command): Command { return command.requiredOption('--run <run_code>', 'Run 编码').option('--agent <handle>', '使用注册分身派生短期协作会话').option('--prompt <file>', '本机 Prompt 文件').option('--agent-command <cmd>', '自定义本机 Agent 命令').option('--workspace <path>', '本机 Workspace 路径').option('--lease-token <token>', '执行租约，建议使用 TSP_RUN_LEASE_TOKEN').option('--execution-epoch <epoch>', '执行代数').option('--start-key <key>', '幂等启动 key'); }
 launchOptions(program.command('start')).action(async options => { try { print(await start(options)); } catch (error) { failure(error); } });
 launchOptions(program.command('resume')).action(async (options: StartOptions) => {
   try {

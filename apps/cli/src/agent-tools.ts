@@ -83,6 +83,7 @@ export function registerAgentToolCommands(program: Command, print: Print) {
     .option('--allow-personal-management', '显式开放本次本人记忆管理调用')
     .action((name, opts) => call(name, inputJson(opts.input), print, { ...opts, personalManagement: !!opts.allowPersonalManagement }, opts.project));
   experienceWriteFlags(program.command('mcp')).description('启动项目记忆、资料和代码检索 MCP stdio 服务')
+    .option('--agent <handle>', '使用设备派生短期分身会话，提供协作工具')
     .option('--project <code>', '默认项目编号；可由各工具的 projectCode 覆盖，不要求本机绑定')
     .option('--allow-personal-management', '额外开放本人记忆编辑/撤回；不扩大平台权限')
     .option('--read-only', '只开放读取工具')

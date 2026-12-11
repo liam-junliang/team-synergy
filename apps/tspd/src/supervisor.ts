@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import { spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { apiRequest, AgentdError, matchesCredentialFingerprint, readApiConfig } from './api.js';
 import { readJournal, terminateProcessTree, writeJournal, type Journal, type Lease } from './runtime.js';
 
 /** Diagnostic tail only; never advertised as a portable transcript. */
 class OutputTail {
+  constructor(private readonly agentToken?: string) {}
   private readonly lines: string[] = [];
   private readonly pending = new Map<'stdout'|'stderr', string>();
   append(source: 'stdout'|'stderr', text: string): void {
@@ -15,19 +17,31 @@ class OutputTail {
   }
   flush(): void { for (const source of ['stdout','stderr'] as const) { const value = this.pending.get(source); if (value) this.push(source, value); this.pending.set(source, ''); } }
   private push(source: string, value: string) { this.lines.push(`[${source}] ${value}`); if (this.lines.length > 50) this.lines.splice(0, this.lines.length - 50); }
-  value(): string { return this.lines.join('\n').slice(-32_000); }
+  value(): string {
+    const output = this.lines.join('\n');
+    return (this.agentToken ? output.replaceAll(this.agentToken, '[redacted]') : output).slice(-32_000);
+  }
 }
 async function supervise(file: string): Promise<void> {
   const config = readApiConfig();
   const journal: Journal = readJournal(file);
   if (journal.completed || !matchesCredentialFingerprint(config, journal.credentialFingerprint)) return;
+  const agentToken = process.env.TSP_AGENT_SESSION_TOKEN;
+  const agentCode = process.env.TSP_AGENT_CODE;
+  if (journal.agentHandle && (!agentToken || !agentCode)) throw new AgentdError('invalid_agent_session', '缺少分身会话凭据');
+  const heartbeat = agentToken && agentCode ? () => apiRequest({ ...config, deviceToken: agentToken, localSession: undefined }, 'POST',
+    '/agents/' + encodeURIComponent(agentCode) + '/heartbeat', {}) : undefined;
+  if (heartbeat) await heartbeat();
+  let lastHeartbeat = Date.now();
   // Check device, membership, epoch and token before any process is spawned.
   journal.lease = await apiRequest<Lease>(config, 'POST', `/runs/${journal.runCode}/lease/renew`, { lease_token: journal.lease.lease_token, execution_epoch: journal.lease.execution_epoch });
   journal.processId = process.pid; journal.session.process_id = process.pid; journal.session.status = 'running'; journal.startedAt = new Date().toISOString();
   writeJournal(file, journal);
   await apiRequest(config, 'POST', `/agent-sessions/${journal.session.session_code}/state`, { status: 'running', process_id: process.pid, lease_token: journal.lease.lease_token, execution_epoch: journal.lease.execution_epoch });
   const env = { ...process.env, TSP_DATABASE_URL: undefined,
-    TSP_RUN_CODE: journal.runCode, TSP_TASK_CODE: journal.taskCode, TSP_WORKSPACE_ROOT: journal.workspace, TSP_BRIEF_PATH: journal.session.prompt_path ?? '', TSP_RUN_LEASE_TOKEN: journal.lease.lease_token, TSP_EXECUTION_EPOCH: String(journal.lease.execution_epoch) };
+    TSP_RUN_CODE: journal.runCode, TSP_TASK_CODE: journal.taskCode, TSP_WORKSPACE_ROOT: journal.workspace, TSP_BRIEF_PATH: journal.session.prompt_path ?? '', TSP_RUN_LEASE_TOKEN: journal.lease.lease_token, TSP_EXECUTION_EPOCH: String(journal.lease.execution_epoch),
+    ...(agentToken ? { TSP_DEVICE_TOKEN: agentToken, TSP_TOKEN: undefined, TSP_DEVICE_SESSION_CODE: undefined, TSP_PRINCIPAL_CODE: undefined,
+      TSP_RUN_LEASE_TOKEN: undefined, TSPD_HOME: undefined, TSP_HOME: path.join(journal.workspace, '.agent', 'sessions', journal.session.session_code) } : {}) };
   let child: ChildProcess;
   if (journal.session.launch_kind === 'default') {
     if (!journal.session.prompt_path) throw new Error('默认 Agent 需要 Prompt 文件');
@@ -40,7 +54,7 @@ async function supervise(file: string): Promise<void> {
   } else child = spawn(journal.session.agent_command, { cwd: journal.repoPath, env, windowsHide: true, shell: true, detached: process.platform !== 'win32', stdio: ['ignore','pipe','pipe'] });
   journal.childProcessId = child.pid;
   writeJournal(file, journal);
-  const output = new OutputTail();
+  const output = new OutputTail(agentToken);
   let completed = false;
   let watchdogBusy = false;
   let watchdogError: string|null = null;
@@ -52,6 +66,7 @@ async function supervise(file: string): Promise<void> {
     watchdogBusy = true;
     try {
       journal.lease = await apiRequest<Lease>(config, 'POST', `/runs/${journal.runCode}/lease/renew`, { lease_token: journal.lease.lease_token, execution_epoch: journal.lease.execution_epoch });
+      if (heartbeat && Date.now() - lastHeartbeat >= 30_000) { await heartbeat(); lastHeartbeat = Date.now(); }
       await apiRequest(config, 'POST', `/agent-sessions/${journal.session.session_code}/state`, { status: 'running', process_id: process.pid, last_output: output.value(), lease_token: journal.lease.lease_token, execution_epoch: journal.lease.execution_epoch });
       if (!completed) save();
     } catch (error) {

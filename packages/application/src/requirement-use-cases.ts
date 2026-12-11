@@ -2,6 +2,7 @@ import { writeRequirement } from './intake-entity-writers.js';
 import { lockAggregate } from './aggregate-lock.js';
 import { assertProjectAccess, effectiveProjectMember, isProjectManager, visibleProjectIds } from './project-access.js';
 import { countTasksByRequirementIds, findTasksForRequirement } from './task-requirements.js';
+import { upsertUpstreamDrift } from './a2a-upstream-drift.js';
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import type { Db } from '@team-synergy/persistence';
 import { schema } from '@team-synergy/persistence';
@@ -649,6 +650,7 @@ export function createRequirementUseCases(db: Db) {
           document_id: nextDocumentId,
         }).where(eq(schema.requirements.id, requirement.id)).returning();
         if (!updatedRequirement) throw new DomainError('internal_error', '需求更新失败');
+        if (contentChanged) await upsertUpstreamDrift(tx, projectId, updatedRequirement);
 
         const audit = {
           entity_type: 'requirement',

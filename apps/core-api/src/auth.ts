@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createAuthUseCases } from '@team-synergy/application';
 import type { Db } from '@team-synergy/persistence';
 import { Readable } from 'node:stream';
+import { resolveRemoteMcpGrant, type RemoteMcpGrant } from './remote-mcp-authorization.js';
 import { isSafeMethod, readWebCookies, trustedWebOrigin, verifyWebCsrf, webCookieSecure } from './web-session.js';
 /** In-process only. An HTTP caller cannot set a property on the request prototype. */
 export const connectorReadPrincipal = Symbol('connector-read-principal');
@@ -26,7 +27,9 @@ declare module 'fastify' {
     authDeviceToken: string | null;
     authDeviceCode: string | null;
     authSessionCode: string | null;
-    authKind: 'bearer' | 'cookie' | 'legacy' | 'connector' | null;
+    authKind: 'bearer' | 'cookie' | 'legacy' | 'connector' | 'agent' | null;
+    agentGrant: RemoteMcpGrant | null;
+    agentResourceUrl: string | null;
     passwordChangeRequired: boolean;
   }
 }
@@ -45,19 +48,22 @@ export function hasAuthenticatedSession(request: FastifyRequest): boolean {
 
 /** Exact anonymous endpoints; release filenames remain validated by the distribution handler. */
 export function isPublicRoute(method: string, pathname: string): boolean {
+  if (method === 'GET' && /^\/(?:api\/)?\.well-known\/agent-card\.json$/.test(pathname)) return true;
   if (method === 'GET' && ((pathname === '/health' || pathname === '/ready') || ['/cli/manifest.json', '/cli/install.ps1', '/cli/install.sh'].includes(pathname))) return true;
   if (method === 'GET' && /^\/cli\/releases\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(pathname)) return true;
   return method === 'POST' && ['/auth/login', '/auth/password-login', '/auth/web/login', '/auth/device/start', '/auth/device/token', '/auth/device/refresh', '/security/csp-report'].includes(pathname);
 }
 
 /** Resolve Bearer credentials before routes, retaining x-principal-code for non-bearer transition flows. */
-export function registerAuthMiddleware(app: FastifyInstance, db: Db, connectorRoute: typeof isPublicRoute = () => false): void {
+export function registerAuthMiddleware(app: FastifyInstance, db: Db, connectorRoute: typeof isPublicRoute = () => false, resourceUrl?: string): void {
   const auth = createAuthUseCases(db);
   app.decorateRequest('principal', null);
   app.decorateRequest('authDeviceToken', null);
   app.decorateRequest('authDeviceCode', null);
   app.decorateRequest('authSessionCode', null);
   app.decorateRequest('authKind', null);
+  app.decorateRequest('agentGrant', null);
+  app.decorateRequest('agentResourceUrl', resourceUrl ?? null);
   app.decorateRequest('passwordChangeRequired', false);
 
   app.addHook('onRequest', async (request, reply) => {
@@ -112,6 +118,19 @@ export function registerAuthMiddleware(app: FastifyInstance, db: Db, connectorRo
     if (authorization !== undefined) {
       const match = /^Bearer\s+([^\s]+)$/i.exec(authorization);
       if (!match?.[1]) return unauthorized(reply);
+      if (/^tsp_(?:agent_(?:session_)?|mcp_)[0-9a-f]{64}$/.test(match[1])) {
+        if (request.method === 'GET' && /^\/(?:api\/)?\.well-known\/agent-card\.json$/.test(path)) return;
+        const agentRoute = /^\/(?:api\/)?a2a(?:\/|$)/.test(path) ||
+          (request.method === 'GET' && /^\/projects\/[^/]+\/agents$/.test(path)) ||
+          (request.method === 'POST' && /^\/agents\/(?:[^/]+\/heartbeat|tools\/[^/]+)$/.test(path));
+        if (!agentRoute) return unauthorized(reply);
+        const verified = await resolveRemoteMcpGrant(db, match[1], resourceUrl);
+        if (!verified?.agentCode || request.headers['x-agent-code'] || request.headers['x-principal-code']) return unauthorized(reply);
+        request.agentGrant = verified;
+        request.principal = verified.principalCode;
+        request.authKind = 'agent';
+        return;
+      }
       const resolved = await auth.resolveToken(match[1]);
       if (!resolved.ok) return unauthorized(reply);
       request.principal = resolved.data.principal_code;
@@ -120,7 +139,6 @@ export function registerAuthMiddleware(app: FastifyInstance, db: Db, connectorRo
       request.authSessionCode = resolved.data.session_code;
       request.authKind = 'bearer';
       request.passwordChangeRequired = resolved.data.password_change_required;
-      const path = request.url.split('?', 1)[0] ?? request.url;
       if (request.passwordChangeRequired && !new Set(['/auth/whoami', '/auth/password-change', '/auth/logout']).has(path)) {
         return reply.code(403).send({
           ok: false as const,

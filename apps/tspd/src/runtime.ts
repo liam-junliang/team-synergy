@@ -12,7 +12,7 @@ export interface Lease { lease_token: string; execution_epoch: number; expires_a
 export interface Journal {
   session: Session; runCode: string; taskCode: string; workspace: string; repoPath: string; credentialFingerprint: string;
   lease: Lease; startKey: string; completed: boolean; exitCode: number|null; error: string|null; output: string; processId: number|null;
-  childProcessId?: number; startedAt?: string;
+  childProcessId?: number; startedAt?: string; agentHandle?: string;
 }
 export function journalDirectory(): string { return process.env.TSPD_HOME?.trim() || path.join(deviceSessionDirectory(), 'tspd'); }
 export function journalPath(sessionCode: string): string {

@@ -13,13 +13,13 @@ import { remoteMcpResourceMetadataUrl } from './remote-mcp-oauth.js';
 import { fingerprintRemoteMcpTools, serviceVersion } from './remote-mcp-release.js';
 import { remoteMcpTools, type RemoteMcpRequest } from './remote-mcp-tools.js';
 
-const path = '/mcp';
+const paths = ['/mcp', '/api/mcp'];
 const methods = ['GET', 'POST', 'DELETE'] as const;
 const publicReads = new Set(['/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource', '/mcp/oauth/authorize']);
 const tokenMethods = new Set(['/mcp/oauth/register', '/mcp/oauth/token']);
 
 export function isPublicConnectorRoute(method: string, pathname: string): boolean {
-  return (pathname === path && methods.some(candidate => candidate === method)) ||
+  return (paths.includes(pathname) && methods.some(candidate => candidate === method)) ||
     (method === 'GET' && publicReads.has(pathname)) || ((method === 'POST' || method === 'OPTIONS') && tokenMethods.has(pathname));
 }
 
@@ -71,7 +71,7 @@ export function registerRemoteMcp(app: FastifyInstance, db: Db, resourceUrl: str
   const toolsForGrant = (grant: RemoteMcpGrant, token?: string) => remoteMcpTools(db, grant, memoryReader(app, grant), resource.origin,
     executeWorkspace, captureEnabled, token ? experienceWriteAuthorization(grant, token, resourceUrl) : undefined, requireTurn);
   registerRemoteMcpGrantRoutes(app, db, grant => fingerprintRemoteMcpTools(toolsForGrant(grant), grant.allowPersonalMemory));
-  app.route({ method: [...methods], url: path, logLevel: 'silent', bodyLimit: 128 * 1024,
+  for (const path of paths) app.route({ method: [...methods], url: path, logLevel: 'silent', bodyLimit: 128 * 1024,
     onRequest: hostHeaderValidation([resource.hostname]),
     handler: async (request, reply) => {
       reply.header('Cache-Control', 'no-store');
@@ -79,8 +79,9 @@ export function registerRemoteMcp(app: FastifyInstance, db: Db, resourceUrl: str
         return reply.code(403).send({ error: 'invalid_origin' });
       }
       const bearer = /^Bearer ([^\s]+)$/i.exec(request.headers.authorization ?? '');
-      const grant = bearer?.[1] ? await resolveRemoteMcpGrant(db, bearer[1], resourceUrl) : null;
-      if (!grant) {
+      const token = bearer?.[1];
+      const grant = token ? await resolveRemoteMcpGrant(db, token, resourceUrl) : null;
+      if (!grant || !token || (grant.agentCode && (request.headers['x-agent-code'] || request.headers['x-principal-code']))) {
         reply.header('WWW-Authenticate', `Bearer resource_metadata="${metadata}"${bearer ? ', error="invalid_token"' : ''}`);
         return reply.code(401).send({ error: bearer ? 'invalid_token' : 'authorization_required' });
       }
@@ -90,11 +91,19 @@ export function registerRemoteMcp(app: FastifyInstance, db: Db, resourceUrl: str
         const server = new McpServer({ name: 'team-synergy', version: serviceVersion }, {
           instructions: serverInstructions, capabilities: { tools: { listChanged: false } },
         });
-        for (const tool of toolsForGrant(grant, bearer?.[1])) {
+        for (const tool of toolsForGrant(grant, token)) {
           server.registerTool(tool.name, { description: tool.description, inputSchema: tool.schema, annotations: tool.annotations },
             async (args: unknown) => {
               try {
-                const result = await tool.execute(args);
+                let authorized = tool;
+                if (grant.agentCode) {
+                  const current = await resolveRemoteMcpGrant(db, token, resourceUrl);
+                  const available = current?.agentCode === grant.agentCode && current.principalCode === grant.principalCode
+                    ? toolsForGrant(current, token).find(candidate => candidate.name === tool.name) : undefined;
+                  if (!available) throw new DomainError('access_denied', '此分身连接已失效或权限已变更');
+                  authorized = available;
+                }
+                const result = await authorized.execute(args);
                 const data = result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : { data: result };
                 return { isError: false, structuredContent: data, content: [{ type: 'text' as const, text: JSON.stringify(data) }] };
               } catch (error) {

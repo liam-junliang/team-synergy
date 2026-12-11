@@ -410,6 +410,32 @@ test('start 使用注入命令启动并落库 running Session 与审计状态', 
   }
 });
 
+test('AC-S1-03 tspd --agent gives its child only the derived bearer and renews presence independently', async () => {
+  const f = await fixture();
+  try {
+    const command = f.command('scoped-agent', `
+      import assert from 'node:assert/strict';
+      const key = process.env.TSP_AGENT_SESSION_TOKEN;
+      assert.match(key, /^tsp_agent_session_[0-9a-f]{64}$/);
+      assert.equal(process.env.TSP_DEVICE_TOKEN, key);
+      assert.equal(process.env.TSP_RUN_LEASE_TOKEN, undefined);
+      const response = await fetch(process.env.TSP_API_URL + '/agents/' + process.env.TSP_AGENT_CODE + '/heartbeat',
+        { method: 'POST', headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' }, body: '{}' });
+      assert.equal(response.status, 200);
+      console.log('scoped heartbeat', key);
+    `);
+    const started = await parseSuccess(f.run(['start', '--run', CODES.run, '--agent', 'worker-one', '--agent-command', command]));
+    await waitForStatus(f, started.session_code, 'finished', 12000);
+    const journal = readFileSync(path.join(f.root, 'journal', started.session_code + '.json'), 'utf8');
+    assert.equal(journal.includes('tsp_agent_session_'), false);
+    assert.match(journal, /scoped heartbeat \[redacted\]/);
+    const [agent] = await f.db.select().from(schema.registeredAgents).where(eq(schema.registeredAgents.handle_key, 'worker-one'));
+    assert.ok(agent.last_heartbeat_at);
+    const sessions = await f.db.select().from(schema.agentDerivedSessions).where(eq(schema.agentDerivedSessions.agent_id, agent.id));
+    assert.equal(sessions.length, 1);
+  } finally { await f.cleanup(); }
+});
+
 test('resume 读回最近一次 Session 命令并创建关联的恢复记录', async () => {
   const f = await fixture();
   try {
