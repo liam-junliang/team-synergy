@@ -1,3 +1,4 @@
+import type { CreateRegisteredAgentInput, RegisteredAgentSummary } from '../../../packages/contracts/src/agent-network';
 import { fetchEnvelope } from './api';
 
 export type McpRefreshFailureReason = 'idle_expired' | 'authorization_expired' | 'authorization_revoked' | 'access_lost' | 'scope_changed' | 'refresh_token_reused';
@@ -6,6 +7,7 @@ export interface McpConnection {
   code: string;
   name: string;
   projectCode: string | null;
+  agentCode?: string;
   allowPersonalMemory: boolean;
   allowPersonalExperienceWrite?: boolean;
   allowProjectExperienceWrite?: boolean;
@@ -48,9 +50,14 @@ export interface McpAuthorizationRequest {
   requestedPersonalExperienceWrite?: boolean;
   requestedProjectExperienceWrite?: boolean;
   requestedPersonalPlugins?: boolean;
+  available_agents: RegisteredAgentSummary[];
 }
 
-export type McpAuthorizationDecision = { decision: 'deny' } | (Omit<CreateMcpConnectionInput, 'name'> & { decision: 'allow' });
+type McpAgentBinding = { agent_code?: never; new_agent?: never }
+  | { agent_code: string; new_agent?: never }
+  | { agent_code?: never; new_agent: CreateRegisteredAgentInput };
+
+export type McpAuthorizationDecision = { decision: 'deny' } | (Omit<CreateMcpConnectionInput, 'name'> & { decision: 'allow' } & McpAgentBinding);
 
 function authorizationRequestPath(request: string): string {
   return `/mcp/oauth/requests/${encodeURIComponent(request)}`;
@@ -72,6 +79,6 @@ export function createMcpConnection(input: CreateMcpConnectionInput): Promise<Ne
   return fetchEnvelope('/account/mcp-connections', { method: 'POST', body: JSON.stringify(input), cache: 'no-store' });
 }
 
-export function revokeMcpConnection(code: string): Promise<unknown> {
+export function revokeMcpConnection(code: string): Promise<{ code: string }> {
   return fetchEnvelope(`/account/mcp-connections/${encodeURIComponent(code)}`, { method: 'DELETE', cache: 'no-store' });
 }

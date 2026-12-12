@@ -5,6 +5,12 @@ import { withReadOnlySnapshot } from './read-only-snapshot.js';
 interface IntegrityRule { readonly name: string; readonly references: readonly string[]; readonly query: string }
 /** Explicit reviewed parent tables. Never infer SQL identifiers from caller input or payloads. */
 const parents = {
+  registered_agents: 'principal_id:users',
+  project_agent_bindings: 'project_id:projects agent_id:registered_agents created_by:users',
+  agent_derived_sessions: 'principal_id:users device_id:devices device_session_id:device_sessions agent_id:registered_agents',
+  a2a_threads: 'owner_principal_id:users project_id:projects task_id:tasks topic_id:requirement_topics source_private_thread_id:a2a_threads excerpt_published_thread_id:a2a_threads',
+  a2a_tasks: 'thread_id:a2a_threads requester_principal_id:users requester_agent_id:registered_agents target_principal_id:users target_agent_id:registered_agents gate_decided_by:users',
+  a2a_messages: 'thread_id:a2a_threads a2a_task_id:a2a_tasks sender_principal_id:users sender_agent_id:registered_agents',
   agent_plugin_saves: 'principal_id:users plugin_id:agent_plugins plugin_version_id:agent_plugin_versions',
   agent_plugin_targets: 'plugin_version_id:agent_plugin_versions artifact_id:agent_plugin_artifacts',
   agent_plugin_versions: 'plugin_id:agent_plugins created_by:users reviewed_by:users source_platform_version_id:agent_plugin_versions',
@@ -33,8 +39,8 @@ const parents = {
   memory_revocations: 'project_id:projects principal_id:users',
   project_memory_bindings: 'project_id:projects updated_by:users',
   project_memory_digests: 'project_id:projects',
-  remote_mcp_grants: 'project_id:projects principal_id:users oauth_client_id:remote_mcp_oauth_clients',
-  remote_mcp_oauth_requests: 'project_id:projects principal_id:users client_id:remote_mcp_oauth_clients',
+  remote_mcp_grants: 'project_id:projects principal_id:users agent_id:registered_agents oauth_client_id:remote_mcp_oauth_clients',
+  remote_mcp_oauth_requests: 'project_id:projects principal_id:users agent_id:registered_agents client_id:remote_mcp_oauth_clients',
   remote_mcp_oauth_refresh_tokens: 'grant_id:remote_mcp_grants',
   project_material_index_events: 'project_id:projects',
   project_material_index_versions: 'project_id:projects',
@@ -112,7 +118,7 @@ const parents = {
   workspaces: 'run_id:runs',
 } as const;
 
-const identifier = (name: string) => { if (!/^[a-z_]+$/.test(name)) throw new Error('Invalid integrity catalog'); return `"${name}"`; };
+const identifier = (name: string) => { if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error('Invalid integrity catalog'); return `"${name}"`; };
 const rule = (name: string, query: string, ...references: string[]): IntegrityRule => Object.freeze({ name, query, references: Object.freeze(references) });
 const reference = (table: string, column: string, target: string, filter = '', suffix = '') => rule(`${table}.${column}${suffix}`,
   `SELECT count(*)::text AS count FROM ${identifier(table)} s WHERE s.${identifier(column)} IS NOT NULL ${filter} AND NOT EXISTS (SELECT 1 FROM ${identifier(target)} p WHERE p.id = s.${identifier(column)})`, `${table}.${column}`);
@@ -128,6 +134,7 @@ const auditTypes = {
   requirement_topic_entry: 'requirement_topic_entries', requirement_document_review: 'requirement_document_reviews',
   requirement_baseline: 'requirement_baselines', architecture_document: 'architecture_documents', design_prototype: 'design_prototypes',
   remote_mcp_connection: 'remote_mcp_grants', agent_plugin: 'agent_plugins',
+  a2a_thread: 'a2a_threads',
   test_case: 'test_cases', test_asset: 'test_assets', test_execution: 'test_executions', skill: 'skills', system_agent_job: 'system_agent_jobs', system_settings: 'system_settings', intake_batch: 'intake_batches',
 } as const;
 const polymorphic = Object.entries(auditTypes).map(([kind, target]) => reference('audit_events', 'entity_id', target, `AND s.entity_type = '${kind}'`, `.${kind}`));
@@ -141,6 +148,25 @@ for (const [table, column, discriminator] of [['skills', 'scope_id', 'scope_type
 const sameScope = (table: string, column: string, target: string, scope = 'project_id', targetScope = scope) => rule(`${table}.${column}.same_${scope}`,
   `SELECT count(*)::text AS count FROM ${identifier(table)} s JOIN ${identifier(target)} p ON p.id=s.${identifier(column)} WHERE s.${identifier(scope)} IS DISTINCT FROM p.${identifier(targetScope)}`, `${table}.${column}`);
 const scopeRules = [
+  sameScope('remote_mcp_grants', 'agent_id', 'registered_agents', 'principal_id'),
+  sameScope('remote_mcp_oauth_requests', 'agent_id', 'registered_agents', 'principal_id'),
+  sameScope('agent_derived_sessions', 'agent_id', 'registered_agents', 'principal_id'),
+  sameScope('agent_derived_sessions', 'device_id', 'devices', 'principal_id'),
+  sameScope('agent_derived_sessions', 'device_session_id', 'device_sessions', 'device_id'),
+  sameScope('a2a_tasks', 'requester_agent_id', 'registered_agents', 'requester_principal_id', 'principal_id'),
+  sameScope('a2a_tasks', 'target_agent_id', 'registered_agents', 'target_principal_id', 'principal_id'),
+  rule('a2a_tasks.inbox_cursor_id.delivery', `SELECT count(*)::text AS count FROM a2a_tasks t
+    WHERE t.inbox_cursor_id <> 0 AND NOT EXISTS (SELECT 1 FROM a2a_messages m WHERE m.id=t.inbox_cursor_id
+    AND m.thread_id=t.thread_id AND (m.a2a_task_id IS NULL OR m.a2a_task_id=t.id))`, 'a2a_tasks.inbox_cursor_id'),
+  sameScope('a2a_messages', 'sender_agent_id', 'registered_agents', 'sender_principal_id', 'principal_id'),
+  sameScope('a2a_messages', 'a2a_task_id', 'a2a_tasks', 'thread_id'),
+  rule('a2a_tasks.thread_id.private_owner', `SELECT count(*)::text AS count FROM a2a_tasks t JOIN a2a_threads h ON h.id=t.thread_id
+    WHERE h.visibility='private' AND (t.requester_principal_id<>h.owner_principal_id OR t.target_principal_id<>h.owner_principal_id)`, 'a2a_tasks.thread_id'),
+  rule('a2a_messages.thread_id.private_owner', `SELECT count(*)::text AS count FROM a2a_messages m JOIN a2a_threads h ON h.id=m.thread_id
+    WHERE h.visibility='private' AND m.sender_principal_id<>h.owner_principal_id`, 'a2a_messages.thread_id'),
+  ...[['source_private_thread_id', 'private'], ['excerpt_published_thread_id', 'public']].map(([column, visibility]) =>
+    rule(`a2a_threads.${column}.excerpt_scope`, `SELECT count(*)::text AS count FROM a2a_threads s JOIN a2a_threads p ON p.id=s.${column}
+      WHERE p.visibility<>'${visibility}' OR p.owner_principal_id<>s.owner_principal_id`, `a2a_threads.${column}`)),
   sameScope('code_understanding_runs','repository_id','project_repositories'),
   sameScope('code_hosted_analysis_jobs','repository_id','project_repositories'),
   rule('code_hosted_analysis_jobs.run_code', 'SELECT count(*)::text AS count FROM code_hosted_analysis_jobs j WHERE j.run_code IS NOT NULL AND NOT EXISTS (SELECT 1 FROM code_understanding_runs r WHERE r.code=j.run_code)', 'code_hosted_analysis_jobs.run_code'),
@@ -202,12 +228,15 @@ const taskProject = 'SELECT t.id,f.project_id FROM tasks t JOIN features f ON f.
 const runProject = `SELECT r.id,t.project_id FROM runs r JOIN (${taskProject}) t ON t.id=r.task_id`;
 const projectScopes: Record<string,string> = {
   projects: 'SELECT id,id AS project_id FROM projects', requirements: requirementProject, tasks: taskProject, runs: runProject,
+  project_agent_bindings: 'SELECT id,project_id FROM project_agent_bindings',
+  a2a_threads: 'SELECT id,project_id FROM a2a_threads',
 };
 for (const table of ['project_repositories','project_workspaces','project_document_folders','project_documents','system_agent_jobs','code_hosted_analysis_jobs',
   'project_modules','project_phases','project_milestones','requirement_documents','requirement_ideas','requirement_topics','design_prototypes',
   'architecture_documents','features','requirement_baselines','context_snapshots','artifacts','context_graphs','test_cases','test_assets',
   'test_executions','agent_plugins','intake_batches','intake_bindings','project_skill_installations','memory_capture_jobs','memory_capture_receipts','memory_read_turns','memory_revocations','memory_experiences','memory_experience_events','project_memory_bindings','project_memory_digests','remote_mcp_grants']) projectScopes[table] = `SELECT id,project_id FROM ${table}`;
 for (const [table,column,target] of [
+  ['a2a_tasks','thread_id','a2a_threads'],['a2a_messages','thread_id','a2a_threads'],
   ['memory_fragments','receipt_id','memory_capture_receipts'],['memory_projection_jobs','fragment_id','memory_fragments'],
   ['memory_experience_revisions','experience_id','memory_experiences'],['memory_experience_evidence','revision_id','memory_experience_revisions'],
   ['project_document_revisions','document_id','project_documents'],['requirement_document_revisions','document_id','requirement_documents'],

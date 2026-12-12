@@ -21,3 +21,4 @@ export * from './agent-actions.js';
 export * from './agent-tool-catalog.js';
 export * from './task-web-workflow.js';
 export * from './plugins.js';
+export * from './agent-network.js';

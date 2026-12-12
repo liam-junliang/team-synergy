@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import {
   createCodeUnderstandingUseCases, createMemberUseCases, createMemoryExperienceUseCases, createPluginUseCases, createProjectMaterialQueryUseCases,
   createProjectUseCases, createProjectUseCasesProject, createProjectWikiGraphUseCases, createPublicCode, createTaskService, createTaskWebDelivery,
@@ -16,7 +16,9 @@ import {
   TaskSourceSchema, TaskStartReviewCommandSchema, TaskStatusSchema,
   agentWorkspaceActions, agentWorkspaceInputSchema, agentWorkspaceRoleAllows, normalizeMemoryReadTurnToolInput, pluginHosts, pluginScopes,
 } from '@team-synergy/contracts';
-import { DomainError } from '@team-synergy/domain';
+import { collaborationTools, DomainError } from '@team-synergy/domain';
+import { agentProjectAccess, listProjectAgents } from './agent-identity.js';
+import { activeAgent, agentProjectIds, sendAgentMessage, replyAgentTask, pollAgentInbox, unreadAgentInboxCount } from './a2a-messaging.js';
 import { schema, type Db } from '@team-synergy/persistence';
 import type { CheckExperienceWrite, RemoteMcpGrant } from './remote-mcp-authorization.js';
 import type { ExecuteWorkspaceAction } from './agent-workspace-actions.js';
@@ -127,7 +129,9 @@ function capability<S extends z.ZodType>(
       if (!parsed.success) throw new DomainError('validation_failed', parsed.error.issues.map(issue =>
         `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
       const result = await action(parsed.data);
-      if (Buffer.byteLength(JSON.stringify(result) ?? '', 'utf8') > 128_000) {
+      // The inbox bounds its page while locking and acknowledging the returned messages.
+      // A single valid message can exceed 128 KB across its independently budgeted fields.
+      if (name !== 'poll_agent_inbox' && Buffer.byteLength(JSON.stringify(result) ?? '', 'utf8') > 128_000) {
         if (write) return workspaceWriteReceipt(result);
         // A read can be requested again with a smaller page.
         throw new DomainError('agent_output_too_large', '结果超过 128 KB，请缩小查询范围或分页读取');
@@ -135,6 +139,20 @@ function capability<S extends z.ZodType>(
       return result;
     },
   };
+}
+
+export function collaborationCapabilities(db: Db, grant: RemoteMcpGrant) {
+  const { list_project_agents: list, send_agent_message: send, poll_agent_inbox: poll, reply_agent_task: reply } = collaborationTools;
+  return [
+    capability('projects', 'list_project_agents', list.description, list.schema, async ({ projectCode }) => {
+      const project = projectCode ?? grant.projectCode;
+      if (!project) throw new DomainError('connector_project_required', '请选择项目');
+      return { agents: await listProjectAgents(db, grant, project) };
+    }),
+    capability('tasks', 'send_agent_message', send.description, send.schema, args => sendAgentMessage(db, grant, args), { idempotentHint: false }),
+    capability('tasks', 'poll_agent_inbox', poll.description, poll.schema, args => pollAgentInbox(db, grant, args.limit, args.projectCode), { idempotentHint: false }),
+    capability('tasks', 'reply_agent_task', reply.description, reply.schema, args => replyAgentTask(db, grant, args), { idempotentHint: false }),
+  ];
 }
 
 export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcpRequest, webOrigin: string,
@@ -173,6 +191,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
   }
 
   async function projectAccess(projectCode: string, principal: Awaited<ReturnType<typeof currentPrincipal>>) {
+    if (grant.agentCode) await agentProjectAccess(db, grant, projectCode);
     if (grant.projectCode && projectCode !== grant.projectCode) {
       throw new DomainError('connector_project_mismatch', '此连接只能使用原授权项目');
     }
@@ -255,15 +274,21 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
   }
 
   const workspace = agentWorkspaceActions
-    .filter(action => (action.scope !== 'account' || accountScoped) &&
+    .filter(action => (action.scope !== 'account' || (accountScoped && !grant.agentCode)) &&
       ((action.scope === 'project' && action.method === 'GET' && !action.requiresWorkspacePermission) || grant.allowWorkspaceWrite))
     .map(action => ({ action, tool: capability(action.module, action.name, action.description,
       agentWorkspaceInputSchema(action, grant.projectCode), async input => {
         if (!executeWorkspace) throw new DomainError('agent_action_unavailable', '平台动作暂时不可用');
+        if (grant.agentCode) {
+          const target = input.projectCode ?? grant.projectCode;
+          if (typeof target !== 'string') throw new DomainError('connector_project_required', '请选择项目');
+          await agentProjectAccess(db, { ...grant, allowTaskWrite: Boolean(grant.allowWorkspaceWrite) }, target, action.method !== 'GET');
+        }
         return dataOf(await executeWorkspace(action, input, grant));
       }, action.method === 'GET' ? undefined : { idempotentHint: false, destructiveHint: action.destructive ?? false }) }));
 
   const read = [
+    ...(grant.agentCode ? collaborationCapabilities(db, grant) : []),
     capability('projects', 'read_connector_skill', '读取内置 Connector 技能。空参数返回入门流程，传 module 查看该模块各工具的用法、参数、结果和示例。无需 projectCode。',
       z.strictObject({ module: RemoteMcpToolModuleSchema.optional() }), async ({ module }) => {
         const path = module ? `references/${module}.md` : 'SKILL.md';
@@ -286,6 +311,9 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       const toolsetRevision = fingerprintRemoteMcpTools(tools, grant.allowPersonalMemory);
       const toolsetChanged = knownToolsetRevision === undefined ? null : knownToolsetRevision !== toolsetRevision;
       const identity = {
+        ...(grant.agentCode ? { agentCode: grant.agentCode, agentProfile: grant.agentProfile,
+          unreadInboxCount: await unreadAgentInboxCount(db, grant),
+          inboxSseUrl: new URL('/api/a2a/agents/' + grant.agentCode + '/inbox/events', webOrigin).href } : {}),
         userCode: principal.code, account: principal.account, displayName: principal.display_name,
         connectionScope: accountScoped ? 'account' : 'project',
         allowPersonalMemory: grant.allowPersonalMemory, allowTaskWrite: grant.allowTaskWrite,
@@ -309,8 +337,11 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       z.strictObject({ query: text(256).optional(), limit: z.int().min(1).max(100).default(40) }), async ({ query, limit }) => {
       const principal = await currentPrincipal();
       const projects = await projectRegistry.listProjects(principal.code);
+      const allowedIds = grant.agentCode ? await agentProjectIds(db, await activeAgent(db, grant.agentCode, principal.code), grant.projectCode) : null;
+      const allowed = allowedIds ? new Set((await db.select({ code: schema.projects.code }).from(schema.projects)
+        .where(inArray(schema.projects.id, allowedIds))).map(project => project.code)) : null;
       const sought = query?.toLocaleLowerCase();
-      const matches = projects.filter(row => row.status === 'active' && (!grant.projectCode || row.project_code === grant.projectCode) &&
+      const matches = projects.filter(row => row.status === 'active' && (!allowed || allowed.has(row.project_code)) && (!grant.projectCode || row.project_code === grant.projectCode) &&
         (!sought || [row.project_code, row.name, row.team_name].some(value => value.toLocaleLowerCase().includes(sought))));
       const items = matches.slice(0, limit).map(row => ({
         projectCode: row.project_code, name: row.name, teamCode: row.team_code, teamName: row.team_name,

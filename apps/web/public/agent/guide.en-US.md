@@ -161,7 +161,7 @@ tsp memory native doctor --harness HARNESS
 
 To stop capture in this workspace, run `tsp memory native uninstall --harness HARNESS`. It removes only platform-managed capture entries and keeps other plugins and queued records.
 
-Check host registration, local queuing, platform receipt, processing, and retrieval in order. `doctor` reports local status. Platform capture and processing records, the project Wiki knowledge graph, and your personal memory tree are consolidated under **Agent integrations → Memory** (`/agent/memory`); keep shared project material and private preferences separate.
+Check host registration, local queuing, platform receipt, processing, and retrieval in order. `doctor` reports local status. Platform capture and processing records, the project Wiki knowledge graph, and your personal memory tree are consolidated under **Agent Center → Memory** (`/agent/memory`); keep shared project material and private preferences separate.
 
 ## 6. Draft and assign the task
 

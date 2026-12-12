@@ -36,11 +36,22 @@ const published = {
   can_edit: false, can_review: false, can_archive: false, release,
 };
 
+const collabPath = '/plugins/platform/team-synergy-collab';
+const collabArtifacts = ['codex', 'claudecode', 'dsh'].map(host => ({
+  host, filename: `team-synergy-collab-${host}.${host === 'dsh' ? 'tgz' : 'zip'}`,
+  installation_instructions: 'Use /inbox', sha256: 'a'.repeat(64), size_bytes: 512,
+}));
+const collabBundle = {
+  manifest: { plugin: 'team-synergy-collab', version: '1.0.0', artifacts: collabArtifacts },
+  downloads: Object.fromEntries(collabArtifacts.map(({ host }) => [host, `${collabPath}/targets/${host}/download`])),
+};
+
 function render(props, record, versions = record?.release ? [record.release] : [], nextCursor = null, detailRecord = record) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const scopes = { market: 'platform', my: 'personal', project: 'project' };
   const scope = scopes[props.view];
   const project = scope === 'project' ? props.projectCode : undefined;
+  client.setQueryData(['plugins', 'U', 'collab-bundle'], collabBundle);
   client.setQueryData(['plugins', 'U', 'list', scope, project, '', props.initialSkillCode ? 'Diagram Design' : '', props.administration ?? false], {
     pages: [{ items: record ? [record] : [], can_create: false, next_cursor: nextCursor }], pageParams: [undefined],
   });
@@ -71,6 +82,24 @@ test('market shows the fixed hosted download and linked built-in skill', () => {
   assert.ok(html.includes('/agent/skills?skill_view=platform&amp;skill=SKILL1'));
   assert.ok(html.includes('收藏此版本'));
   assert.doesNotMatch(html, /发布版本|上传安装包|下架插件/);
+});
+
+test('an empty plugin market offers all three collaboration archives directly from release metadata', async t => {
+  const request = t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url, '/api' + collabPath);
+    return Response.json({ ok: true, data: collabBundle });
+  });
+  assert.deepEqual(await pluginApi.getCollabPluginBundle(), collabBundle);
+  assert.equal(request.mock.callCount(), 1);
+  const html = render({ view: 'market' });
+  assert.match(html, /Team Synergy 协作插件/);
+  assert.match(html, /1\.0\.0/);
+  for (const artifact of collabArtifacts) {
+    assert.ok(html.includes(`href="/api${collabBundle.downloads[artifact.host]}" download="${artifact.filename}"`));
+    assert.ok(html.includes(`下载 ${pluginApi.pluginHostLabels[artifact.host]} 插件`));
+  }
+  assert.doesNotMatch(render({ view: 'my' }), /team-synergy-collab/);
+  assert.doesNotMatch(render({ view: 'project', projectCode: 'P1' }), /team-synergy-collab/);
 });
 
 test('project review and platform-source submission expose their own actions', () => {

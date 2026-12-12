@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { and, eq, isNull } from 'drizzle-orm';
@@ -8,6 +7,7 @@ import { maxPluginArtifactBytes, pluginActions, pluginHosts, pluginKinds, plugin
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { unauthorized } from '../auth.js';
+import { bundledArtifacts, readCollabPlugin, readVerifiedArtifacts } from '../bundled-plugins.js';
 import { inspectPluginArchive } from '../plugin-archive-inspection.js';
 
 const code = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{20}$/u);
@@ -50,10 +50,7 @@ const diagramDesignManifest = z.object({
   upstream: z.object({
     repository: z.literal('https://github.com/cathrynlavery/diagram-design'), commit: z.string().regex(/^[a-f\d]{40}$/u),
   }),
-  artifacts: z.array(z.object({
-    host, filename, format: z.enum(['zip', 'tgz']), sha256: z.string().regex(/^[a-f\d]{64}$/u),
-    size_bytes: z.number().int().positive().max(maxPluginArtifactBytes), installation_instructions: z.string().max(4000),
-  })).length(pluginHosts.length),
+  artifacts: bundledArtifacts,
 });
 const nativeSmoke = {
   version: '2.6.192', commit: '8a6398c954b61fd98e0a7cfbd4f384ec10e1b7d6',
@@ -95,17 +92,7 @@ async function readDiagramDesign() {
     const directory = new URL('../../dist/diagram-design-plugins/', import.meta.url);
     const bytes = await readFile(new URL('manifest.json', directory), 'utf8');
     const manifest = diagramDesignManifest.parse(JSON.parse(bytes));
-    if (new Set(manifest.artifacts.map(artifact => artifact.host)).size !== pluginHosts.length) throw new Error('duplicate targets');
-    const artifacts = await Promise.all(manifest.artifacts.map(async artifact => {
-      const expectedFormat = artifact.host === 'dsh' ? 'tgz' : 'zip';
-      if (artifact.format !== expectedFormat ||
-          artifact.filename !== `diagram-design-${manifest.version}-${artifact.host}.${expectedFormat}`) throw new Error('invalid target');
-      const bytes = await readFile(new URL(artifact.filename, directory));
-      if (bytes.length !== artifact.size_bytes || createHash('sha256').update(bytes).digest('hex') !== artifact.sha256) {
-        throw new Error('archive hash mismatch');
-      }
-      return { host: artifact.host, filename: artifact.filename, bytes };
-    }));
+    const artifacts = await readVerifiedArtifacts(directory, `diagram-design-${manifest.version}`, manifest.artifacts);
     return {
       release: {
         name: 'Diagram Design', version: manifest.version, license: 'MIT',
@@ -193,6 +180,23 @@ export function registerPluginRoutes(app: FastifyInstance, db: Db): void {
     }));
     scope.delete('/plugins/:code/save', route(async (principalCode, request) => {
       return plugins.unsave({ principalCode, ...parse(codeParam, request.params) });
+    }));
+    const collabPath = '/plugins/platform/team-synergy-collab';
+    scope.get(collabPath, route(async () => {
+      const { manifest } = await readCollabPlugin();
+      return { manifest, downloads: Object.fromEntries(manifest.artifacts.map(artifact =>
+        [artifact.host, `${collabPath}/targets/${artifact.host}/download`])) };
+    }));
+    scope.get(collabPath + '/targets/:host/download', route(async (_principalCode, request, reply) => {
+      const target = parse(z.object({ host }), request.params);
+      const { artifacts } = await readCollabPlugin();
+      const file = artifacts.find(artifact => artifact.host === target.host);
+      if (!file) throw new DomainError('plugin_bundle_unavailable', '当前部署的协作插件安装包缺失或校验失败');
+      reply.type('application/octet-stream')
+        .header('Content-Disposition', `attachment; filename="${file.filename}"`)
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('X-Artifact-SHA256', file.sha256)
+        .send(file.bytes);
     }));
     scope.post('/plugins/platform/diagram-design/import', route(async (principalCode) => {
       const [admin] = await db.select({ id: schema.users.id }).from(schema.users).where(and(

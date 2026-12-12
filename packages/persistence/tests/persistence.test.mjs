@@ -325,6 +325,80 @@ test('迁移可重复执行：空库顺序迁移到最新版本后表数量稳�
   }
 });
 
+test('0078 upgrades legacy grants in place and enforces agent ownership for credentials and sessions', async () => {
+  const previous = await freshDbThrough(77);
+  let ownerId, grantCode;
+  try {
+    const { user } = await seedIdentityBase(previous);
+    ownerId = user.id;
+    const row = await previous.$client.query(`INSERT INTO remote_mcp_grants(principal_id,name,token_hash,expires_at)
+      VALUES ($1,'legacy',repeat('a',64),now()+interval '1 hour') RETURNING code`, [ownerId]);
+    grantCode = row.rows[0].code;
+  } finally { await closeDb(previous); }
+  await withDb(async db => {
+    const q = (sql, values) => db.$client.query(sql, values).then(result => result.rows[0]);
+    assert.deepEqual(await q('SELECT code,agent_id FROM remote_mcp_grants WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now()', ['a'.repeat(64)]),
+      { code: grantCode, agent_id: null });
+    const other = await q("INSERT INTO users(account,display_name,created_at) VALUES ('agent-test-2','second',now()) RETURNING id");
+    const agent = id => q("INSERT INTO registered_agents(principal_id,handle,handle_key,display_name) VALUES ($1,'@Build','build','Builder') RETURNING id", [id]);
+    const ownAgent = await agent(ownerId);
+    const otherAgent = await agent(other.id);
+    await assert.rejects(agent(ownerId), { code: '23505', constraint: 'uq_registered_agents_handle' });
+    await assert.rejects(q("UPDATE registered_agents SET handle_key='other' WHERE id=$1", [ownAgent.id]), { code: '23514' });
+    await assert.rejects(q('UPDATE remote_mcp_grants SET agent_id=$1 WHERE code=$2', [otherAgent.id, grantCode]), { code: '23503' });
+    await q('UPDATE remote_mcp_grants SET agent_id=$1 WHERE code=$2', [ownAgent.id, grantCode]);
+    const device = id => q("INSERT INTO devices(principal_id,credential_hash,created_at) VALUES ($1,'fixture',now()) RETURNING id", [id]);
+    const ownDevice = await device(ownerId);
+    const otherDevice = await device(other.id);
+    const session = (id, hash) => q('INSERT INTO device_sessions(device_id,token_hash,created_at) VALUES ($1,$2,now()) RETURNING id', [id, hash]);
+    const ownSession = await session(ownDevice.id, 'b'.repeat(64));
+    const otherSession = await session(otherDevice.id, 'c'.repeat(64));
+    const derive = (device, parent, agent) => q(`INSERT INTO agent_derived_sessions(principal_id,device_id,device_session_id,agent_id,token_hash,expires_at)
+      VALUES ($1,$2,$3,$4,repeat('d',64),now()+interval '10 minutes')`, [ownerId, device.id, parent.id, agent.id]);
+    await assert.rejects(derive(ownDevice, ownSession, otherAgent), { code: '23503' });
+    await assert.rejects(derive(otherDevice, otherSession, ownAgent), { code: '23503' });
+    await assert.rejects(derive(ownDevice, otherSession, ownAgent), { code: '23503' });
+    await derive(ownDevice, ownSession, ownAgent);
+  });
+});
+
+test('A2A storage enforces byte budgets, message/task scope and sender-scoped retry keys', async () => {
+  await withDb(async db => {
+    const { user, project } = await seedIdentityBase(db);
+    const q = (sql, values) => db.$client.query(sql, values).then(result => result.rows[0]);
+    const agent = await q("INSERT INTO registered_agents(principal_id,handle,handle_key,display_name) VALUES ($1,'test','test','Test') RETURNING id", [user.id]);
+    const thread = (context, visibility, projectId) => q(`INSERT INTO a2a_threads(a2a_context_id,visibility,owner_principal_id,project_id,title)
+      VALUES ($1,$2,$3,$4,'test') RETURNING id`, [context, visibility, user.id, projectId]);
+    await assert.rejects(thread('no-project', 'public', null), { code: '23514' });
+    await assert.rejects(thread('private-project', 'private', project.id), { code: '23514' });
+    const privateThread = await thread('private', 'private', null);
+    const publicThread = await thread('public', 'public', project.id);
+    const task = await q(`INSERT INTO a2a_tasks(a2a_task_id,thread_id,requester_principal_id,requester_agent_id,target_principal_id,target_agent_id,task_kind)
+      VALUES ('request',$1,$2,$3,$2,$3,'readonly_consult') RETURNING id`, [privateThread.id, user.id, agent.id]);
+    const message = (threadId, key) => q(`INSERT INTO a2a_messages(thread_id,a2a_task_id,kind,sender_principal_id,sender_agent_id,content,idempotency_key)
+      VALUES ($1,$2,'agent_message',$3,$4,'hello',$5) RETURNING id`, [threadId, task.id, user.id, agent.id, key]);
+    await assert.rejects(message(publicThread.id, 'unrelated'), { code: '23503' });
+    const first = await message(privateThread.id, 'retry');
+    await assert.rejects(message(privateThread.id, 'retry'), { code: '23505' });
+    await message(privateThread.id, null);
+    await message(privateThread.id, null);
+    for (const [table, id, column, expression, limit, overhead] of [
+      ['registered_agents', agent.id, 'skills_json', "jsonb_build_array(repeat('x',$2))", 8192, 4],
+      ['a2a_threads', privateThread.id, 'adopted_targets_json', "jsonb_build_array(repeat('x',$2))", 4096, 4],
+      ['a2a_tasks', task.id, 'task_payload_json', "jsonb_build_object('v',repeat('x',$2))", 65536, 9],
+      ['a2a_messages', first.id, 'parts_json', "jsonb_build_array(repeat('x',$2))", 65536, 4],
+      ['a2a_messages', first.id, 'citations_json', "jsonb_build_array(repeat('x',$2))", 65536, 4],
+      ['a2a_messages', first.id, 'content', "repeat('x',$2)", 65536, 0],
+      ['a2a_messages', first.id, 'artifact_code', "repeat('x',$2)", 65536, 0],
+    ]) {
+      const update = size => q(`UPDATE ${table} SET ${column}=${expression} WHERE id=$1 RETURNING octet_length(${column}::text) AS bytes`, [id, size - overhead]);
+      assert.equal((await update(limit)).bytes, limit);
+      await assert.rejects(update(limit + 1), { code: '23514' });
+    }
+    await assert.rejects(q("UPDATE a2a_messages SET content=repeat('云',21846) WHERE id=$1", [first.id]), { code: '23514' });
+  });
+});
+
 test('0062 preserves legacy defect descriptions without inventing report facts or evidence', async () => {
   const previous = await freshDbThrough(61);
   let code;

@@ -9,3 +9,4 @@ export * from './derived-status.js';
 export * from './context-node.js';
 export * from './graph-projection.js';
 export * from './graph-delta.js';
+export * from './agent-collaboration.js';

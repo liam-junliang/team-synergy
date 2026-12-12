@@ -150,7 +150,7 @@ test('WikiKnowledgeGraph and PersonalMemoryGraph render PG-first badges, drift a
         user: { code: 'ALICE', account: 'alice', display_name: 'Alice' },
       }),
     ));
-    assert.match(workspaceHtml, /AGENT 集成 · 记忆与知识图谱/);
+    assert.match(workspaceHtml, /Agent 中心 · 记忆与知识图谱/);
   } finally {
     client.clear();
   }

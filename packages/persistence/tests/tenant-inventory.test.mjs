@@ -14,7 +14,29 @@ test('customer inventory catalog reviews every schema table exactly once', () =>
   const names = TENANT_INVENTORY_CATALOG.flatMap(group => group.tables.split(' '));
   assert.equal(new Set(names).size, names.length);
   assert.deepEqual(names.sort(), Object.values(schema).map(table => getTableConfig(table).name).sort());
-  assert.equal(names.length, 109);
+  assert.equal(names.length, 115);
+});
+
+test('A2A inventory follows thread visibility and counts records without exposing private messages', { skip: !baseUrl }, async () => {
+  await withIntegrityFixture(baseUrl, 'agent-inventory', async db => {
+    const q = (statement, values) => db.$client.query(statement, values).then(result => result.rows[0]);
+    const owner = await q('SELECT id FROM users LIMIT 1');
+    const thread = await q(`INSERT INTO a2a_threads(a2a_context_id,visibility,owner_principal_id,title)
+      VALUES ($1,'private',$2,$1) RETURNING id`, [secret, owner.id]);
+    await q("INSERT INTO a2a_messages(thread_id,kind,sender_principal_id,content) VALUES ($1,'human_note',$2,$3)", [thread.id, owner.id, secret]);
+    await q(`INSERT INTO audit_events(timestamp,principal_id,action,entity_type,entity_id,base_snapshot)
+      VALUES (now(),$1,'a2a.note','a2a_thread',$2,0)`, [owner.id, thread.id]);
+    const report = await planTenantMapping(db);
+    assert.deepEqual(report.inventory.filter(row => row.category === 'agent_collaboration').map(row => [row.table, row.rows]),
+      [['a2a_messages', 1], ['a2a_tasks', 0], ['a2a_threads', 1]]);
+    assert.equal(report.audit.find(row => row.family === 'agent_collaboration_review').rows, 1);
+    assert.equal(JSON.stringify(report).includes(secret), false);
+    assert.equal((await checkDatabaseIntegrity(db)).total_orphans, 0);
+    const outsider = await q("INSERT INTO users(account,display_name,created_at) VALUES ('agent-outsider','Other',now()) RETURNING id");
+    await q('UPDATE a2a_messages SET sender_principal_id=$1 WHERE thread_id=$2', [outsider.id, thread.id]);
+    const mismatch = await checkDatabaseIntegrity(db);
+    assert.equal(mismatch.relations.find(row => row.name === 'a2a_messages.thread_id.private_owner').count, 1);
+  });
 });
 
 test('Web task workflow inventory preserves counts and detects mismatched task relations', { skip: !baseUrl }, async () => {
@@ -82,7 +104,7 @@ test('inventory is pending, complete as a metadata read and never exposes privat
     const before = await q('select (select count(*) from audit_events)::int as audits,(select count(*) from command_receipts)::int as receipts');
     const report = await planTenantMapping(db);
     assert.equal(report.status,'pending'); assert.equal(report.read_complete,true); assert.equal(report.ready_for_backfill,false); assert.equal(report.ownership_complete,false); assert.equal(report.tenant_id,null);
-    assert.equal(report.inventory.length,109);
+    assert.equal(report.inventory.length,Object.values(schema).length);
     assert.equal(report.teams.length,3); // Historical migration also retains its empty default team.
     assert.equal(report.projects.length,2);
     assert.equal(report.projects.find(p=>p.project_code===original.code).external_members,1);
@@ -162,7 +184,7 @@ test('inventory always reads public facts even with ordinary and temporary schem
   await withIntegrityFixture(baseUrl,'shadow',async db=>{
     await db.$client.query('create schema inventory_shadow');
     for(const table of TENANT_INVENTORY_CATALOG.flatMap(group=>group.tables.split(' '))) {
-      assert.match(table,/^[a-z_]+$/);
+      assert.match(table,/^[a-z_][a-z0-9_]*$/);
       await db.$client.query(`create view inventory_shadow.${table} as select * from public.${table} where false`);
     }
     const expected=await planTenantMapping(db);

@@ -7,14 +7,16 @@ export type AccessDb = Db | Parameters<Parameters<Db['transaction']>[0]>[0];
 export type ProjectAccess = { role: MemberRole; source: 'owner' | 'explicit' | 'team'; isExternal: boolean };
 
 /** Unscoped discovery shows active projects. A known project code can read authorized history. */
-export async function visibleProjectIds(db: AccessDb, principalId: bigint, projectCode?: string) {
+export async function visibleProjectIds(db: AccessDb, principalId: bigint, projectCode?: string, capability: 'read' | 'write' = 'read') {
+  const write = capability === 'write';
   const rows = await db.select({ id: schema.projects.id }).from(schema.projects)
     .innerJoin(schema.users, and(eq(schema.users.id, principalId), eq(schema.users.status, 'active'), isNull(schema.users.deleted_at)))
     .leftJoin(schema.members, and(eq(schema.members.project_id, schema.projects.id), eq(schema.members.principal_id, principalId)))
     .leftJoin(schema.teamMembers, and(eq(schema.teamMembers.team_id, schema.projects.team_id), eq(schema.teamMembers.principal_id, principalId)))
-    .where(and(projectCode ? eq(schema.projects.code, projectCode) : eq(schema.projects.status, 'active'), or(
-      eq(schema.projects.owner_principal_id, principalId), isNotNull(schema.members.principal_id),
-      and(isNotNull(schema.teamMembers.principal_id), ne(schema.projects.member_policy, 'private')),
+    .where(and(projectCode ? eq(schema.projects.code, projectCode) : undefined, write || !projectCode ? eq(schema.projects.status, 'active') : undefined, or(
+      eq(schema.projects.owner_principal_id, principalId), write ? ne(schema.members.role, 'viewer') : isNotNull(schema.members.principal_id),
+      and(isNotNull(schema.teamMembers.principal_id), isNull(schema.members.principal_id),
+        write ? eq(schema.projects.member_policy, 'team_write') : ne(schema.projects.member_policy, 'private')),
     )));
   return rows.map(row => row.id);
 }

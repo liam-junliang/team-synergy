@@ -1,4 +1,5 @@
 import { useLocale } from './useLocale';
+import { useQuery } from '@tanstack/react-query';
 import { t, formatDateTime } from './i18n.ts';
 import type { AuditEvent, TaskArtifact, TaskDetail, TaskEvidence, TaskRun } from './api';
 import { STATUS_META, PROFILE_META, SOURCE_META } from './status';
@@ -8,7 +9,8 @@ import type { ReactNode } from 'react';
 import { HandoverPanel } from './HandoverPanel';
 import { TaskBaselinePanel } from './TaskBaselinePanel';
 import { TaskWorkflowPanel } from './TaskWorkflowPanel';
-import { taskArtifactTestingPath } from './workspaceRouting';
+import { agentCollabWorkspacePath, parseWorkspacePath, taskArtifactTestingPath, taskWorkspacePath } from './workspaceRouting';
+import { getTaskAgentCollabSummary, taskAgentCollabKey } from './agentNetworkApi';
 
 /** 审计动作中文映射 */
 const ACTION_LABEL: Record<string, string> = {
@@ -170,7 +172,8 @@ function RunCard({ run, memberName }: { run: TaskRun; memberName: (code: string)
   );
 }
 
-function EvidenceCard({ evidence }: { evidence: TaskEvidence }) {
+function EvidenceCard({ evidence, projectCode, returnPath }: { evidence: TaskEvidence; projectCode: string; returnPath: string }) {
+  const threadCode = evidence.report_uri?.startsWith('/agent/collab?') ? parseWorkspacePath(evidence.report_uri).agentThreadCode : undefined;
   return (
     <article className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
@@ -192,7 +195,9 @@ function EvidenceCard({ evidence }: { evidence: TaskEvidence }) {
       </div>
       {evidence.summary && <p className="mt-3 text-xs leading-5 text-slate-600 [overflow-wrap:anywhere]">{evidence.summary}</p>}
       {evidence.command && <CodeBlock>{evidence.command}</CodeBlock>}
-      {evidence.report_uri && <p className="mt-3 break-all text-[11px] text-slate-400">{t("报告：")}{evidence.report_uri}</p>}
+      {evidence.report_uri && <p className="mt-3 break-all text-[11px] text-slate-400">{t("报告：")}{threadCode
+        ? <a className="font-semibold text-cyan-800 hover:underline" href={agentCollabWorkspacePath({ projectCode, agentReturnPath: returnPath }, { scope: 'public', threadCode })}>{t('查看来源会话')}</a>
+        : evidence.report_uri}</p>}
       <p className="mt-2 text-[11px] text-slate-400">
         <time dateTime={evidence.recorded_at}>{formatDateTime(evidence.recorded_at)}</time>
       </p>
@@ -233,6 +238,18 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow =
   viewerCode?: string;
 }) {
   useLocale();
+  const collabSummary = useQuery({
+    queryKey: taskAgentCollabKey(viewerCode ?? '', task.code),
+    queryFn: ({ signal }) => getTaskAgentCollabSummary(task.code, signal),
+    enabled: Boolean(viewerCode && task.code),
+    retry: false,
+    gcTime: 0,
+    refetchInterval: query => query.state.status === 'success' ? 30_000 : false,
+  });
+  const currentPath = typeof window === 'undefined' ? '' : window.location.pathname + window.location.search;
+  const currentRoute = parseWorkspacePath(currentPath);
+  const boardPath = currentRoute.view === 'board' && currentRoute.projectCode === task.project_code && currentRoute.taskCode === task.code
+    ? currentPath : taskWorkspacePath(task.project_code, task.code);
   const meta = STATUS_META[task.status] ?? { label: task.status, color: 'bg-slate-200 text-slate-700' };
   const acceptance = task.acceptance ?? [];
   const linkedRequirements = task.linked_requirements?.length
@@ -305,6 +322,16 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow =
         </div>
         <TaskWorkflowPanel task={task} canManageWorkflow={canManageWorkflow} managementActions={managementActions} viewerCode={viewerCode} />
       </section>
+
+      {collabSummary.isSuccess && <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700" aria-label={t('任务协作摘要')}>
+        <span>
+          <span aria-hidden="true">🤖 </span>{t('{count} 条 Agent 协作消息', { count: collabSummary.data.message_count })}
+          <span className={collabSummary.data.pending_action_count ? 'font-semibold text-amber-800' : 'text-slate-500'}> · {t('{count} 项待确认', { count: collabSummary.data.pending_action_count })}</span>
+        </span>
+        <a className="ui-context-action" href={agentCollabWorkspacePath({ projectCode: task.project_code, agentReturnPath: boardPath }, { taskCode: task.code })}>
+          {t('在 Agent 中心查看完整脉络 ↗')}
+        </a>
+      </div>}
 
       <TaskBaselinePanel key={`baseline-${task.code}`} task={task} />
       <HandoverPanel key={task.code} task={task} />
@@ -553,7 +580,7 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow =
             <EmptyState label={t("暂无证据")} />
           ) : (
             <div className="space-y-3">
-              {evidences.map((evidence) => <EvidenceCard key={evidence.evidence_code} evidence={evidence} />)}
+              {evidences.map((evidence) => <EvidenceCard key={evidence.evidence_code} evidence={evidence} projectCode={task.project_code} returnPath={boardPath} />)}
             </div>
           )}
         </Section>

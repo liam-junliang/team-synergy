@@ -15,10 +15,13 @@ import systemAgent from './locales/systemAgent.ts';
 import codeUnderstanding from './locales/codeUnderstanding.ts';
 import memory from './locales/memory.ts';
 import plugins from './locales/plugins.ts';
+import agentCenter from './locales/agentCenter.ts';
+import agentFleet from './locales/agentFleet.ts';
+import agentCollab from './locales/agentCollab.ts';
 
 export type Locale = 'zh-CN' | 'en-US';
 export const LOCALE_STORAGE_KEY = 'tsp:web:locale';
-export const englishMessages: Readonly<Record<string, string>> = { ...plugins, ...documentQuality, ...workspace, ...knowledge, ...execution, ...projectSwitcher, ...permissions, ...testing, ...skills, ...core, ...agentConnection, ...agentGuide, ...admin, ...intake, ...systemAgent, ...codeUnderstanding, ...memory };
+export const englishMessages: Readonly<Record<string, string>> = { ...plugins, ...documentQuality, ...workspace, ...knowledge, ...execution, ...projectSwitcher, ...permissions, ...testing, ...skills, ...core, ...agentConnection, ...agentGuide, ...admin, ...intake, ...systemAgent, ...codeUnderstanding, ...memory, ...agentCenter, ...agentFleet, ...agentCollab };
 type Parameters = Record<string, string | number>;
 let currentLocale: Locale = 'zh-CN';
 const listeners = new Set<() => void>();

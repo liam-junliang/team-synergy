@@ -2,10 +2,11 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { and, desc, eq, gt, isNull, or, sql } from 'drizzle-orm';
 import { createPublicCode, generateToken, hashToken, insertAudit, lockProjectByCode, resolveProjectAccess } from '@team-synergy/application';
 import { DomainError } from '@team-synergy/domain';
-import { PublicCodeSchema } from '@team-synergy/contracts';
+import { PublicCodeSchema, type AgentProfile } from '@team-synergy/contracts';
 import { toAuditEvent } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { unauthorized } from './auth.js';
+import { agentProjectAccess, ownedAgent, resolveAgentCredential } from './agent-identity.js';
 
 const grants = schema.remoteMcpGrants;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -81,11 +82,12 @@ function webPrincipal(request: FastifyRequest): string | null {
 
 function parseNewGrant(body: unknown) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-  if (Object.keys(body).some(key => !['name', 'projectCode', 'allowPersonalMemory', 'allowPersonalExperienceWrite', 'allowProjectExperienceWrite', 'allowPersonalPlugins', 'allowTaskWrite', 'allowWorkspaceWrite'].includes(key))) return null;
+  if (Object.keys(body).some(key => !['name', 'projectCode', 'agentCode', 'allowPersonalMemory', 'allowPersonalExperienceWrite', 'allowProjectExperienceWrite', 'allowPersonalPlugins', 'allowTaskWrite', 'allowWorkspaceWrite'].includes(key))) return null;
   const input = body as Record<string, unknown>;
   const name = typeof input.name === 'string' ? input.name.trim() : '';
   const project = PublicCodeSchema.nullish().safeParse(input.projectCode);
-  if (!name || name.length > 100 || /[\p{Cc}]/u.test(name) || !project.success ||
+  const agent = PublicCodeSchema.nullish().safeParse(input.agentCode);
+  if (!name || name.length > 100 || /[\p{Cc}]/u.test(name) || !project.success || !agent.success ||
       (input.allowPersonalMemory !== undefined && typeof input.allowPersonalMemory !== 'boolean') ||
       (input.allowPersonalExperienceWrite !== undefined && typeof input.allowPersonalExperienceWrite !== 'boolean') ||
       (input.allowProjectExperienceWrite !== undefined && typeof input.allowProjectExperienceWrite !== 'boolean') ||
@@ -95,7 +97,7 @@ function parseNewGrant(body: unknown) {
       (input.allowTaskWrite !== undefined && typeof input.allowTaskWrite !== 'boolean') ||
       (input.allowWorkspaceWrite !== undefined && typeof input.allowWorkspaceWrite !== 'boolean')) return null;
   return {
-    name, projectCode: project.data ?? null, allowPersonalMemory: input.allowPersonalMemory === true,
+    name, projectCode: project.data ?? null, agentCode: agent.data ?? null, allowPersonalMemory: input.allowPersonalMemory === true,
     allowPersonalExperienceWrite: input.allowPersonalExperienceWrite === true,
     allowProjectExperienceWrite: input.allowProjectExperienceWrite === true,
     allowPersonalPlugins: input.allowPersonalPlugins === true,
@@ -105,6 +107,9 @@ function parseNewGrant(body: unknown) {
 
 export interface RemoteMcpGrant {
   connectionCode: string;
+  agentCode?: string;
+  agentProfile?: AgentProfile;
+  credentialKind?: 'derived' | 'inbound' | 'grant';
   principalCode: string;
   projectCode: string | null;
   allowPersonalMemory: boolean;
@@ -118,7 +123,12 @@ export interface RemoteMcpGrant {
 async function effectiveRemoteMcpGrant(db: Db | Tx, grant: RemoteMcpGrant & { principalId: bigint; projectId: bigint | null }): Promise<RemoteMcpGrant | null> {
   const role = grant.projectId === null ? null : (await resolveProjectAccess(db, grant.projectId, grant.principalId))?.role;
   if (grant.projectId !== null && !role) return null;
+  if (grant.projectCode && grant.agentCode) {
+    try { await agentProjectAccess(db, grant, grant.projectCode); }
+    catch (error) { if (error instanceof DomainError) return null; throw error; }
+  }
   return {
+    ...(grant.agentCode ? { agentCode: grant.agentCode, agentProfile: grant.agentProfile, credentialKind: 'grant' as const } : {}),
     connectionCode: grant.connectionCode, principalCode: grant.principalCode, projectCode: grant.projectCode,
     allowPersonalMemory: grant.allowPersonalMemory,
     allowPersonalExperienceWrite: grant.allowPersonalMemory && grant.allowPersonalExperienceWrite === true,
@@ -131,11 +141,14 @@ async function effectiveRemoteMcpGrant(db: Db | Tx, grant: RemoteMcpGrant & { pr
 
 /** Validate the account credential and any legacy project binding on every MCP request. */
 export async function resolveRemoteMcpGrant(db: Db | Tx, token: string, resourceUrl?: string): Promise<RemoteMcpGrant | null> {
-  if (!/^tsp_mcp_[0-9a-f]{64}$/.test(token)) return null;
+  if (!/^tsp_mcp_[0-9a-f]{64}$/.test(token)) return resolveAgentCredential(db, token);
   const [grant] = await db.select({
     connectionCode: grants.code,
     principalId: schema.users.id,
     principalCode: schema.users.code,
+    agentId: grants.agent_id,
+    agentCode: schema.registeredAgents.code,
+    agentProfile: schema.registeredAgents.default_profile,
     projectId: grants.project_id,
     projectCode: schema.projects.code,
     allowPersonalMemory: grants.allow_personal_memory,
@@ -147,13 +160,16 @@ export async function resolveRemoteMcpGrant(db: Db | Tx, token: string, resource
   }).from(grants)
     .innerJoin(schema.users, eq(schema.users.id, grants.principal_id))
     .leftJoin(schema.projects, eq(schema.projects.id, grants.project_id))
+    .leftJoin(schema.registeredAgents, and(eq(schema.registeredAgents.id, grants.agent_id),
+      eq(schema.registeredAgents.principal_id, grants.principal_id), isNull(schema.registeredAgents.revoked_at)))
     .where(and(eq(grants.token_hash, hashToken(token)), isNull(grants.revoked_at), gt(grants.expires_at, sql`clock_timestamp()`),
       or(isNull(grants.oauth_client_id), resourceUrl ? and(eq(grants.resource_uri, resourceUrl), gt(grants.access_expires_at, sql`clock_timestamp()`)) : undefined),
       eq(schema.users.status, 'active'), isNull(schema.users.deleted_at), eq(schema.users.pending_deletion, false),
       eq(schema.users.must_change_password, false), or(isNull(grants.project_id), eq(schema.projects.status, 'active'))))
     .limit(1);
 
-  return grant ? effectiveRemoteMcpGrant(db, grant) : null;
+  if (!grant || (grant.agentId !== null && !grant.agentCode)) return null;
+  return effectiveRemoteMcpGrant(db, { ...grant, agentCode: grant.agentCode ?? undefined, agentProfile: grant.agentProfile ?? undefined });
 }
 
 export type CheckExperienceWrite = (tx: Tx, actor: { principalCode: string; projectCode: string }, scope: 'personal' | 'project') => Promise<void>;
@@ -174,6 +190,7 @@ export function experienceWriteAuthorization(expected: RemoteMcpGrant, token: st
     if (!current || current.connectionCode !== expected.connectionCode || current.principalCode !== actor.principalCode ||
         current.projectCode !== expected.projectCode || current.allowPersonalMemory !== expected.allowPersonalMemory ||
         !(scope === 'personal' ? current.allowPersonalMemory && current.allowPersonalExperienceWrite : current.allowProjectExperienceWrite)) throw denied();
+    if (current.agentCode) await agentProjectAccess(tx, current, actor.projectCode);
   };
 }
 
@@ -196,6 +213,7 @@ export async function authorizeRemoteMcpGrantSubject(tx: Tx, principalCode: stri
 
 export async function createRemoteMcpGrant(tx: Tx, input: {
   principalId: bigint; projectId: bigint | null; projectCode: string | null; name: string;
+  agentId?: bigint | null; agentCode?: string | null;
   allowTaskWrite: boolean; allowPersonalMemory: boolean; allowPersonalPlugins?: boolean; allowWorkspaceWrite: boolean;
   allowPersonalExperienceWrite?: boolean; allowProjectExperienceWrite?: boolean;
   oauth?: { clientId: string; resourceUrl: string; accessLifetimeMs: number; canRefresh: boolean };
@@ -210,6 +228,7 @@ export async function createRemoteMcpGrant(tx: Tx, input: {
   };
   const [connection] = await tx.insert(grants).values({
     principal_id: input.principalId,
+    agent_id: input.agentId ?? null,
     project_id: input.projectId,
     name: input.name,
     token_hash: hashToken(token),
@@ -230,13 +249,15 @@ export async function createRemoteMcpGrant(tx: Tx, input: {
     base_snapshot: 0, action: 'remote_mcp.connection_created',
     payload: {
       connection_code: connection.code, project_code: input.projectCode,
+      ...(input.agentCode ? { agent_code: input.agentCode } : {}),
       allow_personal_memory: input.allowPersonalMemory, allow_task_write: input.allowTaskWrite,
       ...experiencePermissions,
       allow_personal_plugins: allowPersonalPlugins,
       allow_workspace_write: input.allowWorkspaceWrite,
     },
   }, createPublicCode(), createdAt.toISOString()));
-  return { grantId: connection.id, connection: describeConnection(connection, input.projectCode, canRefresh), token };
+  return { grantId: connection.id, connection: { ...describeConnection(connection, input.projectCode, canRefresh),
+    ...(input.agentCode ? { agentCode: input.agentCode } : {}) }, token };
 }
 export function registerRemoteMcpGrantRoutes(app: FastifyInstance, db: Db, toolsetRevisionForGrant?: (grant: RemoteMcpGrant) => string): void {
   const base = '/account/mcp-connections';
@@ -248,21 +269,24 @@ export function registerRemoteMcpGrantRoutes(app: FastifyInstance, db: Db, tools
     const rows = await db.select({
       connection: connectionFields, projectCode: schema.projects.code, projectId: grants.project_id,
       projectStatus: schema.projects.status, principalId: grants.principal_id, canRefresh: schema.remoteMcpOAuthClients.allow_refresh,
+      agentCode: schema.registeredAgents.code, agentProfile: schema.registeredAgents.default_profile, agentRevoked: schema.registeredAgents.revoked_at,
     })
       .from(grants)
       .innerJoin(schema.users, eq(schema.users.id, grants.principal_id))
       .leftJoin(schema.projects, eq(schema.projects.id, grants.project_id))
+      .leftJoin(schema.registeredAgents, eq(schema.registeredAgents.id, grants.agent_id))
       .leftJoin(schema.remoteMcpOAuthClients, eq(schema.remoteMcpOAuthClients.id, grants.oauth_client_id))
       .where(eq(schema.users.code, principal))
       .orderBy(desc(grants.created_at), desc(grants.id));
     const now = Date.now();
     const data = await Promise.all(rows.map(async row => {
-      const connection = describeConnection(row.connection, row.projectCode, row.canRefresh === true);
-      if (!toolsetRevisionForGrant || row.connection.revokedAt || row.connection.expiresAt.getTime() <= now
+      const connection = { ...describeConnection(row.connection, row.projectCode, row.canRefresh === true), ...(row.agentCode ? { agentCode: row.agentCode } : {}) };
+      if (!toolsetRevisionForGrant || row.agentRevoked || row.connection.revokedAt || row.connection.expiresAt.getTime() <= now
           || (row.projectId !== null && row.projectStatus !== 'active')) return connection;
       const grant = await effectiveRemoteMcpGrant(db, {
         ...connection, connectionCode: connection.code, principalCode: principal,
         projectId: row.projectId, principalId: row.principalId,
+        agentProfile: row.agentProfile ?? undefined,
       });
       return grant ? { ...connection, toolsetRevision: toolsetRevisionForGrant(grant) } : connection;
     }));
@@ -281,7 +305,9 @@ export function registerRemoteMcpGrantRoutes(app: FastifyInstance, db: Db, tools
     const result = await db.transaction(async tx => {
       const subject = await authorizeRemoteMcpGrantSubject(tx, principal, input.projectCode, input.allowTaskWrite || input.allowWorkspaceWrite || input.allowProjectExperienceWrite);
       if (!subject) return null;
-      const { connection, token } = await createRemoteMcpGrant(tx, { ...subject, ...input });
+      const agent = input.agentCode ? await ownedAgent(tx, subject.principalId, input.agentCode) : null;
+      if (input.agentCode && !agent) return null;
+      const { connection, token } = await createRemoteMcpGrant(tx, { ...subject, ...input, agentId: agent?.id });
       return { connection, token };
     });
     if (!result) return reply.code(403).send({

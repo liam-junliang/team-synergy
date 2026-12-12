@@ -57,7 +57,7 @@ test('actual workbench switches tabs to processing metadata while account cache 
   try {
     const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe)));
     assert.equal(stage, 2); assert.match(html, /模型整理与观测/); assert.match(html, /尚无事件/);
-    assert.match(html, /href="\/agent\/connect\?setup=capture"/);
+    assert.match(html, /href="\/agent\/fleet\?drawer=connect&amp;setup=capture"/);
     assert.doesNotMatch(html, /整理回执|Hook 已信任/);
     const captures = view().captures;
     client.setQueryData(api.memoryCenterKey('ALICE'), view({ serviceEnabled: false, captures: {

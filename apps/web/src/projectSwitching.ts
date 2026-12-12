@@ -1,11 +1,19 @@
 import type { ProjectSummary, TeamSummary } from './api';
-import { PROJECT_SECTIONS, agentMemoryWorkspacePath, agentWorkspacePath, pluginWorkspacePath, projectHomeWorkspacePath, projectWorkspacePath, requirementWorkspacePath, testingWorkspacePath, type WorkspaceRoute } from './workspaceRouting.ts';
+import { PROJECT_SECTIONS, agentCollabWorkspacePath, agentFleetWorkspacePath, agentMemoryWorkspacePath, agentWorkspacePath, pluginWorkspacePath, projectHomeWorkspacePath, projectWorkspacePath, requirementWorkspacePath, testingWorkspacePath, type WorkspaceRoute } from './workspaceRouting.ts';
 
 /** Carry navigation context across projects, never identifiers owned by the previous project. */
 export function projectSwitchPath(route: WorkspaceRoute, projectCode: string): string {
-  if (route.view === 'agent' && route.agentTab === 'plugins') return pluginWorkspacePath({ projectCode }, { view: route.pluginView });
-  if (route.view === 'agent' && route.agentTab === 'memory') return agentMemoryWorkspacePath({ projectCode }, { view: route.memoryView });
-  if (route.view === 'agent') return agentWorkspacePath(route.agentTab === 'authorize' || route.agentTab === 'mcp-consent' ? 'connect' : route.agentTab, { projectCode });
+  if (route.view === 'agent') {
+    switch (route.agentTab) {
+      case 'plugins': return pluginWorkspacePath({ projectCode }, { view: route.pluginView });
+      case 'memory': return agentMemoryWorkspacePath({ projectCode }, { view: route.memoryView });
+      case 'fleet': return agentFleetWorkspacePath({ projectCode }, { drawer: route.agentDrawer, setup: route.agentSetup });
+      case 'authorize':
+      case 'mcp-consent': return agentFleetWorkspacePath({ projectCode }, { drawer: 'connect' });
+      case 'collab': return agentCollabWorkspacePath({ projectCode }, { scope: route.agentCollabScope, q: route.agentCollabSearch });
+      default: return agentWorkspacePath(route.agentTab, { projectCode });
+    }
+  }
   if (route.view === 'overview') return projectHomeWorkspacePath(projectCode, route.projectTab);
   if (route.view === 'requirements') return requirementWorkspacePath(projectCode, { tab: route.requirementsTab });
   if (route.view === 'testing') return testingWorkspacePath(projectCode, route.testingTab);

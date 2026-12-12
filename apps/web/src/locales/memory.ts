@@ -276,7 +276,7 @@ const memory: Record<string, string> = {
   '这里只显示部分文档，请在文档目录中查找其他资料。': 'Only some documents are shown here. Find other materials in the document directory.',
   '这里显示普通项目文档的当前版本；可检索不代表方案已确认或工作已完成。': 'These are current revisions of regular project documents. Search availability does not confirm decisions or completed work.',
   '记忆': 'Memory',
-  'AGENT 集成 · 记忆与知识图谱': 'AGENT INTEGRATION · MEMORY & KNOWLEDGE GRAPH',
+  'Agent 中心 · 记忆与知识图谱': 'Agent Center · Memory and knowledge graph',
   '项目资料 Wiki 知识图谱与共享来源按项目权限可见，个人记忆树与采集事件仅本人可见。': 'Project Wiki knowledge graph and shared sources follow project access; personal memory trees and captures are private to you.',
   'Wiki 知识图谱': 'Wiki knowledge graph',
   '资料索引与共享来源': 'Material indexes & shared sources',

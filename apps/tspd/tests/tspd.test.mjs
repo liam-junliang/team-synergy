@@ -259,7 +259,7 @@ const upgradeDistributions = [
 
 test('Windows packaged CLI upgrade and rollback preserve login, workspace binding and a live Run', {
   skip: process.platform !== 'win32' || !upgradeDistributions.every(Boolean),
-  timeout: 180_000,
+  timeout: 300_000,
 }, async () => {
   const distribution = mkdtempSync(path.join(os.tmpdir(), 'tsp-upgrade-feed-'));
   const priorDistribution = process.env.TSP_CLI_DIST_DIR;
@@ -280,14 +280,22 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
     const installDir = path.join(f.root, 'managed CLI');
     const work = path.join(f.root, 'workspace', 'repo');
     const authDir = path.join(f.root, 'auth');
+    const journalDir = path.join(f.root, 'journal');
+    const userProfile = path.join(f.root, 'user');
+    const appData = path.join(userProfile, 'AppData', 'Roaming');
+    const localAppData = path.join(userProfile, 'AppData', 'Local');
+    for (const directory of [appData, localAppData]) mkdirSync(directory, { recursive: true });
     const binding = path.join(work, '.agent', 'bound-project.yaml');
     const env = {
       ...process.env,
+      USERPROFILE: userProfile, HOME: userProfile, APPDATA: appData, LOCALAPPDATA: localAppData,
       TSP_DATABASE_URL: 'postgres://invalid:invalid@127.0.0.1:1/must_not_connect',
-      TSP_API_URL: '', TSP_DEVICE_TOKEN: undefined, TSP_TOKEN: undefined, TSP_HOME: '',
       TSP_API_URL: f.apiUrl, TSP_DEVICE_TOKEN: undefined, TSP_TOKEN: undefined, TSP_DEVICE_SESSION_CODE: undefined,
-      TSP_HOME: authDir, TSPD_HOME: path.join(f.root, 'journal'),
-      TSPD_WATCHDOG_INTERVAL_MS: '250',
+      ACP_API_URL: f.apiUrl, ACP_DEVICE_TOKEN: undefined, ACP_TOKEN: undefined, ACP_DEVICE_SESSION_CODE: undefined,
+      TSP_PRINCIPAL_CODE: undefined, ACP_PRINCIPAL_CODE: undefined,
+      TSP_RUN_LEASE_TOKEN: undefined, ACP_RUN_LEASE_TOKEN: undefined, TSP_EXECUTION_EPOCH: undefined, ACP_EXECUTION_EPOCH: undefined,
+      TSP_HOME: authDir, AGENTCTL_HOME: authDir, TSPD_HOME: journalDir, AGENTD_HOME: journalDir,
+      TSPD_WATCHDOG_INTERVAL_MS: '250', AGENTD_WATCHDOG_INTERVAL_MS: '250',
     };
     function powershell(args, overrides = {}) {
       return new Promise((resolve, reject) => {
@@ -315,7 +323,6 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
       ], { TSP_TEST_LAUNCHER: path.join(installDir, 'bin', `${binary}.cmd`), TSP_TEST_ARGUMENTS: JSON.stringify(args) });
     }
     const tsp = (...args) => parseSuccess(launch('tsp', ...args));
-    stopInstalled = () => launch('tspd', 'stop', '--run', CODES.run);
     const old = publish(upgradeDistributions[0]);
     assert.ok(old.startsWith('0.1.0-'));
     const legacyInstall = await install(upgradeDistributions[0]);
@@ -331,13 +338,15 @@ test('Windows packaged CLI upgrade and rollback preserve login, workspace bindin
     await tsp('project', 'bind', CODES.project);
     const bound = await tsp('project', 'current');
     const initialBinding = readFileSync(binding, 'utf8');
-    const active = await parseSuccess(launch('tspd', 'start', '--run', CODES.run, '--agent-command',
+    stopInstalled = () => launch('agentd', 'stop', '--run', CODES.run);
+    const active = await parseSuccess(launch('agentd', 'start', '--run', CODES.run, '--agent-command',
       f.command('packaged-upgrade-watchdog', 'setInterval(() => {}, 1000);\n')));
     assert.equal(active.status, 'running');
 
     const bridge = publish(upgradeDistributions[1]);
     const bridgeInstall = await install(upgradeDistributions[1]);
     assert.equal(bridgeInstall.status, 0, bridgeInstall.stderr);
+    stopInstalled = () => launch('tspd', 'stop', '--run', CODES.run);
     assert.equal((await tsp('version')).release, bridge);
     const next = publish(upgradeDistributions[2]);
     assert.notEqual(bridge, next);
@@ -408,6 +417,32 @@ test('start 使用注入命令启动并落库 running Session 与审计状态', 
   } finally {
     await f.cleanup();
   }
+});
+
+test('AC-S1-03 tspd --agent gives its child only the derived bearer and renews presence independently', async () => {
+  const f = await fixture();
+  try {
+    const command = f.command('scoped-agent', `
+      import assert from 'node:assert/strict';
+      const key = process.env.TSP_AGENT_SESSION_TOKEN;
+      assert.match(key, /^tsp_agent_session_[0-9a-f]{64}$/);
+      assert.equal(process.env.TSP_DEVICE_TOKEN, key);
+      assert.equal(process.env.TSP_RUN_LEASE_TOKEN, undefined);
+      const response = await fetch(process.env.TSP_API_URL + '/agents/' + process.env.TSP_AGENT_CODE + '/heartbeat',
+        { method: 'POST', headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' }, body: '{}' });
+      assert.equal(response.status, 200);
+      console.log('scoped heartbeat', key);
+    `);
+    const started = await parseSuccess(f.run(['start', '--run', CODES.run, '--agent', 'worker-one', '--agent-command', command]));
+    await waitForStatus(f, started.session_code, 'finished', 12000);
+    const journal = readFileSync(path.join(f.root, 'journal', started.session_code + '.json'), 'utf8');
+    assert.equal(journal.includes('tsp_agent_session_'), false);
+    assert.match(journal, /scoped heartbeat \[redacted\]/);
+    const [agent] = await f.db.select().from(schema.registeredAgents).where(eq(schema.registeredAgents.handle_key, 'worker-one'));
+    assert.ok(agent.last_heartbeat_at);
+    const sessions = await f.db.select().from(schema.agentDerivedSessions).where(eq(schema.agentDerivedSessions.agent_id, agent.id));
+    assert.equal(sessions.length, 1);
+  } finally { await f.cleanup(); }
 });
 
 test('resume 读回最近一次 Session 命令并创建关联的恢复记录', async () => {

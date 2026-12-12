@@ -161,7 +161,7 @@ tsp memory native doctor --harness HARNESS
 
 停止当前工作区的采集时，执行 `tsp memory native uninstall --harness HARNESS`。该命令只移除平台管理的采集条目，保留其他插件和已入队记录。
 
-依次核对宿主注册、本地入队、平台接收、整理和记忆可检索状态。`doctor` 报告本机状态。平台采集与处理记录、项目 Wiki 知识图谱与个人记忆树统一位于平台顶部的「Agent 集成 → 记忆」（`/agent/memory`），请保持项目共享资料与私人偏好分开。
+依次核对宿主注册、本地入队、平台接收、整理和记忆可检索状态。`doctor` 报告本机状态。平台采集与处理记录、项目 Wiki 知识图谱与个人记忆树统一位于平台顶部的「Agent 中心 → 记忆」（`/agent/memory`），请保持项目共享资料与私人偏好分开。
 
 ## 6. 建立任务草稿并分派
 

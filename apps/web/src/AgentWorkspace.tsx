@@ -15,9 +15,11 @@ import { RemoteMcpConnectionGuide } from './RemoteMcpConnectionGuide';
 import { McpConsentWorkspace } from './McpConsentWorkspace';
 import { PluginWorkbench } from './PluginWorkbench';
 import { MemoryCenterWorkbench } from './MemoryCenterWorkbench';
+import { AgentCollabWorkbench } from './AgentCollabWorkbench';
+import { AgentFleetWorkbench } from './AgentFleetWorkbench';
 
-export function AgentConnectionWorkspace({ user, project, projects }: { user: AuthUser; project?: ProjectSummary; projects?: ProjectSummary[] }) {
-  const [mode, setMode] = useState<'remote' | 'local'>(() => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('setup') === 'capture' ? 'local' : 'remote');
+export function AgentConnectionWorkspace({ user, project, projects, setup }: { user: AuthUser; project?: ProjectSummary; projects?: ProjectSummary[]; setup?: 'capture' }) {
+  const [mode, setMode] = useState<'remote' | 'local'>(setup === 'capture' ? 'local' : 'remote');
 
   return <>
     <div aria-label={t('Agent 接入方式')} role="group" className="mb-4 inline-flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
@@ -187,7 +189,8 @@ export function AgentWorkspace({ route, user, guideProject }: { route: Workspace
   useLocale();
   if (route.agentTab === 'authorize') return <DeviceAuthorization key={route.authorizationCode ?? ''} user={user} code={route.authorizationCode} />;
   if (route.agentTab === 'mcp-consent') return <McpConsentWorkspace key={`${user.code}:${route.mcpConsentRequest ?? ''}`} request={route.mcpConsentRequest} user={user} />;
-  if (route.agentTab === 'guide') return <AgentUsageGuide route={route} project={guideProject} />;
+  if (route.agentTab === 'fleet') return <AgentFleetRoute route={route} user={user} project={guideProject} />;
+  if (route.agentTab === 'collab' || !route.agentTab) return <AgentCollabWorkbench route={route} user={user} project={guideProject} />;
   if (route.agentTab === 'plugins') {
     const view = route.pluginView ?? 'market';
     return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50">
@@ -208,14 +211,26 @@ export function AgentWorkspace({ route, user, guideProject }: { route: Workspace
       initialProject={route.projectCode}
       initialTab={route.memoryView ?? (route.projectCode ? 'projects' : 'overview')}
       initialNodeKey={route.memoryNode}
+      personalProject={route.personalMemoryProject}
       embeddedInAgent
       onRouteChange={next => navigateWorkspace(agentMemoryWorkspacePath(
         { projectCode: next.projectCode, teamCode: route.teamCode, agentReturnPath: route.agentReturnPath },
-        { view: next.tab, node: next.nodeKey },
+        { view: next.tab, node: next.nodeKey, sourceProject: route.personalMemoryProject },
       ))}
     />;
   }
   return <AgentLibraryWorkspace route={route} user={user} />;
+}
+
+function AgentFleetRoute({ route, user, project }: { route: WorkspaceRoute; user: AuthUser; project?: ProjectSummary }) {
+  const projects = useQuery({
+    queryKey: ['projects', 'agent', user.code],
+    queryFn: () => listProjects(),
+    enabled: route.agentDrawer === 'connect',
+  });
+  return <AgentFleetWorkbench route={route} user={user} project={project}
+    connection={<AgentConnectionWorkspace key={route.agentSetup} setup={route.agentSetup} user={user} project={project} projects={projects.data} />}
+    guide={<AgentUsageGuide route={route} project={project} />} />;
 }
 
 export function skillLibraryContextPath(route: WorkspaceRoute, view: SkillLibraryTab) {
@@ -234,11 +249,11 @@ function AgentLibraryWorkspace({ route, user }: { route: WorkspaceRoute; user: A
   const team = teams.data?.find(item => item.code === route.teamCode) ?? (!route.teamCode ? teams.data?.find(item => item.code === project?.team_code) : undefined);
   const projectIssue = route.projectCode && projects.isSuccess && !project ? t('无法访问所选项目，请切换到有权限的项目。') : undefined;
   return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50"><section className="mx-auto max-w-[1440px] p-4 sm:p-6">
-    <header className="mb-6"><p className="text-xs font-bold tracking-[0.16em] text-cyan-700">AGENT WORKSPACE</p><h1 className="mt-1 text-2xl font-bold text-slate-950">{t(route.agentTab === 'skills' ? '技能库' : 'Agent 接入')}</h1><p className="mt-2 text-sm text-slate-500">{t(route.agentTab === 'skills' ? '管理可用技能、项目固定版本和本机同步。' : '日常查询和协作使用 HTTP Connector。需要本机工作树或会话采集时，选择本地接入。')}</p></header>
+    <header className="mb-6"><p className="text-xs font-bold tracking-[0.16em] text-cyan-700">AGENT WORKSPACE</p><h1 className="mt-1 text-2xl font-bold text-slate-950">{t('技能库')}</h1><p className="mt-2 text-sm text-slate-500">{t('管理可用技能、项目固定版本和本机同步。')}</p></header>
     <SkillError error={projects.error || teams.error} />
-    {route.agentTab === 'skills' ? <SkillsWorkbench key={user.code + ':' + (route.skillCode ?? '')} initialSkillCode={route.skillCode} initialTab={initialTab} project={project} team={team} projects={projects.data} teams={teams.data} projectIssue={projectIssue}
+    <SkillsWorkbench key={user.code + ':' + (route.skillCode ?? '')} initialSkillCode={route.skillCode} initialTab={initialTab} project={project} team={team} projects={projects.data} teams={teams.data} projectIssue={projectIssue}
       onProjectChange={(code, view) => navigateWorkspace(skillLibraryContextPath({ ...route, projectCode: code || undefined }, view))}
-      onTeamChange={(code, view) => navigateWorkspace(skillLibraryContextPath({ ...route, teamCode: code || undefined }, view))} /> : <AgentConnectionWorkspace user={user} project={project} projects={projects.data} />}
+      onTeamChange={(code, view) => navigateWorkspace(skillLibraryContextPath({ ...route, teamCode: code || undefined }, view))} />
   </section></main>;
 
 }

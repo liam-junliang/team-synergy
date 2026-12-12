@@ -2,10 +2,11 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { and, eq, exists, gt, inArray, isNotNull, isNull, lt, notExists, or, sql } from 'drizzle-orm';
 import { createAuthRateLimiter, generateToken, hashToken } from '@team-synergy/application';
-import { PublicCodeSchema } from '@team-synergy/contracts';
+import { CreateRegisteredAgentInputSchema, PublicCodeSchema } from '@team-synergy/contracts';
 import { schema, type Db } from '@team-synergy/persistence';
 import { unauthorized } from './auth.js';
 import { authorizeRemoteMcpGrantSubject, createRemoteMcpGrant, remoteMcpIdleLifetimeMs } from './remote-mcp-authorization.js';
+import { consentAgentActive, insertAgent, listOwnedAgents, ownedAgent } from './agent-identity.js';
 
 const clients = schema.remoteMcpOAuthClients;
 const requests = schema.remoteMcpOAuthRequests;
@@ -170,7 +171,7 @@ async function exchangeCode(db: Db, form: TokenForm, client: OAuthClient, resour
     if (!row || (row.projectCode === null && row.request.project_id !== null) || !sameDigest(row.request.challenge, challenge)) return null;
     const subject = await authorizeRemoteMcpGrantSubject(tx, row.principalCode, row.projectCode,
       row.request.allow_task_write || row.request.allow_workspace_write || row.request.allow_project_experience_write);
-    if (!subject) return null;
+    if (!subject || !await consentAgentActive(tx, subject.principalId, row.request.agent_id)) return null;
 
     // Claim the approved code only after locking its project/account. A password reset
     // can delete it between the initial lookup and those locks.
@@ -178,7 +179,7 @@ async function exchangeCode(db: Db, form: TokenForm, client: OAuthClient, resour
       eq(requests.code_hash, hashToken(code)), gt(requests.expires_at, sqlNow))).returning({ id: requests.id });
     if (!consumed) return null;
     const { grantId, token } = await createRemoteMcpGrant(tx, {
-      ...subject, projectCode: row.projectCode, name: client.name,
+      ...subject, agentId: row.request.agent_id, projectCode: row.projectCode, name: client.name,
       allowTaskWrite: row.request.allow_task_write, allowPersonalMemory: row.request.allow_personal_memory,
       allowPersonalExperienceWrite: row.request.allow_personal_experience_write, allowProjectExperienceWrite: row.request.allow_project_experience_write,
       allowPersonalPlugins: row.request.allow_personal_plugins,
@@ -195,7 +196,8 @@ async function exchangeRefreshToken(db: Db, form: TokenForm, client: OAuthClient
   if (!client.allow_refresh || !token || !/^tsp_mcp_refresh_[a-f0-9]{64}$/.test(token)) return null;
   const hash = hashToken(token);
   return db.transaction(async tx => {
-    const [row] = await tx.select({ grantId: grants.id, grantProjectId: grants.project_id, principalCode: schema.users.code, projectCode: schema.projects.code })
+    const [row] = await tx.select({ grantId: grants.id, grantProjectId: grants.project_id, agentId: grants.agent_id,
+      principalCode: schema.users.code, projectCode: schema.projects.code })
       .from(grants)
       .innerJoin(refreshTokens, eq(refreshTokens.grant_id, grants.id))
       .innerJoin(schema.users, eq(schema.users.id, grants.principal_id))
@@ -204,6 +206,7 @@ async function exchangeRefreshToken(db: Db, form: TokenForm, client: OAuthClient
       .limit(1);
     if (!row || (row.projectCode === null && row.grantProjectId !== null)) return null;
     const subject = await authorizeRemoteMcpGrantSubject(tx, row.principalCode, row.projectCode, false);
+    const activeAgent = subject && await consentAgentActive(tx, subject.principalId, row.agentId);
     // Recheck the grant after the account lock. A password reset may have revoked it.
     // Read the rotation marker after this grant lock to serialize refresh attempts.
     const [grant] = await tx.select().from(grants).where(eq(grants.id, row.grantId)).limit(1).for('update');
@@ -224,7 +227,7 @@ async function exchangeRefreshToken(db: Db, form: TokenForm, client: OAuthClient
     if (grant.expires_at <= now) {
       return failRefresh(grant.absolute_expires_at && grant.absolute_expires_at > now ? 'idle_expired' : 'authorization_expired');
     }
-    if (!subject || subject.principalId !== grant.principal_id || subject.projectId !== grant.project_id) return failRefresh('access_lost');
+    if (!subject || !activeAgent || row.agentId !== grant.agent_id || subject.principalId !== grant.principal_id || subject.projectId !== grant.project_id) return failRefresh('access_lost');
     const [entry] = await tx.select({ usedAt: refreshTokens.used_at }).from(refreshTokens)
       .where(eq(refreshTokens.token_hash, hash)).limit(1);
     if (!entry) return null;
@@ -400,7 +403,7 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
     const consentPath = basePath + '/requests/:id';
     scope.get<{ Params: { id: string } }>(consentPath, { logLevel: 'silent' }, async (request, reply) => {
       noStore(reply);
-      if (request.authKind !== 'cookie' || !request.authSessionCode || request.passwordChangeRequired) return unauthorized(reply);
+      if (request.authKind !== 'cookie' || !request.principal || !request.authSessionCode || request.passwordChangeRequired) return unauthorized(reply);
       if (!opaqueIdPattern.test(request.params.id)) return requestUnavailable(reply);
       const [entry] = await db.update(requests).set({ browser_session_code: request.authSessionCode })
         .where(and(eq(requests.id, request.params.id), eq(requests.resource_uri, resource.href),
@@ -411,6 +414,7 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
       const [client] = await db.select({ name: clients.name }).from(clients).where(eq(clients.id, entry.client_id)).limit(1);
       if (!client) return requestUnavailable(reply);
       return { ok: true as const, data: {
+        available_agents: (await listOwnedAgents(db, request.principal)).filter(agent => !agent.revoked_at),
         clientName: client.name,
         redirectOrigin: new URL(entry.redirect_uri).origin,
         requestedTaskWrite: entry.requested_task_write,
@@ -430,7 +434,8 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
       if (!opaqueIdPattern.test(request.params.id)) return requestUnavailable(reply);
       const body = objectOf(request.body);
       if (!body || !['allow', 'deny'].includes(body.decision as string)
-        || Object.keys(body).some(key => !['decision', 'projectCode', 'allowTaskWrite', 'allowPersonalMemory', 'allowPersonalExperienceWrite', 'allowProjectExperienceWrite', 'allowPersonalPlugins', 'allowWorkspaceWrite'].includes(key))
+        || Object.keys(body).some(key => !['decision', 'projectCode', 'agent_code', 'new_agent', 'allowTaskWrite', 'allowPersonalMemory', 'allowPersonalExperienceWrite', 'allowProjectExperienceWrite', 'allowPersonalPlugins', 'allowWorkspaceWrite'].includes(key))
+        || (body.agent_code !== undefined && body.new_agent !== undefined)
         || (body.allowTaskWrite !== undefined && typeof body.allowTaskWrite !== 'boolean')
         || (body.allowWorkspaceWrite !== undefined && typeof body.allowWorkspaceWrite !== 'boolean')
         || (body.allowPersonalMemory !== undefined && typeof body.allowPersonalMemory !== 'boolean')
@@ -441,6 +446,9 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
         return consentError(reply, 'invalid_request', '请选择是否授权此连接。', 400);
       }
       const project = PublicCodeSchema.nullish().safeParse(body.projectCode);
+      const selected = PublicCodeSchema.optional().safeParse(body.agent_code);
+      const newAgent = CreateRegisteredAgentInputSchema.optional().safeParse(body.new_agent);
+      if (!selected.success || !newAgent.success) return consentError(reply, 'validation_failed', '分身参数无效。', 400);
       if (body.decision === 'allow' && !project.success) {
         return consentError(reply, 'invalid_request', '指定的项目无效。', 400);
       }
@@ -462,9 +470,15 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
         const allowWorkspaceWrite = body.allowWorkspaceWrite === true;
         const subject = await authorizeRemoteMcpGrantSubject(tx, principal, project.data ?? null, allowTaskWrite || allowWorkspaceWrite || body.allowProjectExperienceWrite === true);
         if (!subject) return { kind: 'forbidden' as const };
+        // Serialize approval before creating a new identity, so a losing duplicate cannot leave an orphan.
+        const [locked] = await tx.select({ id: requests.id }).from(requests).where(pending).limit(1).for('update');
+        if (!locked) return { kind: 'unavailable' as const };
+        const agent = selected.data ? await ownedAgent(tx, subject.principalId, selected.data)
+          : newAgent.data ? await insertAgent(tx, subject.principalId, newAgent.data) : undefined;
+        if ((selected.data || newAgent.data) && !agent) return { kind: 'agent_unavailable' as const };
         const code = generateToken();
         const [entry] = await tx.update(requests).set({
-          principal_id: subject.principalId, project_id: subject.projectId,
+          principal_id: subject.principalId, project_id: subject.projectId, agent_id: agent?.id ?? null,
           allow_task_write: allowTaskWrite, allow_personal_memory: body.allowPersonalMemory === true,
           allow_personal_experience_write: body.allowPersonalExperienceWrite === true,
           allow_project_experience_write: body.allowProjectExperienceWrite === true,
@@ -476,6 +490,7 @@ export function registerRemoteMcpOAuthRoutes(app: FastifyInstance, db: Db, optio
         return { kind: 'redirect' as const, url: oauthRedirect(entry.redirect_uri, issuer, entry.state, { code }) };
       });
       switch (result.kind) {
+        case 'agent_unavailable': return consentError(reply, 'forbidden', '所选分身不可用或名称已使用。', 403);
         case 'unavailable': return requestUnavailable(reply);
         case 'forbidden': return consentError(reply, 'mcp_project_forbidden', '此账号无法对所选项目授予请求的权限。', 403);
         case 'redirect': return { ok: true as const, data: { redirectUrl: result.url } };

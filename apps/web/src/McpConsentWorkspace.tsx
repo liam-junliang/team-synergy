@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
+import { AgentRegistrationFields, agentFieldClass, readAgentRegistration } from './AgentRegistrationFields';
 import type { AuthUser } from './api';
 import { ApiError } from './apiError';
 import { t } from './i18n';
@@ -26,18 +27,52 @@ function McpConsentRequest({ request, user }: { request?: string; user: AuthUser
   const [allowPersonalExperienceWrite, setAllowPersonalExperienceWrite] = useState(false);
   const [allowProjectExperienceWrite, setAllowProjectExperienceWrite] = useState(false);
   const [allowPersonalPlugins, setAllowPersonalPlugins] = useState(false);
-  const preview = useQuery({ queryKey: ['mcp-authorization-request', user.code, request], queryFn: ({ signal }) => getMcpAuthorizationRequest(request ?? '', signal), enabled: !!request, retry: false });
+  const [agentSelection, setAgentSelection] = useState('');
+  const [agentError, setAgentError] = useState('');
+  const preview = useQuery({ queryKey: ['mcp-authorization-request', user.code, request], queryFn: ({ signal }) => getMcpAuthorizationRequest(request ?? '', signal), enabled: !!request, retry: false, gcTime: 0 });
   const requestData = preview.data;
-  const decision = useMutation({ mutationFn: async (input: McpAuthorizationDecision) => {
+  const agents = requestData?.available_agents.filter(agent => !agent.revoked_at) ?? [];
+  const decision = useMutation({ gcTime: 0, mutationFn: async (input: McpAuthorizationDecision) => {
     if (!request || !requestData) return;
     const result = await decideMcpAuthorization(request, input);
     const callback = safeMcpCallback(result.redirectUrl);
     if (!callback || new URL(callback).origin !== requestData.redirectOrigin) throw new Error('Invalid MCP callback');
-    window.location.replace(callback);
+    return callback;
   } });
   const unavailable = '此连接请求已失效。请在 Agent 中重新发起连接。';
   const errorCode = decision.error instanceof ApiError ? decision.error.code : undefined;
+  const decisionError = errorCode === 'mcp_oauth_request_unavailable' ? unavailable
+    : errorCode === 'forbidden' ? '所选分身不可用或名称已使用。'
+    : '未能完成连接授权，请从 Agent 重新发起连接。';
   const previewExpired = preview.error instanceof ApiError && (preview.error.code === 'mcp_oauth_request_unavailable' || preview.error.status === 404 || preview.error.status === 410);
+  const busy = decision.isPending || decision.isSuccess;
+
+  function decide(input: McpAuthorizationDecision) {
+    decision.mutate(input, { onSuccess: callback => { if (callback) window.location.replace(callback); } });
+  }
+
+  function allow(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    setAgentError('');
+    const approval = { decision: 'allow' as const, allowTaskWrite, allowWorkspaceWrite, allowPersonalMemory, allowPersonalPlugins, allowPersonalExperienceWrite, allowProjectExperienceWrite };
+    if (agentSelection === 'new') {
+      const newAgent = readAgentRegistration(event.currentTarget);
+      if (!newAgent) {
+        setAgentError('请核对分身名称、句柄和技能标签。句柄和标签仅支持字母、数字及指定符号。');
+        return;
+      }
+      decide({ ...approval, new_agent: newAgent });
+    } else if (agentSelection) {
+      if (!agents.some(agent => agent.agent_code === agentSelection)) {
+        setAgentError('所选分身已不可用，请重新选择。');
+        return;
+      }
+      decide({ ...approval, agent_code: agentSelection });
+    } else {
+      decide(approval);
+    }
+  }
 
   return <main className="min-h-0 flex-1 overflow-y-auto bg-slate-50 px-4 py-6 sm:py-10">
     <section aria-labelledby="mcp-authorization-title" className="mx-auto max-w-xl space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
@@ -70,21 +105,32 @@ function McpConsentRequest({ request, user }: { request?: string; user: AuthUser
         </p>}
         {requestData.requestedPersonalExperienceWrite && <p className="text-sm text-slate-600">{t('客户端申请写入个人经验。')}</p>}
         {requestData.requestedProjectExperienceWrite && <p className="text-sm text-slate-600">{t('客户端申请写入项目共享经验。')}</p>}
-        <form className="space-y-4" onSubmit={event => {
-          event.preventDefault();
-          if (decision.isPending || decision.isSuccess) return;
-          decision.mutate({ decision: 'allow', allowTaskWrite, allowWorkspaceWrite, allowPersonalMemory, allowPersonalPlugins, allowPersonalExperienceWrite, allowProjectExperienceWrite });
-        }}>
+        <form className="space-y-4" onSubmit={allow}>
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+            <label className="block text-sm font-semibold text-slate-900">
+              {t('绑定 Agent 分身身份（免密码）')}
+              <select className={agentFieldClass} value={agentSelection} disabled={busy} onChange={event => {
+                setAgentSelection(event.target.value);
+                setAgentError('');
+                decision.reset();
+              }}>
+                <option value="">{t('使用账号级授权')}</option>
+                {agents.map(agent => <option key={agent.agent_code} value={agent.agent_code}>{agent.display_name} · {agent.handle}</option>)}
+                <option value="new">{t('新建分身并绑定')}</option>
+              </select>
+            </label>
+            {agentSelection === 'new' && <AgentRegistrationFields disabled={busy} />}
+            {agentError && <p role="alert" className="text-sm text-rose-700">{t(agentError)}</p>}
+          </div>
           <McpPermissionFields allowTaskWrite={allowTaskWrite} allowWorkspaceWrite={allowWorkspaceWrite} allowPersonalMemory={allowPersonalMemory} allowPersonalPlugins={allowPersonalPlugins}
             allowPersonalExperienceWrite={allowPersonalExperienceWrite} allowProjectExperienceWrite={allowProjectExperienceWrite}
             onPersonalExperienceWriteChange={setAllowPersonalExperienceWrite} onProjectExperienceWriteChange={setAllowProjectExperienceWrite}
             disabled={decision.isPending || decision.isSuccess} onTaskWriteChange={setAllowTaskWrite}
             onWorkspaceWriteChange={setAllowWorkspaceWrite} onPersonalMemoryChange={setAllowPersonalMemory} onPersonalPluginsChange={setAllowPersonalPlugins} />
           <p className="text-sm leading-6 text-slate-600">{t('你可在 Agent 接入页撤销连接。')}</p>
-          {decision.isError && <p role="alert" className="text-sm text-rose-700">{t(errorCode === 'mcp_oauth_request_unavailable'
-            ? unavailable : '未能完成连接授权，请从 Agent 重新发起连接。')}</p>}
+          {decision.isError && <p role="alert" className="text-sm text-rose-700">{t(decisionError)}</p>}
           <div className="flex flex-wrap justify-end gap-3">
-            <button type="button" className="ui-button ui-button-secondary" disabled={decision.isPending || decision.isSuccess} onClick={() => decision.mutate({ decision: 'deny' })}>{t('拒绝')}</button>
+            <button type="button" className="ui-button ui-button-secondary" disabled={busy} onClick={() => decide({ decision: 'deny' })}>{t('拒绝')}</button>
             <button type="submit" className="ui-button ui-button-primary" disabled={decision.isPending || decision.isSuccess}>{t(decision.isPending ? '正在授权…' : '确认授权')}</button>
           </div>
         </form>

@@ -1,6 +1,10 @@
 import { registerMetrics } from './metrics.js';
 import { registerSecurityHeaders } from './security-headers.js';
 import { registerAuditRoutes } from './routes/audit.js';
+import { registerAgentRoutes } from './routes/agents.js';
+import { registerA2aRoutes } from './routes/a2a.js';
+import { registerAgentInboxEvents } from './routes/agent-inbox-events.js';
+import { registerAgentCollabRoutes } from './routes/agent-collab.js';
 import { registerLoginSecurityRoutes } from './routes/login-security.js';
 import path from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
@@ -87,9 +91,27 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     });
   // Large document payloads must opt in at the route boundary.
   const app = Fastify({ logger: options.logger ?? true, bodyLimit: 1024 * 1024 });
-  app.setErrorHandler((error, _request, reply) => {
+  app.setErrorHandler((error, request, reply) => {
+    const path = request.url.split('?', 1)[0] ?? '';
+    const rpc = request.method === 'POST' && /^\/(?:api\/)?a2a(?:\/agents\/[^/]+)?$/.test(path);
+    const agentRest = /^\/(?:agents(?:\/|$)|agent-collab\/|projects\/[^/]+\/agents(?:\/|$)|tasks\/[^/]+\/agent-collab-summary$)/.test(path);
     if ((error as { code?: string }).code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
+      if (rpc) {
+        return reply.code(413).send({ jsonrpc: '2.0', id: null,
+          error: { code: -32000, message: 'A2A payload exceeds the allowed size', data: { code: 'a2a_payload_too_large' } } });
+      }
+      if (request.url.startsWith('/agents/tools/')) {
+        return reply.code(413).send({ ok: false, error: { code: 'a2a_payload_too_large', message: 'A2A payload exceeds the allowed size' } });
+      }
       return reply.code(413).send({ ok: false, error: { code: 'request_body_too_large', message: 'Request body exceeds the allowed size' } });
+    }
+    if (rpc || agentRest) {
+      const status = (error as { statusCode?: number }).statusCode ?? 500;
+      const internal = status >= 500;
+      const message = internal ? 'Agent service could not complete the request' : 'Invalid request body';
+      if (internal) request.log.error({ route: request.routeOptions.url }, message);
+      if (rpc) return reply.code(status).send({ jsonrpc: '2.0', id: null, error: { code: internal ? -32603 : -32700, message } });
+      return reply.code(status).send({ ok: false, error: { code: internal ? 'internal_error' : 'validation_failed', message } });
     }
     // Preserve Fastify's existing validation and unexpected-error semantics.
     return reply.send(error);
@@ -148,7 +170,11 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
 
   await registerSecurityHeaders(app);
   registerMetrics(app, db);
-  registerAuthMiddleware(app, db, remoteMcpUrl ? isPublicConnectorRoute : undefined);
+  registerAuthMiddleware(app, db, remoteMcpUrl ? isPublicConnectorRoute : undefined, remoteMcpUrl ?? undefined);
+  registerAgentRoutes(app, db, remoteMcpUrl ?? undefined);
+  registerAgentCollabRoutes(app, db);
+  registerA2aRoutes(app, db);
+  registerAgentInboxEvents(app, db, remoteMcpUrl ?? undefined);
   if (remoteMcpUrl) {
     registerRemoteMcpOAuthRoutes(app, db, { resourceUrl: remoteMcpUrl });
     registerRemoteMcp(app, db, remoteMcpUrl, memoryEnabled);

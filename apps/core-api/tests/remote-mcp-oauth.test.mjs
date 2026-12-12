@@ -7,6 +7,7 @@ import { hashPassword, hashToken, resetLocalAdminPassword } from '@team-synergy/
 import { schema } from '@team-synergy/persistence';
 import { registerAuthMiddleware } from '../dist/auth.js';
 import { registerAuthRoutes } from '../dist/routes/auth.js';
+import { registerAgentRoutes } from '../dist/routes/agents.js';
 import { registerUserRoutes } from '../dist/routes/users.js';
 import { experienceWriteAuthorization, registerRemoteMcpGrantRoutes, resolveRemoteMcpGrant } from '../dist/remote-mcp-authorization.js';
 import { isPublicConnectorRoute, registerRemoteMcp } from '../dist/remote-mcp.js';
@@ -36,6 +37,7 @@ async function fixture(t) {
     (method === 'GET' && [metadata, protectedMetadata, base + '/authorize'].includes(path))
     || (method === 'POST' && [base + '/register', base + '/token'].includes(path)));
   registerAuthRoutes(app, db);
+  registerAgentRoutes(app, db, resource);
   registerUserRoutes(app, db);
   registerRemoteMcpGrantRoutes(app, db);
   registerRemoteMcpOAuthRoutes(app, db, { resourceUrl: resource });
@@ -174,7 +176,7 @@ test('consent requires a current browser session, matching CSRF and the approver
   assert.equal((await f.app.inject({ url: path })).statusCode, 401);
   assert.equal((await f.app.inject({ method: 'POST', url: path, headers: viewer, payload: approval })).statusCode, 404);
   const pending = await f.app.inject({ url: path, headers: viewer });
-  assert.deepEqual(pending.json(), { ok: true, data: { clientName: 'Personal Agent', redirectOrigin: 'https://agent.example',
+  assert.deepEqual(pending.json(), { ok: true, data: { available_agents: [], clientName: 'Personal Agent', redirectOrigin: 'https://agent.example',
     requestedTaskWrite: true, requestedWorkspaceWrite: true, requestedPersonalMemory: false, requestedPersonalPlugins: false,
     requestedPersonalExperienceWrite: false, requestedProjectExperienceWrite: false } });
   assert.equal((await f.app.inject({ url: path, headers: actor })).statusCode, 404);
@@ -437,6 +439,46 @@ test('expired unclaimed clients and expired consent requests cannot issue creden
   await f.consentPath(client);
   const [expiredConsent] = await f.db.select().from(schema.remoteMcpOAuthRequests).where(eq(schema.remoteMcpOAuthRequests.id, requestId));
   assert.equal(expiredConsent, undefined);
+});
+
+test('AC-S1-02 consent selects or creates only an owned agent and refresh preserves its binding', async t => {
+  const f = await fixture(t);
+  const owner = await f.login(f.actor);
+  const other = await f.login(f.viewer);
+  async function create(headers, handle) {
+    const res = await f.app.inject({ method: 'POST', url: '/agents', headers, payload: { handle, display_name: handle } });
+    assert.equal(res.statusCode, 201, res.body);
+    return res.json().data.agent.agent_code;
+  }
+  const ownCode = await create(owner, 'my-codex');
+  const foreign = await create(other, 'other-codex');
+  const manual = await f.app.inject({ method: 'POST', url: '/account/mcp-connections', headers: owner,
+    payload: { name: 'Manual agent connection', agentCode: ownCode } });
+  assert.equal(manual.statusCode, 201, manual.body);
+  assert.equal((await resolveRemoteMcpGrant(f.db, manual.json().data.token)).agentCode, ownCode);
+  const foreignGrant = await f.app.inject({ method: 'POST', url: '/account/mcp-connections', headers: owner,
+    payload: { name: 'Other agent connection', agentCode: foreign } });
+  assert.equal(foreignGrant.statusCode, 403);
+  const client = (await f.register()).json();
+  const path = await f.consentPath(client);
+  const { available_agents } = (await f.app.inject({ url: path, headers: owner })).json().data;
+  assert.deepEqual(available_agents.map(a => a.agent_code), [ownCode]);
+  for (const [selection, status] of [[{ agent_code: foreign }, 403], [{ agent_code: ownCode, new_agent: {} }, 400], [{ agent_id: ownCode }, 400]]) {
+    const res = await f.app.inject({ method: 'POST', url: path, headers: owner, payload: { decision: 'allow', ...selection } });
+    assert.equal(res.statusCode, status, res.body);
+  }
+  for (const selection of [{ agent_code: ownCode }, { new_agent: { handle: 'fresh-codex', display_name: 'Fresh', harness_kind: 'codex' } }]) {
+    const form = await approvedCode(f, client, owner, { projectCode: null, ...selection });
+    const tokens = (await f.token(form)).json();
+    const grant = await resolveRemoteMcpGrant(f.db, tokens.access_token, resource);
+    const expected = selection.agent_code ?? (await f.app.inject({ url: '/agents', headers: owner })).json().data.find(a => a.handle === '@fresh-codex').agent_code;
+    assert.equal(grant.agentCode, expected);
+    const refreshed = (await f.token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: client.client_id, resource })).json();
+    assert.equal((await resolveRemoteMcpGrant(f.db, refreshed.access_token, resource)).agentCode, expected);
+    await f.app.inject({ method: 'PATCH', url: '/agents/' + expected, headers: owner, payload: { revoked: true } });
+    assert.equal(await resolveRemoteMcpGrant(f.db, refreshed.access_token, resource), null);
+    assert.equal((await f.token({ grant_type: 'refresh_token', refresh_token: refreshed.refresh_token, client_id: client.client_id, resource })).json().error, 'invalid_grant');
+  }
 });
 
 const passwordChange = '/auth/password-change';

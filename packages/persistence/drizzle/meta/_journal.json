@@ -540,6 +540,13 @@
       "when": 1795047180000,
       "tag": "0077_task_requirements",
       "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "7",
+      "when": 1795047240000,
+      "tag": "0078_a2a_agent_network",
+      "breakpoints": true
     }
   ]
 }

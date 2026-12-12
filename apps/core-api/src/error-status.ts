@@ -150,6 +150,7 @@ const STATUS_BY_CODE: Readonly<Record<string, number>> = {
 
   // 权限与会话状态（403）
   forbidden: 403,
+  a2a_payload_too_large: 413,
   password_change_required: 403,
   user_forbidden: 403,
   team_forbidden: 403,

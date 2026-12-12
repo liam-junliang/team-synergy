@@ -1,6 +1,7 @@
 import { AdminNavigation } from './AdminNavigation';
 import { AccountSettings } from './AccountClosurePanel';
 import { AccountMenu } from './AccountMenu';
+import { agentCollabKey, listCollabThreads } from './agentNetworkApi';
 import { useProjectAccess } from './useProjectAccess';
 import { t, getLocale, formatDateTime } from './i18n.ts';
 import { useLocale } from './useLocale';
@@ -37,7 +38,6 @@ const ProjectHandoversWorkbench = lazy(() => import('./ProjectHandoversWorkbench
 const ProjectWorkspace = lazy(() => import('./ProjectWorkspace').then((module) => ({ default: module.ProjectWorkspace })));
 const AgentWorkspace = lazy(() => import('./AgentWorkspace').then((module) => ({ default: module.AgentWorkspace })));
 const CodeUnderstandingWorkbench = lazy(() => import('./CodeUnderstandingWorkbench').then((module) => ({ default: module.CodeUnderstandingWorkbench })));
-const MemoryCenterWorkbench = lazy(() => import('./MemoryCenterWorkbench').then((module) => ({ default: module.MemoryCenterWorkbench })));
 
 const TASK_CARD_BRIEF_STYLE: CSSProperties = {
   display: '-webkit-box',
@@ -57,7 +57,7 @@ const TASK_CARD_BRIEF_STYLE: CSSProperties = {
  */
 
 // ---- 轻量 History API 路由（不引入路由库） ----
-const AGENT_TAB_LABELS = { connect: 'Agent 接入', guide: '使用指南', skills: '技能库', plugins: '插件', memory: '记忆' };
+const AGENT_TAB_LABELS = { collab: '协作记录', fleet: '我的 Agent', skills: '技能库', plugins: '插件', memory: '记忆' };
 
 export const PROJECT_VIEWS: Array<{ id: ProjectSection; label: string }> = [
   { id: 'overview', label: '项目' },
@@ -343,6 +343,18 @@ export default function App() {
   return <AuthenticatedWorkspace route={route} session={session} onLogout={() => void logout()} onClosed={finishSession} />;
 }
 
+function AgentCenterPendingBadge({ userCode }: { userCode: string }) {
+  const pending = useQuery({
+    queryKey: [...agentCollabKey(userCode), 'pending-badge'],
+    queryFn: ({ signal }) => listCollabThreads({ scope: 'pending' }, signal),
+    gcTime: 0,
+    retry: false,
+    refetchInterval: 30_000,
+  });
+  const count = pending.isSuccess ? pending.data.length : 0;
+  return count > 0 ? <span className="rounded-full bg-amber-300 px-1.5 text-[10px] font-bold tabular-nums text-slate-950" title={t('{count} 条待处理协作', { count })}>{count}</span> : null;
+}
+
 export function AuthenticatedWorkspace({ route, session, onLogout, onClosed }: {
   route: WorkspaceRoute;
   session: AuthUser;
@@ -404,7 +416,9 @@ export function AuthenticatedWorkspace({ route, session, onLogout, onClosed }: {
           </>}
         </nav>
         <div className="col-start-1 row-start-2 flex w-full max-w-full flex-wrap items-center justify-self-end gap-2 text-xs sm:col-start-2 sm:row-start-1 sm:w-auto xl:col-start-3">
-          {!inAdminConsole && <a href={agentWorkspacePath('connect', { projectCode, agentReturnPath: view === 'agent' ? route.agentReturnPath : `${window.location.pathname}${window.location.search}` })} aria-label={t('Agent 集成')} title={t('Agent 集成')} aria-current={view === 'agent' ? 'page' : undefined} className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${view === 'agent' ? 'border-cyan-500 bg-cyan-500/15 text-cyan-300' : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-300'}`}><svg aria-hidden="true" viewBox="0 0 24 24" className="h-4.5 w-4.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="5" y="7" width="14" height="13" rx="3" /><path d="M12 3v4M9 12v1m6-1v1m-6 4h6M2 11v5m20-5v5" /><circle cx="12" cy="2.5" r=".5" /></svg><span>{t('Agent 集成')}</span></a>}
+          {!inAdminConsole && <a href={agentWorkspacePath('collab', { projectCode, teamCode: route.teamCode, agentReturnPath: view === 'agent' ? route.agentReturnPath : `${window.location.pathname}${window.location.search}` })} aria-label={t('Agent 中心')} title={t('Agent 中心')} aria-current={view === 'agent' ? 'page' : undefined} className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${view === 'agent' ? 'border-cyan-500 bg-cyan-500/15 text-cyan-300' : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-300'}`}><svg aria-hidden="true" viewBox="0 0 24 24" className="h-4.5 w-4.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="5" y="7" width="14" height="13" rx="3" /><path d="M12 3v4M9 12v1m6-1v1m-6 4h6M2 11v5m20-5v5" /><circle cx="12" cy="2.5" r=".5" /></svg><span>{t('Agent 中心')}</span>
+            {route.agentTab !== 'authorize' && route.agentTab !== 'mcp-consent' && <AgentCenterPendingBadge userCode={session.code} />}
+          </a>}
           {!inAdminConsole && (projectCode || (view === 'agent' && route.agentTab !== 'mcp-consent')) && <ProjectSwitcher route={route} currentProjectName={projectQuery.data?.name} />}
           <LanguageSwitcher />
           <AccountMenu key={window.location.pathname + window.location.search} user={session} currentView={view} onLogout={onLogout} />
@@ -412,9 +426,8 @@ export function AuthenticatedWorkspace({ route, session, onLogout, onClosed }: {
       </header>
       <ErrorBoundary>
         {view === 'admin' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t('正在加载…')}</div>}><AdminWorkspace tab={route.adminTab} isSystemAdmin={session.is_system_admin} accountCode={session.code} /></Suspense>}
-        {view === 'agent' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t('正在加载…')}</div>}><AgentWorkspace key={`${projectCode ?? ''}:${route.teamCode ?? ''}:${route.agentTab}`} route={route} user={session} guideProject={projectQuery.data} /></Suspense>}
+        {view === 'agent' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t('正在加载…')}</div>}><AgentWorkspace key={`${session.code}:${projectCode ?? ''}:${route.teamCode ?? ''}:${route.agentTab}`} route={route} user={session} guideProject={projectQuery.data} /></Suspense>}
         {view === 'teams' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t("正在加载团队…")}</div>}><TeamsWorkspace /></Suspense>}
-        {view === 'personal-memory' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t('正在读取记忆中心…')}</div>}><MemoryCenterWorkbench key={`${session.code}:${route.personalMemoryProject ?? ''}`} ownerCode={session.code} initialProject={route.personalMemoryProject} /></Suspense>}
         {projectCode && view === 'overview' && <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-slate-500">{t("正在加载项目…")}</div>}><ProjectWorkspace key={projectCode} projectCode={projectCode} tab={route.projectTab} documentCode={route.documentCode} /></Suspense>}
         {projectCode && view === 'board' && <TeamBoard key={projectCode} projectCode={projectCode} selectedId={route.taskCode} viewerCode={session.code} />}
         {projectCode && view === 'understanding' && <Suspense fallback={<div className="p-8 text-sm text-slate-500">{t('正在加载代码理解…')}</div>}><CodeUnderstandingWorkbench key={projectCode} projectCode={projectCode} route={route} /></Suspense>}

@@ -40,13 +40,19 @@ before(async () => {
     configFile: fileURLToPath(new URL('../vite.config.ts', import.meta.url)),
     logLevel: 'silent',
     optimizeDeps: { noDiscovery: true, include: [] },
-    server: { proxy: { '^/api(?:/|$)': { target: origin(upstream) } } },
   };
-  dev = await createServer({ ...config, server: { ...config.server, middlewareMode: true, hmr: false } });
+  const previousApiUrl = process.env.TSP_CORE_API_URL;
+  process.env.TSP_CORE_API_URL = origin(upstream);
+  try {
+    dev = await createServer({ ...config, server: { middlewareMode: true, hmr: false } });
+    built = await preview({ ...config, preview: { host: '127.0.0.1', port: 0, open: false } });
+  } finally {
+    if (previousApiUrl === undefined) delete process.env.TSP_CORE_API_URL;
+    else process.env.TSP_CORE_API_URL = previousApiUrl;
+  }
   devHttp = createHttpServer(dev.middlewares);
   await listen(devHttp);
   origins.push(['development', origin(devHttp)]);
-  built = await preview({ ...config, preview: { host: '127.0.0.1', port: 0, open: false } });
   origins.push(['preview', origin(built.httpServer)]);
 });
 
@@ -103,5 +109,14 @@ test('API authentication and missing-resource errors keep their status and JSON 
     const missing = await fetch(`${base}/api/not-found`);
     assert.equal(missing.status, 404, mode);
     assert.equal((await missing.json()).path, '/not-found');
+  }
+});
+
+test('A2A discovery reaches the well-known AgentCard through the web origin', async () => {
+  const path = '/.well-known/agent-card.json?source=discovery';
+  for (const [mode, base] of origins) {
+    const response = await fetch(base + path);
+    assert.equal(response.status, 200, mode);
+    assert.equal((await response.json()).path, path, mode);
   }
 });

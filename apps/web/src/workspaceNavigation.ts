@@ -1,4 +1,4 @@
-import { isWorkspacePath, legacyWorkspacePath, migratedProjectStructurePath, parseWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { isWorkspacePath, legacyWorkspacePath, migratedAgentWorkspacePath, migratedProjectStructurePath, parseWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 
 const NAVIGATION_EVENT = 'acp:workspace-navigation';
 type WorkspaceBrowser = Pick<Window, 'location' | 'history' | 'document' | 'addEventListener' | 'removeEventListener' | 'dispatchEvent'>;
@@ -24,10 +24,11 @@ export function readWorkspaceRoute(location: Pick<Location, 'pathname' | 'search
   return parseWorkspacePath(legacyWorkspacePath(location.hash) ?? `${location.pathname}${location.search}`);
 }
 
-/** Replace an old hash route in place, preserving its query and history entry. */
+/** Replace old workspace URLs in place, preserving query context and history state. */
 export function canonicalizeWorkspaceLocation(browser: WorkspaceBrowser = window): boolean {
   const legacyPath = legacyWorkspacePath(browser.location.hash);
-  const path = migratedProjectStructurePath(legacyPath ?? `${browser.location.pathname}${browser.location.search}${browser.location.hash}`) ?? legacyPath;
+  const currentPath = legacyPath ?? `${browser.location.pathname}${browser.location.search}${browser.location.hash}`;
+  const path = migratedAgentWorkspacePath(currentPath) ?? migratedProjectStructurePath(currentPath) ?? legacyPath;
   if (!path) return false;
   browser.history.replaceState(browser.history.state, '', path);
   return true;
@@ -36,7 +37,8 @@ export function canonicalizeWorkspaceLocation(browser: WorkspaceBrowser = window
 export function navigateWorkspace(path: string, options: { replace?: boolean } = {}, browser: WorkspaceBrowser = window): boolean {
   const target = new URL(path, browser.location.href);
   if (target.origin !== browser.location.origin || !isWorkspacePath(target.pathname)) return false;
-  const destination = `${target.pathname}${target.search}${target.hash}`;
+  const targetPath = `${target.pathname}${target.search}${target.hash}`;
+  const destination = migratedAgentWorkspacePath(targetPath) ?? targetPath;
   if (destination === `${browser.location.pathname}${browser.location.search}${browser.location.hash}`) return true;
   if (!allowWorkspaceNavigation(destination)) return false;
   if (options.replace) browser.history.replaceState(browser.history.state, '', destination);
