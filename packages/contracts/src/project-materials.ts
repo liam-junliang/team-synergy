@@ -45,6 +45,8 @@ export interface ProjectMaterialListView {
   catalogTruncated: boolean; pathGrammar: 'sourceKind/objectCode.md';
 }
 export interface ProjectMaterialReadView extends ProjectMaterialMetadata {
+  /** Unknown legacy titles are represented by the object code, never a newer document name. */
+  historicalTitleUnknown?: true;
   body: string | null; current: boolean; version: { revision: number; revisionCode: string; sha256: string | null };
   range: { offset: number; nextOffset: number | null; totalChars: number; startLine: number; endLine: number; totalLines: number; unit: 'utf16' } | null;
   truncated: boolean; unsupportedReason?: 'binary_content';

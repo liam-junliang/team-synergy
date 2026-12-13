@@ -1,14 +1,13 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 let i18n;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   i18n = await vite.ssrLoadModule('/src/i18n.ts');
 });
 afterEach(() => i18n.setLocale('zh-CN', false));
@@ -20,6 +19,7 @@ test('English sign-in and first-login screens include a language picker without 
   i18n.setLocale('en-US', false);
   const login = renderToStaticMarkup(createElement(LoginPage, { onLogin() {} }));
   assert.match(login, /Sign in to your workspace/);
+  assert.match(login, /Open your projects, check your tasks or connect an agent\./);
   assert.match(login, /Enter your username/);
   assert.match(login, /aria-label="Language"/);
   assert.match(login, /aria-haspopup="menu" aria-expanded="false"/);
@@ -33,7 +33,7 @@ test('English sign-in and first-login screens include a language picker without 
   assert.match(password, /8 to 128 characters/);
   assert.match(password, /Save password and continue/);
   i18n.setLocale('zh-CN', false);
-  assert.match(renderToStaticMarkup(createElement(LoginPage, { onLogin() {} })), /登录项目工作台/);
+  assert.match(renderToStaticMarkup(createElement(LoginPage, { onLogin() {} })), /登录项目工作台[\s\S]*进入团队项目，查看待办或接入 Agent。/);
 });
 
 test('architecture starters follow the creation language while existing source and notes remain untouched', async () => {

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
+import { z } from 'zod';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { remoteMcpTools } from '../dist/remote-mcp-tools.js';
+import { fingerprintRemoteMcpTools } from '../dist/remote-mcp-release.js';
 import { agentWorkspaceActions, AgentToolModuleSchema } from '@team-synergy/contracts';
 
 const origin = 'https://workspace.example.test';
@@ -19,6 +22,50 @@ const registry = (options, captureEnabled = false, requireTurn = false) =>
 const grouped = AgentToolModuleSchema.options;
 const readTurnTools = ['search_memory', 'read_memory_brief', 'read_memory_sources', 'read_project_material',
   'query_project_wiki_graph', 'recall_experiences', 'propose_experience', 'record_experience_outcome', 'finish_memory_read'];
+
+test('tool revisions preserve the published canonical JSON across scopes, memory modes and ordering', () => {
+  for (const options of [
+    { allowWorkspaceWrite: true, allowPersonalMemory: true, allowPersonalExperienceWrite: true, allowProjectExperienceWrite: true },
+    { allowTaskWrite: false, projectCode: '00000000000000000003', allowPersonalMemory: false, allowProjectExperienceWrite: true },
+    { agentCode: '00000000000000000004', allowPersonalMemory: true, allowPersonalExperienceWrite: true },
+  ]) {
+    for (const strict of [false, true]) {
+      const tools = registry(options, true, strict);
+      const catalog = tools.map(({ name, description, schema, annotations }) => ({
+        name, description, schema: z.toJSONSchema(schema, { io: 'input' }), annotations,
+      })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      const canonical = JSON.stringify({ catalog, allowPersonalMemory: options.allowPersonalMemory }, (_, value) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+      const expected = createHash('sha256').update(canonical).digest('hex');
+      assert.equal(fingerprintRemoteMcpTools(tools.reverse(), options.allowPersonalMemory), expected);
+      assert.notEqual(fingerprintRemoteMcpTools(tools, !options.allowPersonalMemory), expected);
+    }
+  }
+});
+
+test('static MCP schemas are shared but handlers, project requirements and memory scopes stay separate', () => {
+  const full = { allowWorkspaceWrite: true, allowPersonalMemory: true, allowPersonalExperienceWrite: true, allowProjectExperienceWrite: true };
+  for (const strict of [false, true]) {
+    const tools = registry(full, true, strict);
+    const other = registry({ ...full, principalCode: '00000000000000000004' }, true, strict);
+    for (const [i, tool] of tools.entries()) {
+      assert.equal(tool.schema === other[i].schema, true, tool.name);
+      assert.notEqual(tool.execute, other[i].execute, tool.name);
+    }
+    const fixed = registry({ ...full, projectCode: '00000000000000000005', allowPersonalMemory: false }, true, strict);
+    for (const name of ['list_tasks', 'get_project_delivery_brief', 'search_memory', 'supplement_task_evidence', 'assign_task_review']) {
+      const acceptsOmission = set => set.find(tool => tool.name === name).schema.shape.projectCode.safeParse(undefined).success;
+      assert.equal(acceptsOmission(tools), false);
+      assert.equal(acceptsOmission(fixed), true);
+    }
+    for (const name of ['recall_experiences', 'propose_experience', 'record_experience_outcome']) {
+      const acceptsPersonal = set => set.find(tool => tool.name === name).schema.shape.scope.safeParse('personal').success;
+      assert.equal(acceptsPersonal(tools), true);
+      assert.equal(acceptsPersonal(fixed), false);
+    }
+  }
+});
 
 test('all nine remote turn tools advertise flat options and the nested compatibility form', () => {
   const tools = registry({ allowProjectExperienceWrite: true }, true);
@@ -124,6 +171,179 @@ test('a readonly grant can only discover the tools its Connector registers', asy
   await assert.rejects(search.execute({ module: 'unavailable' }), { code: 'validation_failed' });
 });
 
+test('search_tools pages a large module and returns the effective input schema only for an exact tool', async () => {
+  const tools = registry({ allowWorkspaceWrite: true });
+  const search = input => tools[0].execute(input);
+  const module = 'requirements';
+  const expected = tools.filter(tool => tool.module === module);
+  const first = await search({ module, limit: 20 });
+  assert.ok(first.truncated && first.total > 20);
+  assert.equal(first.nextOffset, 20);
+  const last = await search({ module, offset: first.nextOffset, limit: 20 });
+  assert.equal(last.nextOffset, null);
+  assert.equal(last.truncated, false);
+  assert.deepEqual([...first.tools, ...last.tools].map(tool => tool.name), expected.map(tool => tool.name));
+  const reads = await search({ module, access: 'read', limit: 20 });
+  assert.equal(reads.modules[0].toolCount, reads.total);
+  assert.deepEqual(reads.tools.map(tool => tool.name), expected.filter(tool => tool.annotations.readOnlyHint).map(tool => tool.name));
+  const writes = await search({ module, access: 'write', limit: 20 });
+  assert.ok(writes.tools.length && writes.tools.every(item => !item.readOnly && !item.inputSchema));
+  assert.equal(writes.total + reads.total, expected.length);
+  const input = { query: 'create_requirement', includeSchema: true };
+  assert.deepEqual((await search({ ...input, access: 'read' })).tools, []);
+  const exact = await search(input);
+  assert.equal(exact.total, 1);
+  const definition = tools.find(tool => tool.name === input.query);
+  assert.deepEqual(exact.tools[0].inputSchema, definition.schema.toJSONSchema({ io: 'input' }));
+  assert.ok(exact.tools[0].inputSchema.required.includes('projectCode'));
+  assert.deepEqual((await registry({ allowWorkspaceWrite: false })[0].execute(input)).tools, []);
+  for (const invalid of [{ offset: -1 }, { offset: 1.5 }, { access: 'owner' }, { includeSchema: true }, { query: '需求', includeSchema: true }]) {
+    await assert.rejects(search(invalid), { code: 'validation_failed' });
+  }
+});
+
+test('Connector module guidance tracks live read-only, strict memory and registered Agent tools', async () => {
+  for (const tools of [registry({ allowTaskWrite: false }, false, true), registry({ agentCode: '00000000000000000005' })]) {
+    const skill = tools.find(tool => tool.name === 'read_connector_skill');
+    const index = await skill.execute({});
+    for (const module of grouped) {
+      const expected = tools.filter(tool => tool.module === module).map(tool => tool.name).sort();
+      const { markdown, path } = await skill.execute({ module });
+      if (expected.includes('get_task') || expected.includes('list_project_defects')) {
+        for (const term of ['summary_only', 'next_cursor', 'content_cursor', 'content_json', 'agent_content_changed']) {
+          assert.ok(markdown.includes(term), module + ' missing ' + term);
+        }
+      }
+      if (expected.includes('list_project_agents')) assert.match(markdown, /agentCode[\s\S]*next_cursor/);
+      if (expected.includes('poll_agent_inbox')) assert.match(markdown, /recover_open[\s\S]*a2a_task_code/);
+      const row = index.markdown.split('\n').find(line => line.includes(`](${path})`));
+      assert.ok(row, path);
+      assert.equal(row.includes('当前范围没有可用工具'), !expected.length, module);
+      const headings = [...markdown.matchAll(/^## `([a-z_]+)`$/gm)].map(match => match[1]).sort();
+      assert.deepEqual(headings, expected, module);
+    }
+  }
+});
+
+test('bundled guidance keeps workflow pagination and evidence discovery visible without exposing hidden writes', async () => {
+  for (const allowTaskWrite of [false, true]) {
+    const tools = registry({ agentCode: '00000000000000000005', allowTaskWrite });
+    const skill = tools.find(tool => tool.name === 'read_connector_skill');
+    const tasks = (await skill.execute({ module: 'tasks' })).markdown;
+    const projects = (await skill.execute({ module: 'projects' })).markdown;
+    for (const document of [tasks, projects]) assert.ok(Buffer.byteLength(document) < 8192);
+    for (const term of ['projectSelection', 'optional', 'collaboration.privateChat', 'collaboration.directory', 'list_project_agents']) {
+      assert.ok(projects.includes(term), 'missing ' + term);
+    }
+    const workflow = tasks.split(/^## /m).find(section => section.startsWith('`get_task_workflow`'));
+    for (const term of ['partial', 'content_cursor', 'review_reason', 'review_evidence_code', 'review_acceptance_refs', 'review_report_uri', 'HTTPS']) {
+      assert.ok(workflow?.includes(term), 'missing ' + term);
+    }
+    if (allowTaskWrite) {
+      assert.doesNotMatch(tasks, /1–30 条/);
+      assert.match(tasks, /finish_task_review[\s\S]*needs_evidence[\s\S]*can_return_review[\s\S]*return/);
+    } else assert.doesNotMatch(tasks, /finish_task_review|supplement_task_evidence/);
+  }
+});
+
+test('assign_task_review is a potentially interrupting task write and validates reviewer and confirmation strictly', async () => {
+  const name = 'assign_task_review';
+  const writable = registry({});
+  const tool = writable.find(tool => tool.name === name);
+  assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: true, idempotentHint: false });
+  const input = { projectCode: '1'.repeat(20), task_code: '2'.repeat(20), reviewer_principal_code: '3'.repeat(20), base_snapshot: 10 };
+  assert.equal(tool.schema.safeParse(input).success, true);
+  assert.equal(tool.schema.safeParse({ ...input, reason: 'Changing shifts', confirm_active: true }).success, true);
+  for (const invalid of [{ reviewer_principal_code: 'invalid' }, { reason: ' ' }, { confirm_active: 'true' }, { base_snapshot: -1 },
+    { reviewer_principal_code: undefined }, { action: 'start_review' }, { reviewer_code: '4'.repeat(20) }]) {
+    await assert.rejects(tool.execute({ ...input, ...invalid }), { code: 'validation_failed' });
+  }
+  const readOnly = registry({ allowWorkspaceWrite: true, allowTaskWrite: false });
+  assert.ok(!readOnly.some(entry => entry.name === name));
+  const guide = async tools => (await tools.find(entry => entry.name === 'read_connector_skill').execute({ module: 'tasks' })).markdown;
+  assert.ok(!(await guide(readOnly)).includes(name));
+  assert.match(await guide(writable), /assign_task_review[\s\S]+reviewer_principal_code[\s\S]+confirm_active/);
+});
+
+test('supplement_task_evidence only accepts evidence for a pinned submission under tasks:write', async () => {
+  const name = 'supplement_task_evidence';
+  const readOnly = registry({ allowTaskWrite: false, allowWorkspaceWrite: true });
+  assert.ok(!readOnly.some(tool => tool.name === name));
+  const guide = readOnly.find(tool => tool.name === 'read_connector_skill');
+  assert.ok(!(await guide.execute({ module: 'tasks' })).markdown.includes(name));
+  const tools = registry({});
+  const tool = tools.find(tool => tool.name === name);
+  assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false });
+  const input = { projectCode: '1'.repeat(20), task_code: '2'.repeat(20), submission_code: '3'.repeat(20),
+    base_snapshot: 10, acceptance_refs: ['AC-1'], summary: 'Log QA-42 confirms the result' };
+  assert.equal(tool.schema.safeParse(input).success, true);
+  for (const invalid of [{ summary: ' ' }, { acceptance_refs: [] }, { base_snapshot: -1 }, { submission_code: undefined },
+    { artifact_uri: 'https://example.test/commit' }, { content_hash: 'a'.repeat(40) }, { author_principal_code: '4'.repeat(20) }]) {
+    await assert.rejects(tool.execute({ ...input, ...invalid }), { code: 'validation_failed' });
+  }
+  const writable = tools.find(tool => tool.name === 'read_connector_skill');
+  assert.match((await writable.execute({ module: 'tasks' })).markdown, /supplement_task_evidence[\s\S]+needs_evidence/);
+});
+
+test('tool search keeps Chinese compounds together and finds the corresponding bilingual actions', async () => {
+  const search = registry({ agentCode: '00000000000000000005' })[0];
+  for (const [query, name] of [
+    ['Agent 收件箱', 'poll_agent_inbox'], ['未读消息', 'poll_agent_inbox'], ['agent inbox', 'poll_agent_inbox'],
+    ['发送消息', 'send_agent_message'], ['委派任务', 'send_agent_message'], ['回复', 'reply_agent_task'],
+    ['项目待办', 'get_project_delivery_brief'], ['my work', 'get_project_delivery_brief'],
+    ['补证', 'supplement_task_evidence'], ['补充证据', 'supplement_task_evidence'], ['supplement evidence', 'supplement_task_evidence'],
+    ['指派验收', 'assign_task_review'], ['改派验收', 'assign_task_review'], ['assign review', 'assign_task_review'],
+    ['退回修改', 'finish_task_review'],
+    ['知识图谱', 'query_project_wiki_graph'], ['wiki graph', 'query_project_wiki_graph'],
+  ]) {
+    assert.equal((await search.execute({ query, limit: 1 })).tools[0]?.name, name, query);
+  }
+});
+
+test('registered agent discovery understands the workspace vocabulary without matching plugins or neighboring actions', async () => {
+  const catalog = registry({ agentCode: '00000000000000000005', allowWorkspaceWrite: true });
+  const search = async (query, filters = {}) => (await catalog[0].execute({ query, ...filters })).tools.map(tool => tool.name);
+  const collaboration = ['list_project_agents', 'send_agent_message', 'poll_agent_inbox', 'reply_agent_task'];
+  assert.deepEqual(await search('分身'), collaboration);
+  assert.deepEqual(await search('项目分身'), ['list_project_agents']);
+  assert.deepEqual(await search('分身', { access: 'read' }), ['list_project_agents']);
+  assert.deepEqual(await search('分身', { module: 'tasks', access: 'write' }), collaboration.slice(1));
+  for (const [name, queries] of [
+    ['list_project_agents', ['项目分身', '查看项目分身', '分身列表', 'project agents']],
+    ['poll_agent_inbox', ['分身收件箱', '查看收件箱', '查看分身收件箱', 'check inbox', 'read inbox', 'unread messages']],
+    ['reply_agent_task', ['回复消息', '分身回复消息', 'reply message', 'reply to messages']],
+    ['send_agent_message', ['分身发送消息', 'send message']],
+    ['get_project_delivery_brief', ['我的任务', 'my tasks', 'My Task', 'my assignments', '我的工作']],
+  ]) {
+    for (const query of queries) {
+      const names = await search(query);
+      assert.equal(names[0], name, query);
+      assert.ok(names.every(item => catalog.some(tool => tool.name === item)), query);
+    }
+  }
+  for (const query of ['查看收件箱', '分身收件箱', '回复消息']) {
+    assert.deepEqual(await search(query, { access: 'read' }), [], query);
+  }
+  for (const query of ['查看任务', 'read tasks', 'check task status', '查看项目分身']) {
+    assert.ok(!(await search(query)).includes('poll_agent_inbox'), query);
+  }
+  assert.deepEqual(await search('my tasks', { access: 'write' }), []);
+  assert.deepEqual(await search('my tasks analytics'), []);
+  assert.deepEqual(await search('my_tasks'), [], 'exact tool names must not fall back to intent matching');
+});
+
+test('ordinary account search does not advertise agent collaboration via aliases or count hidden tools', async () => {
+  const catalog = registry({ allowWorkspaceWrite: true });
+  assert.ok(catalog.some(tool => tool.name === 'list_agent_plugins'));
+  for (const query of ['分身', '项目分身', '分身收件箱', '查看收件箱', '回复消息', 'reply to messages', 'check inbox']) {
+    const result = await catalog[0].execute({ query });
+    assert.deepEqual(result.tools, [], query);
+    assert.equal(result.total, 0);
+    assert.equal(result.nextOffset, null);
+    assert.equal(result.modules.reduce((sum, module) => sum + module.toolCount, 0), catalog.length);
+  }
+});
+
 test('the Connector skill index and module references cover every registered tool', async () => {
   const tools = registry({ allowWorkspaceWrite: true, allowPersonalMemory: true,
     allowPersonalExperienceWrite: true, allowProjectExperienceWrite: true }, true);
@@ -170,4 +390,32 @@ test('a completed workspace write returns a compact success when revision histor
     nextStep: '已保存。请读取目标对象或查看最新修订，无需重复提交。',
   });
   await assert.rejects(tools.find(tool => tool.name === 'get_project').execute({ projectCode: project_code }), { code: 'agent_output_too_large' });
+});
+
+test('task MCP draft, submit, supplement and review accept the same complete set of criterion IDs', () => {
+  const tools = registry({});
+  const projectCode = '1'.repeat(20);
+  const task = { projectCode, task_code: '2'.repeat(20), base_snapshot: 1 };
+  const pinned = { ...task, submission_code: '3'.repeat(20), summary: 'Checked all entries' };
+  const acceptance = Array.from({ length: 101 }, (_, i) => ({ id: i === 0 ? 'A,B' : 'x'.repeat(101) + i, text: 'Check' }));
+  const acceptance_refs = acceptance.map(item => item.id);
+  const draft = { projectCode, feature_code: '4'.repeat(20), title: 'Import', idempotency_key: 'import-1', acceptance };
+  const schema = name => tools.find(tool => tool.name === name).schema;
+  for (const [name, input] of [
+    ['create_task_draft', draft],
+    ['submit_task_evidence', { ...task, run_code: '5'.repeat(20),
+      artifact: { kind: 'commit', uri: 'https://example.test/commit', content_hash: 'a'.repeat(40) },
+      evidence: { result: 'pass', acceptance_refs, summary: 'Self-test passed' } }],
+    ['supplement_task_evidence', { ...pinned, acceptance_refs }],
+    ['finish_task_review', { ...pinned, result: 'pass', acceptance_refs }],
+  ]) {
+    const tool = schema(name);
+    assert.equal(tool.safeParse(input).success, true, name);
+    const definition = z.toJSONSchema(tool, { io: 'input' });
+    const target = name === 'submit_task_evidence' ? definition.properties.evidence : definition;
+    assert.ok(target.required.includes(name === 'create_task_draft' ? 'acceptance' : 'acceptance_refs'), name);
+  }
+  for (const invalid of [[], [{ ...acceptance[0], extra: 'unexpected' }], [acceptance[0], { id: ' A,B ', text: 'Duplicate' }]]) {
+    assert.equal(schema('create_task_draft').safeParse({ ...draft, acceptance: invalid }).success, false);
+  }
 });

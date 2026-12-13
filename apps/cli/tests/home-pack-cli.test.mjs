@@ -86,7 +86,13 @@ test('task attach fetches the bound home documents and makes all required roles 
   const requirement = { document_code: 'requirements-one', title: 'Task requirements', module_key: 'AUTH', state: 'active',
     current_revision: 5, summary: 'Current task requirement summary', content: 'Original requirement body at revision five' };
   const unrelated = { ...requirement, document_code: 'requirements-other', title: 'Other requirements', content: 'Unrelated requirement body' };
-  const documents = [libraryDocument(overview), { ...libraryDocument(rules), source_kind: 'project' }, libraryDocument(apiRules),
+  const extra = Array.from({ length: 13 }, (_, index) => libraryDocument({
+    ...rules, document_code: 'extra-' + index, title: 'Additional document ' + index, content: 'Full body ' + index,
+  }));
+  let active = 0;
+  let peak = 0;
+  const documents = [libraryDocument(overview), { ...libraryDocument(rules), current_revision: 8, source_kind: 'project' },
+    libraryDocument(apiRules), ...extra, extra[3],
     ...[requirement, unrelated].map(document => ({ ...document, source_kind: 'requirement', folder_code: 'requirements-folder', kind: 'doc', status: 'active' })),
     { document_code: 'architecture-one', source_kind: 'architecture', folder_code: 'architecture-folder', kind: 'diagram',
       title: 'System diagram', current_revision: 2, content: 'Architecture notes without the original diagram source', status: 'active' },
@@ -97,14 +103,24 @@ test('task attach fetches the bound home documents and makes all required roles 
     calls.push({ url: req.url, authorization: req.headers.authorization });
     let data;
     if (req.url === '/tasks/task-one') data = { task_code: 'task-one', project_code: 'project-one', requirement_code: 'requirement-one', title: 'Task', status: 'assigned', base_snapshot: 1 };
-    else if (req.url === '/projects/project-one/home') data = home;
-    else if (req.url === '/projects/project-one/requirement-documents') data = [requirement, unrelated].map(({ content, ...summary }) => summary);
+    else if (req.url === '/projects/project-one/home') data = {
+      ...home, standards: [rules, { ...apiRules, content: 'Preview', truncated: true }],
+    };
+    else if (req.url === '/projects/project-one/requirement-documents') data = [requirement, unrelated].map(({ content: _content, ...summary }) => summary);
     else if (req.url === '/requirements/requirement-one') data = { document_code: requirement.document_code };
     else if (req.url === `/requirement-documents/${requirement.document_code}`) data = requirement;
     else if (req.url === '/projects/project-one/handoff') data = { folders: [], documents };
-    else if (req.url.startsWith('/handoff-documents/')) data = documents.find((document) => req.url.endsWith(document.document_code));
+    else if (req.url.startsWith('/handoff-documents/')) {
+      peak = Math.max(++active, peak);
+      await new Promise(resolve => setTimeout(resolve, 80));
+      active--;
+      const item = documents.find(document => req.url.endsWith('/' + document.document_code));
+      data = item.document_code === apiRules.document_code
+        ? { ...item, current_revision: 5, content: 'Newer unselected rules', revisions: [apiRules] }
+        : item;
+    }
     else if (req.url === '/tasks/task-one/claim') data = { ...JSON.parse(raw), status: 'running' };
-    else if (/^\/runs\/[0-9A-HJKMNP-TV-Z]{20}\/skills$/.test(req.url)) data = { project_code: '11111111111111111111', generation: 0, skills: [] };
+    else if (/^\/runs\/[0-9A-HJKMNP-TV-Z]{20}\/skills$/.test(req.url)) data = { project_code: home.project_code, generation: 0, skills: [] };
     else { res.statusCode = 404; res.end(JSON.stringify({ ok: false, error: { code: 'not_found', message: req.url } })); return; }
     res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ ok: true, data }));
   });
@@ -133,7 +149,21 @@ test('task attach fetches the bound home documents and makes all required roles 
   assert.match(readFileSync(result.data.project_document, 'utf8'), /Only one copy of the overview body/);
   assert.match(readFileSync(result.data.pack, 'utf8'), /项目规范：.*Revision 7/);
   assert.match(readFileSync(result.data.pack, 'utf8'), /项目规范：\[API standards\].*Revision 4/);
-  assert.equal(result.data.handoff_documents.length, 3);
+  const bodyRequests = calls.filter(call => call.url.startsWith('/handoff-documents/')).map(call => call.url);
+  t.diagnostic(`handoff: summaries=${documents.length}, detail requests=${bodyRequests.length}, peak=${peak}`);
+  assert.ok(peak > 1 && peak <= 4, `document concurrency: ${peak}`);
+  assert.equal(bodyRequests.length, extra.length + 1);
+  assert.equal(new Set(bodyRequests).size, bodyRequests.length);
+  assert.ok(!bodyRequests.includes('/handoff-documents/overview-one'));
+  assert.ok(!bodyRequests.includes('/handoff-documents/rules-one'));
+  assert.ok(bodyRequests.includes('/handoff-documents/rules-two'));
+  assert.equal(result.data.handoff_documents.length, 3 + extra.length);
+  assert.match(readFileSync(result.data.handoff_documents[1], 'utf8'), /Pinned contributor rules body/);
+  const restored = readFileSync(result.data.handoff_documents[2], 'utf8');
+  assert.match(restored, /Pinned API standards body/);
+  assert.doesNotMatch(restored, /Newer unselected rules|Preview/);
+  assert.match(restored, /Revision: 4/);
+  assert.match(readFileSync(result.data.handoff_documents.at(-1), 'utf8'), /Full body 12/);
   assert.equal(result.data.handoff_documents[0], result.data.project_document);
   assert.ok(calls.some(call => call.url === '/requirement-documents/requirements-one'));
   assert.ok(!calls.some(call => call.url === '/requirement-documents/requirements-other'));
@@ -143,6 +173,8 @@ test('task attach fetches the bound home documents and makes all required roles 
   assert.equal(path.basename(result.data.requirement_document), 'requirements-one.md');
   assert.match(readFileSync(result.data.requirement_document, 'utf8'), /Original requirement body at revision five/);
   assert.match(readFileSync(result.data.requirement_document, 'utf8'), /Revision: 5/);
+  assert.match(readFileSync(result.data.pack, 'utf8'), /当前参考资料，任务未固定文档版本/);
+  assert.match(readFileSync(result.data.requirement_document, 'utf8'), /当前参考资料，任务未固定文档版本/);
   assert.match(readFileSync(result.data.requirements_index, 'utf8'), /requirements-one/);
   assert.match(readFileSync(result.data.requirements_index, 'utf8'), /requirements-other/);
   assert.doesNotMatch(readFileSync(result.data.handoff_index, 'utf8'), /Task requirements|Other requirements/);

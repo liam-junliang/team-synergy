@@ -52,6 +52,7 @@ test('fleet web client creates a card, changes inbound policy and toggles the pr
   const agent = await network.createRegisteredAgent(registration);
   const code = agent.agent_code;
   assert.equal(agent.owner_user_code, user.code);
+  assert.equal(agent.auth_summary, '', 'the Web fleet uses OAuth and must not provision an unused inbound bearer token');
   assert.deepEqual(agent.skills, registration.skills);
   assert.equal(agent.handle, '@fleet/docs');
   assert.equal(agent.shared_in_current_project, false);

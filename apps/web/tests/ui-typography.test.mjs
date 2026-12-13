@@ -104,3 +104,9 @@ test('document sidebars stick only in desktop columns and bound their height to 
 test('Markdown anchor offsets include the actual reader header height', () => {
   assert.match(valueOf(ruleFor('.markdown-document :where([id], [data-source-line])'), 'scroll-margin-top'), /var\(--document-reader-header-height,\s*0px\)\s*\+\s*1\.5rem/);
 });
+
+test('located Markdown blocks are visibly outlined after mouse or touch navigation', () => {
+  const rule = ruleFor('.markdown-document [data-source-line]:focus');
+  assert.match(valueOf(rule, 'outline'), /2px solid/);
+  assert.match(valueOf(rule, 'outline-offset'), /[1-9]px/);
+});

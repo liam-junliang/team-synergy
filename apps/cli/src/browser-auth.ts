@@ -8,6 +8,10 @@ import { normalizeApiUrl, type DeviceIdentity } from './device-identity.js';
 export interface CliLoginResult extends DeviceSessionReceipt { device_code: string; user_code: string; device_name: string }
 interface DeviceGrant { device_code: string; user_code: string; expires_in: number; interval: number }
 
+export const deviceLoginStep = '复制并执行网页「接入 Agent → 本地 CLI」的授权命令。网页与 API 分开部署时保留 --web。';
+export const deviceLoginExample = 'tsp auth login --api API_URL --web WEB_URL';
+export const deviceLoginHelp = deviceLoginStep + '示例 ' + deviceLoginExample + '。';
+
 export function verificationUrl(apiUrl: string, userCode: string, webUrl?: string): string {
   const url = new URL(normalizeApiUrl(webUrl ?? apiUrl));
   // Same-origin /api deployments are the standard. Direct API deployments may supply --web.

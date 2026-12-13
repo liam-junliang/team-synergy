@@ -54,6 +54,8 @@ test('tsp team and project role commands use authenticated identity and preserve
       const denied = await ctx.cli('owner', args);
       assert.equal(denied.status, 1);
       assert.equal(denied.error.code, 'member_role_invalid');
+      assert.equal(denied.error.message.includes('viewer'), args[0] === 'project');
+      assert.doesNotMatch(denied.error.message, /Owner|Admin|Member|Viewer/);
     }
     const preview = await ctx.cli('owner', ['team', 'remove', ctx.team.code, ctx.users.member.code, '--preview']);
     assert.equal(preview.status, 0);

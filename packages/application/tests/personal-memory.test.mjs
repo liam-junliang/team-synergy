@@ -101,3 +101,145 @@ test('personal ownership and scope never expand to another member or project', {
     assert.equal(globalEdit.applicability, 'account');
     assert.deepEqual((await memory.brief({ ...actor, projectCode: projectB.code, scope: 'personal' })).map(row => row.text), ['先阅读当前背景摘要。']);
   }));
+
+test('private history stays editable after project access is revoked without revealing later project names',
+  { skip: !baseUrl }, async () => withIntegrityFixture(baseUrl, 'personalhistory', async db => {
+    const { q, project, memory, personal } = await fixture(db);
+    const member = await q("insert into users(account,display_name,created_at) values('former.member','Former member',now()) returning id,code");
+    await q("update projects set member_policy='private' where id=$1", [project.id]);
+    await q("insert into members(project_id,principal_id,role,display_name,created_at) values($1,$2,'member','Member',now())", [project.id, member.id]);
+    const actor = { principalCode: member.code, projectCode: project.code };
+    const text = '我习惯先复核原始资料。';
+    const capture = await memory.capture({ ...actor, sessionId: 'history', eventId: 'before', sourceText: text, parts: [{ kind: 'preference', text }] });
+    const target = { principalCode: actor.principalCode, source: capture.items[0].source };
+    await q("update projects set name='历史项目' where id=$1", [project.id]);
+    const named = await personal.read(target);
+    assert.equal(named.projectName, '历史项目');
+    assert.ok(!named.historicalProject, 'a literal project name must not be translated as a fallback');
+
+    await q('delete from members where project_id=$1 and principal_id=$2', [project.id, member.id]);
+    await q("update projects set name='PRIVATE_RENAME_AFTER_EXIT' where id=$1", [project.id]);
+    await assert.rejects(memory.brief({ ...actor, scope: 'personal' }), { code: 'project_forbidden' });
+    const details = [
+      (await personal.list(actor)).items[0],
+      (await personal.list({ ...actor, query: '原始资料' })).items[0],
+      await personal.read(target),
+      await personal.edit({ ...target, expectedRevision: 1, text: '我习惯先查来源。' }),
+      await personal.renew({ ...target, expectedRevision: 2 }),
+      await personal.withdraw({ ...target, expectedRevision: 2 }),
+      (await personal.list({ ...actor, status: 'withdrawn' })).items[0],
+      (await personal.list({ ...actor, status: 'withdrawn', query: '查来源' })).items[0],
+    ];
+    assert.deepEqual((await personal.list({ ...actor, status: 'all', query: '原始资料' })).items, []);
+    await assert.rejects(personal.list({ ...actor, query: ' ' }), { code: 'memory_invalid' });
+    for (const item of details) {
+      assert.equal(item.history[0].text, text);
+      assert.equal(item.projectCode, project.code);
+      assert.equal(item.projectName, '历史项目');
+      assert.equal(item.historicalProject, true);
+    }
+    assert.doesNotMatch(JSON.stringify(details), /PRIVATE_RENAME_AFTER_EXIT/);
+  }));
+
+test('a full preferences page preserves current revision order and history with a bounded query count',
+  { skip: !baseUrl }, async t => withIntegrityFixture(baseUrl, 'personalpage', async db => {
+    const { q, project, user, actor, personal } = await fixture(db);
+    const receipt = await q(`insert into memory_capture_receipts (project_id, principal_id, session_key, event_key, source_hash)
+      values ($1, $2, 'fixture-session', 'fixture-event', 'fixture') returning id`, [project.id, user.id]);
+    await q(`insert into memory_fragments (receipt_id, state, text)
+      select $1, 'preference', '私有偏好 ' || i from generate_series(1, 105) as i`, [receipt.id]);
+    const oldest = await q('select code from memory_fragments where receipt_id=$1 order by id limit 1', [receipt.id]);
+    const edited = await personal.edit({ principalCode: user.code, source: oldest.code, expectedRevision: 1, text: '最新修订' });
+
+    let query;
+    db.$client.once('acquire', client => { query = t.mock.method(client, 'query'); });
+    const page = await personal.list(actor);
+    const calls = query.mock.callCount();
+    query.mock.restore();
+    t.diagnostic(`Loaded ${page.items.length} complete histories in ${calls} database calls including transaction boundaries`);
+    assert.equal(page.truncated, true);
+    assert.equal(page.items.length, 100);
+    assert.deepEqual(page.items[0], edited);
+    assert.equal(page.items[1].text, '私有偏好 105');
+    assert.equal(page.items.at(-1).text, '私有偏好 7');
+    assert.ok(calls <= 8, `expected a bounded number of queries, got ${calls}`);
+    assert.equal(page.nextCursor, page.items.at(-1).revisionSource);
+    const summary = await personal.list({ ...actor, view: 'summary' });
+    assert.equal(summary.nextCursor, page.nextCursor);
+    assert.deepEqual(summary.items, page.items.map(({ history: _history, ...item }) => item));
+    const anchor = page.items.at(-1);
+    await personal.edit({ principalCode: user.code, source: anchor.source, expectedRevision: 1, text: '并发更新' });
+    await personal.withdraw({ principalCode: user.code, source: anchor.source, expectedRevision: 2 });
+    db.$client.once('acquire', client => { query = t.mock.method(client, 'query'); });
+    const tail = await personal.list({ ...actor, cursor: page.nextCursor });
+    const tailCalls = query.mock.callCount();
+    query.mock.restore();
+    assert.deepEqual(tail.items.map(item => item.text), [6, 5, 4, 3, 2].map(i => '私有偏好 ' + i));
+    assert.equal(tail.truncated, false);
+    assert.equal(tail.nextCursor, undefined);
+    assert.ok(tailCalls <= 8, `expected a bounded number of queries, got ${tailCalls}`);
+    db.$client.once('acquire', client => { query = t.mock.method(client, 'query'); });
+    const shortTail = await personal.list({ ...actor, cursor: page.nextCursor, view: 'summary' });
+    const shortCalls = query.mock.callCount();
+    query.mock.restore();
+    assert.deepEqual(shortTail.items, tail.items.map(({ history: _history, ...item }) => item));
+    t.diagnostic('Unedited summary page with cursor, SQL calls=' + shortCalls);
+    assert.ok(shortCalls <= tailCalls, 'an unedited summary needs no separate old job lookup');
+    t.diagnostic(`Loaded the next page after its anchor changed in ${tailCalls} database calls`);
+  }));
+
+test('summary pages keep live projection state without selecting old revisions or their text',
+  { skip: !baseUrl }, async t => withIntegrityFixture(baseUrl, 'personalsummary', async db => {
+    const { q, project, user, actor, personal } = await fixture(db);
+    const receipt = await q(`insert into memory_capture_receipts (project_id, principal_id, session_key, event_key, source_hash)
+      values ($1, $2, 'fixture-session', 'fixture-event', 'fixture') returning id`, [project.id, user.id]);
+    const root = await q(`insert into memory_fragments(receipt_id, state, text)
+      values ($1,'preference',repeat('旧版',1900)) returning id,code`, [receipt.id]);
+    let latest = root;
+    for (let i = 2; i <= 50; i++) {
+      latest = await q(`insert into memory_fragments(receipt_id,state,text,root_id,supersedes_id,revision,change_reason)
+        values ($1,'preference',$2,$3,$4,$5,'历史修改原因') returning id,code`,
+      [receipt.id, i === 50 ? '当前的偏好' : '旧版'.repeat(1900), root.id, latest.id, i]);
+    }
+    await q(`insert into memory_projection_jobs(fragment_id, engine, operation, status, last_error)
+      values ($1, 'openviking', 'delete', 'needs_reconcile', 'cleanup delayed'), ($2, 'openviking', 'upsert', 'synced', null)`,
+    [root.id, latest.id]);
+    const full = await personal.list(actor);
+    assert.equal(full.items[0].history.length, 50);
+    let query;
+    db.$client.once('acquire', client => { query = t.mock.method(client, 'query'); });
+    const summary = await personal.list({ ...actor, view: 'summary' });
+    const results = await Promise.all(query.mock.calls.map(call => call.result));
+    query.mock.restore();
+    t.diagnostic('Raw JSON bytes, 50 revisions, full=' + Buffer.byteLength(JSON.stringify(full))
+      + ' summary=' + Buffer.byteLength(JSON.stringify(summary)) + ' SQL calls=' + results.length);
+    const { history, ...expected } = full.items[0];
+    assert.equal(history[0].text, '旧版'.repeat(1900));
+    assert.deepEqual(expected.projection, { status: 'needs_reconcile', operation: 'upsert', generation: 1,
+      cleanupPending: true, lastError: 'cleanup delayed' });
+    assert.deepEqual(summary, { items: [expected], truncated: false });
+    assert.ok(results.length <= 8);
+    for (const result of results) {
+      assert.doesNotMatch(JSON.stringify(result?.rows, (_, v) => typeof v === 'bigint' ? String(v) : v), /旧版|历史修改原因/);
+    }
+    assert.deepEqual(await personal.list({ ...actor, view: 'summary', query: '当前' }), summary);
+    assert.deepEqual((await personal.list({ ...actor, view: 'summary', query: '旧版' })).items, []);
+    assert.deepEqual(await personal.read({ ...actor, source: root.code }), full.items[0]);
+    const selected = { principalCode: user.code, source: root.code, view: 'summary' };
+    db.$client.once('acquire', client => { query = t.mock.method(client, 'query'); });
+    const current = await personal.read(selected);
+    const reads = await Promise.all(query.mock.calls.map(call => call.result));
+    query.mock.restore();
+    assert.deepEqual(current, expected);
+    t.diagnostic('Selected summary bytes=' + Buffer.byteLength(JSON.stringify(current)) + ' SQL calls=' + reads.length);
+    assert.ok(reads.length <= 6, 'single-source polling should select the latest revision by the stable source code');
+    for (const result of reads) {
+      assert.doesNotMatch(JSON.stringify(result?.rows, (_, v) => typeof v === 'bigint' ? String(v) : v), /旧版|历史修改原因/);
+    }
+    await assert.rejects(personal.read({ ...selected, source: latest.code }), { code: 'memory_not_found' });
+    const withdrawn = await personal.withdraw({ ...actor, source: root.code, expectedRevision: 50 });
+    const { history: archivedHistory, ...archived } = withdrawn;
+    assert.equal(archivedHistory.length, 51);
+    assert.deepEqual(await personal.read(selected), archived);
+    assert.deepEqual(await personal.list({ ...actor, view: 'summary', status: 'withdrawn' }), { items: [archived], truncated: false });
+  }));

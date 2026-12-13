@@ -24,9 +24,21 @@ function sortedJson(value: unknown): unknown {
     .map(([key, child]) => [key, sortedJson(child)]));
 }
 
+const canonicalInputs = new WeakMap<z.ZodType, unknown>();
+function canonicalInput(schema: z.ZodType) {
+  let definition = canonicalInputs.get(schema);
+  if (definition === undefined) {
+    definition = sortedJson(z.toJSONSchema(schema, { io: 'input' }));
+    canonicalInputs.set(schema, definition);
+  }
+  return definition;
+}
+
 export function fingerprintRemoteMcpTools(tools: readonly ToolContract[], allowPersonalMemory: boolean): string {
+  // Keep the public revision byte-for-byte stable. Object keys below are in canonical order.
+  // Permissions, annotations and catalog membership are always taken from this request.
   const catalog = tools.map(({ name, description, schema, annotations }) => ({
-    name, description, schema: z.toJSONSchema(schema, { io: 'input' }), annotations,
+    annotations: sortedJson(annotations), description, name, schema: canonicalInput(schema),
   })).sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
-  return createHash('sha256').update(JSON.stringify(sortedJson({ catalog, allowPersonalMemory }))).digest('hex');
+  return createHash('sha256').update(JSON.stringify({ allowPersonalMemory, catalog })).digest('hex');
 }

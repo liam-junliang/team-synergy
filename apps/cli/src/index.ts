@@ -5,20 +5,11 @@ import { registerAdminRecoveryCommands } from './admin-recovery.js';
 import { registerAuditCommands } from './audit-export.js';
 import { Command } from 'commander';
 import { createWorkspace, cleanupWorkspace, identifyWorkspace } from '@team-synergy/integrations';
-import {
-  renderContextPackFromTask,
-  type HandoffDocumentContext,
-  type RemoteHandoffDocument,
-  type RemoteHandoffDocumentSummary,
-  type RemoteHandoffFolder,
-  type RemoteProjectDocument,
-  type RemoteProjectHome,
-  type RemoteRequirementDocument,
-  type RemoteRequirementDocumentSummary,
-  type RemoteTaskShape,
-} from './pack.js';
-import { createApiClient, apiUrlConfigured } from './api-client.js';
-import { authFilePath, clearCurrentAuthConfig, readAuthConfig, saveAuthConfig } from './auth-store.js';
+import { renderContextPackFromTask, type RemoteTaskShape } from './pack.js';
+import { createApiClient, apiUrlConfigured, unwrapApiResult } from './api-client.js';
+import { loadTaskMaterials } from './task-materials.js';
+import { createAttachmentCheck, publishAttachedContext, recoverTaskContext } from './task-recovery.js';
+import { authFilePath, clearCurrentAuthConfig, readAuthConfig, readInteractiveAuthConfig, saveAuthConfig } from './auth-store.js';
 import { identifyExistingCliDevice, normalizeApiUrl, readOrCreateDeviceIdentity } from './device-identity.js';
 import { registerDoctorCommand } from './doctor.js';
 import {
@@ -29,7 +20,7 @@ import {
   configuredWorkspacesDir,
 } from './env.js';
 import { enableCliTiming, flushCliTimingReport } from './timing.js';
-import { loginThroughBrowser, type CliLoginResult } from './browser-auth.js';
+import { deviceLoginHelp, loginThroughBrowser, type CliLoginResult } from './browser-auth.js';
 import { DeviceSessionError, localDeviceSession, secureDeviceRenewalEndpoint } from '@team-synergy/contracts/device-session';
 import { collectHandoffUploadPlan } from './handoff-upload.js';
 import { registerHandoverCommands } from './handover.js';
@@ -43,7 +34,7 @@ import { registerMemoryCommands } from './memory.js';
 import { registerAgentToolCommands, registerProjectMaterialCommands } from './agent-tools.js';
 import { documentPlacementGuide } from './agent-capabilities.js';
 import { registerCodeUnderstandingCommands } from './code-understanding.js';
-import { prepareRunSkillContext } from './skill-context.js';
+import { prepareRunSkillContext, readRunSkillManifest } from './skill-context.js';
 import { generateWorkspaceGuidance, checkWorkspaceGuidance } from './guidance.js';
 import { DomainError } from '@team-synergy/domain';
 import {
@@ -55,16 +46,19 @@ import {
   ProfileSchema,
   PUBLIC_CODE_BYTE_LENGTH,
   PublicCodeSchema,
+  TASK_ACCEPTANCE_MAX_BYTES,
+  TaskAcceptanceRefsSchema,
   TaskSourceSchema,
   TaskStartReviewCommandSchema,
   TaskStatusSchema,
   TaskWebWorkflowCommandSchema,
+  parseTaskAcceptance,
   publicCodeFromBytes,
 } from '@team-synergy/contracts';
 import { z } from 'zod';
 import { spawnSync, spawn } from 'node:child_process';
 import { cliVersion, notifyCliUpdate, runCliUpdate } from './cli-update.js';
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -104,6 +98,8 @@ program.command('update')
 
 program.hook('preAction', async (rootProgram, command) => {
   if (rootProgram.opts<{ timing?: boolean }>().timing) enableCliTiming(true);
+  // Rejected drafts and local recovery must not trigger an unrelated update check.
+  if (command.parent?.name() === 'task' && ['create', 'recover'].includes(command.name())) return;
   if (!['update', 'version', 'mcp', 'tspd', 'doctor'].includes(command.name())) await notifyCliUpdate();
 });
 
@@ -166,18 +162,16 @@ function requireAuthApiUrl(): string {
   return configured;
 }
 
-function unwrapApiResult<T>(result: CliErrorResult | CliSuccessResult<T>): T {
-  if (!result.ok) {
-    throw new DomainError(
-      result.error.code,
-      result.error.message,
-      typeof result.error.details === 'object' && result.error.details !== null
-        ? result.error.details as Record<string, unknown>
-        : undefined,
-    );
+function requireProfileForAccountChange() {
+  const profile = readInteractiveAuthConfig();
+  if (!profile) throw new DomainError('auth_not_logged_in', '本机尚未登录。' + deviceLoginHelp);
+  const api = configuredApiUrl();
+  if (api && normalizeApiUrl(api) !== normalizeApiUrl(profile.api_url)) {
+    throw new DomainError('auth_profile_mismatch', '终端与本机登录档案指向不同平台。请核对 TSP_API_URL 和 TSP_HOME，再用 tsp auth status 确认账号。');
   }
-  return result.data;
+  return profile;
 }
+
 
 /** Zod 枚举解析：失败返回 null（调用方输出机器可读错误） */
 function parseEnum<S extends z.ZodType<string>>(schema: S, value: string): z.output<S> | null {
@@ -185,11 +179,20 @@ function parseEnum<S extends z.ZodType<string>>(schema: S, value: string): z.out
   return r.success ? r.data : null;
 }
 
+const roundHelp = '使用 tsp defect list 返回的 round_code 校验轮次，首次为 null 时用 --expected-round first';
+function parseExpectedRound(raw?: string) {
+  if (raw === 'first') return null;
+  if (raw !== undefined && !PublicCodeSchema.safeParse(raw).success) {
+    throw new DomainError('validation_failed', '请使用 tsp defect list 返回的 round_code，首次修复请用 --expected-round first。');
+  }
+  return raw;
+}
+
 /** 主仓库 HEAD（供 worktree 基线） */
 function repoHead(repoPath: string): string {
   const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repoPath, encoding: 'utf8' });
   if (r.status !== 0) {
-    throw new DomainError('repo_head_unavailable', `无法读取主仓库 HEAD：${repoPath}`, { stderr: r.stderr.trim() });
+    throw new DomainError('repo_head_unavailable', `无法读取主仓库 HEAD：${repoPath}`, { stderr: r.stderr?.trim() });
   }
   return r.stdout.trim();
 }
@@ -211,6 +214,47 @@ function parseAcceptanceJson(raw: string): Array<{ id: string; text: string }> {
   return parsed as Array<{ id: string; text: string }>;
 }
 
+const acceptanceFileHelp = '从 UTF-8 JSON 文件读取验收标准（最多 1 MiB），用 --acceptance-file - 从管道读取。不能与 --acceptance 同用。';
+
+async function readTaskAcceptanceFile(file: string) {
+  const stdin = file === '-';
+  if (stdin && process.stdin.isTTY) {
+    throw new DomainError('acceptance_required', '--acceptance-file - 需要通过管道输入 JSON，或将 - 换成文件路径。');
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    if (!stdin && !statSync(file).isFile()) throw new DomainError('input_file_unreadable', '请提供可读取的验收标准文件。');
+    const source = stdin ? process.stdin : createReadStream(file, { end: TASK_ACCEPTANCE_MAX_BYTES });
+    for await (const chunk of source) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += bytes.length;
+      if (size > TASK_ACCEPTANCE_MAX_BYTES) throw new DomainError('validation_failed', '验收标准输入不能超过 1 MiB。');
+      chunks.push(bytes);
+    }
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    throw new DomainError('input_file_unreadable', stdin ? '无法读取标准输入。' : '无法读取验收标准文件，请核对路径和权限。');
+  }
+  try {
+    // Decode once so UTF-8 sequences split across chunks and an optional BOM are handled together.
+    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size));
+  } catch {
+    throw new DomainError('acceptance_invalid', '请使用 UTF-8 编码的验收标准 JSON。');
+  }
+}
+
+async function taskAcceptance({ acceptance, acceptanceFile }: { acceptance?: string; acceptanceFile?: string }) {
+  if (acceptance !== undefined && acceptanceFile !== undefined) {
+    throw new DomainError('validation_failed', '--acceptance 与 --acceptance-file 不能同时使用。');
+  }
+  const raw = acceptanceFile === undefined ? acceptance : await readTaskAcceptanceFile(acceptanceFile);
+  if (raw === undefined) return;
+  const result = parseTaskAcceptance(parseAcceptanceJson(raw));
+  if (!result.success) throw new DomainError(result.code, result.message, acceptanceFile === undefined ? result.details : undefined);
+  return result.data;
+}
+
 function parseStringArrayJson(raw: string): string[] {
   let parsed: unknown;
   try {
@@ -224,10 +268,13 @@ function parseStringArrayJson(raw: string): string[] {
   return parsed.map((item) => item.trim()).filter(Boolean);
 }
 
-function readTextInputFile(filePath: string): string {
+function readTextInputFile(filePath: string, maxBytes?: number): string {
   try {
-    return readFileSync(path.resolve(filePath), 'utf8').replace(/^\uFEFF/, '');
+    const file = path.resolve(filePath);
+    if (maxBytes && statSync(file).size > maxBytes) throw new DomainError('validation_failed', '验收项编号文件不能超过 1 MiB。');
+    return readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
   } catch (error) {
+    if (error instanceof DomainError) throw error;
     throw new DomainError('input_file_unreadable', `无法读取输入文件：${filePath}（${error instanceof Error ? error.message : String(error)}）`);
   }
 }
@@ -323,8 +370,7 @@ auth
   .description('结束当前登录会话，保留本机安装身份')
   .action(async () => {
     try {
-      const config = readAuthConfig();
-      if (!config) throw new DomainError('auth_not_logged_in', '本机尚未登录');
+      const config = requireProfileForAccountChange();
       const device = localDeviceSession(config.api_url, config);
       let result;
       try {
@@ -408,8 +454,7 @@ auth
   .requiredOption('--new <password>', '新密码（8 到 128 个字符）')
   .action(async (opts: { current: string; new: string }) => {
     try {
-      const config = readAuthConfig();
-      if (!config) throw new DomainError('auth_not_logged_in', '本机尚未登录');
+      const config = requireProfileForAccountChange();
       const token = await localDeviceSession(config.api_url, config).token();
       const client = createApiClient({ baseUrl: config.api_url, deviceToken: token });
       const result = await client.changePassword({
@@ -434,7 +479,7 @@ auth
   .action(async () => {
     try {
       const config = readAuthConfig();
-      if (!config && !configuredDeviceToken()) throw new DomainError('auth_not_logged_in', '本机尚未登录');
+      if (!config && !configuredDeviceToken()) throw new DomainError('auth_not_logged_in', '本机尚未登录。' + deviceLoginHelp);
       const result = await createApiClient({ baseUrl: normalizeApiUrl(requireAuthApiUrl()) }).whoami();
       printResult(result);
       if (!result.ok) process.exitCode = 1;
@@ -496,13 +541,14 @@ task
   .command('list')
   .description('列出任务（默认按当前有效身份过滤并输出精简摘要；docs/22 Agent 找活）')
   .option('--project <project_code>', '按项目编码过滤任务')
-  .option('--assigned-to <principal|me>', '按 Assignee 过滤；me = 当前有效身份（覆盖默认值）')
-  .option('--all', '查看全部任务，不按 Assignee 过滤')
+  .option('--requirement <requirement_code>', '只看关联该需求的任务，含次要需求。默认只看分给我的任务，用 --all 查看全部。')
+  .option('--assigned-to <principal|me>', '按执行人编码筛选，me 表示当前账号')
+  .option('--all', '查看有权访问的全部任务，不按执行人筛选')
   .option('--status <status>', '按状态过滤')
   .option('--limit <count>', '返回条数上限（1–500）')
   .option('--offset <count>', '分页偏移量（>= 0）')
   .option('--verbose', '返回完整任务正文（含 brief 与 acceptance 全文）')
-  .action(async (opts: { project?: string; assignedTo?: string; all?: boolean; status?: string; limit?: string; offset?: string; verbose?: boolean }) => {
+  .action(async (opts: { project?: string; requirement?: string; assignedTo?: string; all?: boolean; status?: string; limit?: string; offset?: string; verbose?: boolean }) => {
     try {
       if (opts.status) {
         const parsed = parseEnum(TaskStatusSchema, opts.status);
@@ -513,13 +559,15 @@ task
       const limit = opts.limit !== undefined ? parseIntOption(opts.limit, '--limit', 1, 500) : undefined;
       const offset = opts.offset !== undefined ? parseIntOption(opts.offset, '--offset', 0, 2147483647) : undefined;
       const api = requireApiClient();
-      const assigned = opts.all
-        ? undefined
-        : opts.assignedTo && opts.assignedTo !== 'me'
-          ? opts.assignedTo
-          : principalCode();
+      const requirement = opts.requirement?.trim();
+      if (requirement !== undefined && !PublicCodeSchema.safeParse(requirement).success) {
+        throw new DomainError('validation_failed', '请使用 --requirement 指定需求编码。');
+      }
+      const projectCode = requirement ? await resolveProjectCode(opts.project) : opts.project?.trim();
+      const assigned = opts.all ? undefined : opts.assignedTo || 'me';
       const query = [
-        opts.project ? `project_code=${encodeURIComponent(opts.project.trim())}` : '',
+        projectCode ? `project_code=${encodeURIComponent(projectCode)}` : '',
+        requirement ? `requirement_code=${encodeURIComponent(requirement)}` : '',
         opts.status ? `status=${encodeURIComponent(opts.status)}` : '',
         assigned ? `assignee_principal_code=${encodeURIComponent(assigned)}` : '',
         limit !== undefined ? `limit=${limit}` : '',
@@ -527,7 +575,7 @@ task
       ].filter(Boolean).join('&');
       const result = await api.listTasks(query ? `?${query}` : '', { singlePage: limit !== undefined });
       if (result.ok && !opts.verbose) {
-        printResult({ ok: true, data: result.data.map(compactTaskSummary) });
+        printResult({ ...result, data: result.data.map(compactTaskSummary) });
       } else {
         printResult(result);
       }
@@ -540,16 +588,16 @@ task
 
 task
   .command('assign')
-  .description('分派任务给成员（仅 Owner；docs/11 分派与领取分离）')
+  .description('项目负责人或管理员分派、改派任务。分派后不会自动领取。')
   .argument('<task_code>')
-  .requiredOption('--assignee <user_code>', '被分派成员的用户编码')
-  .action(async (taskId: string, opts: { assignee: string }) => {
+  .requiredOption('--assignee <user_code>', '有项目写权限的执行人编码')
+  .option('--base-snapshot <version>', 'tsp task workflow 返回的任务快照，省略时查询当前快照')
+  .action(async (taskId: string, opts: { assignee: string; baseSnapshot?: string }) => {
     try {
       const api = requireApiClient();
-      const current = unwrapApiResult(await api.getTask(taskId));
       const result = await api.assignTask(taskId, {
         assignee_principal_code: opts.assignee,
-        base_snapshot: typeof current.base_snapshot === 'number' ? current.base_snapshot : 0,
+        base_snapshot: await resolveTaskSnapshot(api, taskId, opts.baseSnapshot),
       });
       printResult(result);
       if (!result.ok) process.exitCode = 1;
@@ -559,24 +607,6 @@ task
     }
   });
 
-/** claim 共享实现（claim 与 run 命令复用）：本地真实 worktree + 状态同步 + Context Pack 渲染 */
-interface ClaimOutcome {
-  runCode: string;
-  workspaceCode: string;
-  workspaceRoot: string;
-  projectCode: string;
-  packPath: string;
-  projectDocumentPath: string;
-  requirementsIndexPath: string;
-  requirementDocumentPath: string | null;
-  designIndexPath: string;
-  designPrototypePaths: string[];
-  designNotesPaths: string[];
-  handoffIndexPath: string;
-  handoffDocumentPaths: string[];
-  skillsIndexPath: string;
-  taskStatus: string;
-}
 
 async function resolveProjectCode(explicit?: string): Promise<string> {
   if (explicit?.trim()) return explicit.trim();
@@ -586,106 +616,45 @@ async function resolveProjectCode(explicit?: string): Promise<string> {
   throw new DomainError('project_code_required', '请使用 --project 指定项目编码，或先执行 tsp project bind');
 }
 
-async function fetchHandoffContext(api: ReturnType<typeof createApiClient>, projectCode: string): Promise<HandoffDocumentContext> {
-  const library = unwrapApiResult(await api.listHandoffLibrary(projectCode));
-  const folders = Array.isArray(library.folders)
-    ? library.folders.filter((item): item is RemoteHandoffFolder => typeof item === 'object' && item !== null)
-    : [];
-  const summaries = Array.isArray(library.documents)
-    ? library.documents.filter((item): item is RemoteHandoffDocumentSummary => (
-      typeof item === 'object' && item !== null && (item as Record<string, unknown>).status === 'active'
-      && (item as Record<string, unknown>).source_kind !== 'requirement'
-      && (item as Record<string, unknown>).source_kind !== 'architecture'
-      && (item as Record<string, unknown>).source_kind !== 'testing'
-    ))
-    : [];
-  const documents = await Promise.all(summaries.map(async (summary) => (
-    unwrapApiResult(await api.getHandoffDocument(summary.document_code)) as unknown as RemoteHandoffDocument
-  )));
-  return { folders, documents };
-}
 
-async function collectLinkedRequirementDocuments(
-  api: ReturnType<typeof requireApiClient>,
-  current: Record<string, unknown>,
-): Promise<{ related: RemoteRequirementDocument | null; relatedList: RemoteRequirementDocument[] }> {
-  const docCodes = new Set<string>();
-  const reqCodesNeedingLookup = new Set<string>();
-  if (Array.isArray(current.linked_requirements) && current.linked_requirements.length > 0) {
-    for (const item of current.linked_requirements) {
-      if (!item || typeof item !== 'object') continue;
-      const record = item as Record<string, unknown>;
-      if (typeof record.document_code === 'string' && record.document_code) {
-        docCodes.add(record.document_code);
-      } else if (record.document_code === undefined && typeof record.requirement_code === 'string' && record.requirement_code) {
-        reqCodesNeedingLookup.add(record.requirement_code);
-      }
-    }
-  } else {
-    const requirementCode = typeof current.requirement_code === 'string' && current.requirement_code
-      ? current.requirement_code
-      : typeof current.requirement_id === 'string' && current.requirement_id
-        ? current.requirement_id
-        : null;
-    if (requirementCode) reqCodesNeedingLookup.add(requirementCode);
-  }
-  if (typeof current.requirement_document_code === 'string' && current.requirement_document_code) {
-    docCodes.add(current.requirement_document_code);
-  }
-  for (const requirementCode of reqCodesNeedingLookup) {
-    const requirement = unwrapApiResult(await api.getRequirement(requirementCode));
-    const documentCode = typeof requirement.document_code === 'string' && requirement.document_code
-      ? requirement.document_code
-      : typeof requirement.document_id === 'string' && requirement.document_id
-        ? requirement.document_id
-        : null;
-    if (documentCode) docCodes.add(documentCode);
-  }
-  const relatedList: RemoteRequirementDocument[] = [];
-  for (const documentCode of docCodes) {
-    relatedList.push(unwrapApiResult(await api.getRequirementDocument(documentCode)) as unknown as RemoteRequirementDocument);
-  }
-  return { related: relatedList[0] ?? null, relatedList };
-}
+// Only an explicit business rejection proves this fresh checkout is safe to recycle.
+// A missing, partial or unrecognized reply can arrive after the database commit.
+const claimRejections = new Set([
+  'claim_not_assigned', 'claim_assignee_mismatch', 'claim_profile_mismatch', 'claim_run_conflict',
+  'claim_dependencies_unsatisfied', 'dependency_missing', 'base_snapshot_mismatch', 'concurrent_modification',
+  'task_review_assigned', 'task_review_self', 'task_review_submission_missing', 'task_handover_pending',
+  'task_not_found', 'user_not_found', 'project_forbidden', 'project_archived', 'feature_not_found',
+  'run_code_exists', 'workspace_code_exists', 'unauthorized', 'invalid_profile',
+]);
 
-async function runClaim(taskCode: string, profileRaw: string, repo: string): Promise<ClaimOutcome> {
+async function runClaim(taskCode: string, profileRaw: string, target: { repo: string } | { workspace: string }) {
   const profile = parseEnum(ProfileSchema, profileRaw);
   if (!profile) {
     throw new DomainError('invalid_profile', `非法 Profile：${profileRaw}`, { valid: ProfileSchema.options });
   }
   const runCode = createPublicCode();
   const workspaceCode = createPublicCode();
-  const workspacesRoot = configuredWorkspacesDir() || path.join(process.cwd(), '.worktrees');
-  const workspaceRoot = path.join(workspacesRoot, runCode);
-  const gitBase = repoHead(repo);
-  const cleanupOnError = () => {
-    try {
-      cleanupWorkspace({ workspaceRoot, recycleDir: path.join(workspaceRoot, '..', '.recycle'), isReferenced: () => false, force: true });
-    } catch {
-      /* best effort */
-    }
-  };
+  const shared = 'workspace' in target;
+  const workspaceRoot = shared ? path.resolve(target.workspace) : path.resolve(configuredWorkspacesDir() || '.worktrees', runCode);
+  const gitBase = repoHead(shared ? workspaceRoot : target.repo);
+  const checkAttachment = shared ? createAttachmentCheck(workspaceRoot, runCode, requireAuthApiUrl(), gitBase, repoHead) : undefined;
   const api = requireApiClient();
   const current = unwrapApiResult(await api.getTask(taskCode));
   const projectCode = typeof current.project_code === 'string' && current.project_code
     ? current.project_code
-    : typeof current.project_id === 'string' && current.project_id
-      ? current.project_id
-    : null;
+    : typeof current.project_id === 'string' && current.project_id ? current.project_id : null;
   if (!projectCode) {
     throw new DomainError('task_project_not_found', `任务 ${taskCode} 未关联有效项目，无法构建执行上下文`);
   }
-  const projectHome = unwrapApiResult(await api.getProjectHome(projectCode)) as unknown as RemoteProjectHome;
-  const projectDocument: RemoteProjectDocument = { project_code: projectCode, title: projectHome.overview?.title ?? '项目说明', content: projectHome.overview?.content ?? '', revision: projectHome.overview?.revision ?? 0 };
-  const requirementDocuments = unwrapApiResult(await api.listRequirementDocuments(projectCode)) as unknown as RemoteRequirementDocumentSummary[];
-  const handoffContext = await fetchHandoffContext(api, projectCode);
-  handoffContext.home = projectHome;
-  const requirementDocContext = await collectLinkedRequirementDocuments(api, current);
+  checkAttachment?.(projectCode);
+  const materials = await loadTaskMaterials(api, current, projectCode);
   const baseSnapshot = typeof current.base_snapshot === 'number' ? current.base_snapshot : 0;
-  let serverClaimed = false;
-  try {
+  const identity = { task_code: taskCode, run_code: runCode, workspace_code: workspaceCode, workspace_path: workspaceRoot };
+  // Project materials can take time to download. Recheck before committing the claim.
+  checkAttachment?.(projectCode);
+  if (!shared) {
     createWorkspace({
-      repoPath: repo,
+      repoPath: target.repo,
       workspaceRoot,
       baseCommit: gitBase,
       meta: {
@@ -699,160 +668,109 @@ async function runClaim(taskCode: string, profileRaw: string, repo: string): Pro
         git_base: gitBase,
       },
     });
-    const result = await api.claimTask(taskCode, {
-      profile,
-      base_snapshot: baseSnapshot,
-      workspace_path: workspaceRoot,
-      git_base: gitBase,
+  }
+  const result = await api.claimTask(taskCode, {
+    profile, base_snapshot: baseSnapshot, workspace_path: workspaceRoot, git_base: gitBase, run_code: runCode, workspace_code: workspaceCode,
+  }).catch(() => undefined);
+  if (result && !result.ok && claimRejections.has(result.error?.code)) {
+    if (!shared) {
+      try {
+        cleanupWorkspace({ workspaceRoot, recycleDir: path.join(workspaceRoot, '..', '.recycle'), isReferenced: () => false });
+      } catch {
+        // Preserve the original platform rejection if local recycling fails.
+      }
+    }
+    unwrapApiResult(result);
+  }
+
+  const reply = result?.ok ? result.data : undefined;
+  const canonicalTask = current.task_code ?? current.code ?? taskCode;
+  let verification = reply?.verification_run === true;
+  const recovered = !reply || reply.run_code !== runCode || reply.workspace_code !== workspaceCode
+    || verification !== (profile === 'verifier' && current.status === 'submitted')
+    || (reply.task_code !== undefined && reply.task_code !== canonicalTask)
+    || reply.status !== (verification ? 'submitted' : 'running');
+  const actor = configuredPrincipalCode() || (configuredDeviceToken() ? '' : principalCode());
+  if (recovered) {
+    // One read only. Never retry the write, launch a command or recycle a workspace on an ambiguous outcome.
+    const response = await api.getTask(taskCode).catch(() => undefined);
+    const latest = response?.ok ? response.data : undefined;
+    verification = profile === 'verifier' && current.status === 'submitted' && latest?.status === 'submitted';
+    const snapshot = baseSnapshot + (verification ? 0 : 1);
+    const matching = latest?.task_code === canonicalTask && latest.project_code === projectCode
+      && latest.feature_code === current.feature_code && latest.execution_epoch === current.execution_epoch
+      && latest.status === (verification ? 'submitted' : 'running') && latest.base_snapshot === snapshot
+      && Array.isArray(latest.runs) && latest.runs.some(run => run?.run_code === runCode && run.workspace_code === workspaceCode
+        && run.status === 'active' && run.profile === profile && run.base_snapshot === snapshot
+        && run.workspace_path === workspaceRoot && run.git_base === gitBase && (!actor || run.principal_code === actor));
+    if (!matching) {
+      throw new DomainError('claim_outcome_unknown',
+        `暂时无法确认领取结果，已保留工作区。请运行 tsp task status ${taskCode}，核对执行记录和工作区编码，确认前不要重新领取或清理工作区。`,
+        { ...identity, cause: result && !result.ok ? result.error?.code : 'claim_receipt_invalid' });
+    }
+  }
+
+  const status = verification ? 'submitted' : 'running';
+  try {
+    const task = { ...current, status, verification_run: verification } as RemoteTaskShape;
+    const input = { workspaceRoot, runCode, principalCode: actor };
+    const pack = checkAttachment
+      ? publishAttachedContext(task, input, materials, await readRunSkillManifest(api, runCode, projectCode), () => checkAttachment(projectCode))
+      : renderContextPackFromTask(task, { ...input, skillContext: await prepareRunSkillContext(api, workspaceRoot, runCode) },
+        materials.projectDocument, materials.requirements, materials.handoff);
+    return {
+      task_code: taskCode,
+      project_code: projectCode,
       run_code: runCode,
       workspace_code: workspaceCode,
-    });
-    const claimed = unwrapApiResult(result);
-    serverClaimed = true;
-    const skillContext = await prepareRunSkillContext(api, workspaceRoot, runCode);
-    const claimedTask = { ...current, ...claimed } as RemoteTaskShape;
-    const pack = renderContextPackFromTask(
-      claimedTask,
-      { workspaceRoot, runCode, principalCode: principalCode(), skillContext },
-      projectDocument,
-      { documents: requirementDocuments, ...requirementDocContext },
-      handoffContext,
-    );
-    try {
-      await generateWorkspaceGuidance({ dir: process.cwd() });
-    } catch {
-      // The task context pack already includes project documents; guidance refresh is best effort.
-    }
-    return {
-      runCode,
-      workspaceCode,
-      workspaceRoot,
-      projectCode,
-      packPath: pack.briefPath,
-      projectDocumentPath: pack.projectDocumentPath,
-      requirementsIndexPath: pack.requirementsIndexPath,
-      requirementDocumentPath: pack.requirementDocumentPath,
-      designIndexPath: pack.designIndexPath,
-      designPrototypePaths: pack.designPrototypePaths,
-      designNotesPaths: pack.designNotesPaths,
-      handoffIndexPath: pack.handoffIndexPath,
-      handoffDocumentPaths: pack.handoffDocumentPaths,
-      skillsIndexPath: pack.skillsIndexPath,
-      taskStatus: String(claimed.status),
+      workspace_root: workspaceRoot,
+      status,
+      verification_run: verification,
+      ...(pack.verificationCommand ? { verification_command: pack.verificationCommand } : {}),
+      ...(recovered ? { recovered: true } : {}),
+      ...(shared ? { execution_mode: 'external_shared', shared_workspace: true } : {}),
+      pack: pack.briefPath,
+      project_document: pack.projectDocumentPath,
+      requirements_index: pack.requirementsIndexPath,
+      requirement_document: pack.requirementDocumentPath,
+      design_index: pack.designIndexPath,
+      design_prototypes: pack.designPrototypePaths,
+      design_notes: pack.designNotesPaths,
+      handoff_index: pack.handoffIndexPath,
+      handoff_documents: pack.handoffDocumentPaths,
+      skills_index: pack.skillsIndexPath,
     };
-  } catch (e) {
-    if (serverClaimed) throw new DomainError('claim_context_failed', 'Run 已创建，本机上下文准备失败；工作区已保留，请检查技能授权与本机文件后恢复', {
-      run_code: runCode, workspace_code: workspaceCode, workspace_path: workspaceRoot,
-      cause: e instanceof DomainError ? e.code : 'context_write_failed',
-    });
-    cleanupOnError();
-    throw e;
+  } catch (error) {
+    const cause = error instanceof DomainError ? error.code : 'context_write_failed';
+    const problem = shared && cause === 'project_binding_conflict' ? '目标工作区的项目绑定或平台已改变'
+      : cause === 'task_attachment_workspace_mismatch' ? '工作目录已移动或更换'
+      : cause === 'task_attachment_git_mismatch' || cause === 'repo_head_unavailable' ? '工作目录的 Git 提交已变化或无法读取'
+      : cause === 'task_attachment_exists' ? '运行目录已存在，已保留原文件'
+      : shared && cause === 'skill_manifest_invalid' ? '运行技能清单校验失败' : undefined;
+    const message = problem
+      ? `已领取任务。${problem}，已停止写入。请用 tsp task status ${taskCode} 核对原执行记录，不要重复领取。`
+      : `已领取任务并保留工作区。请用 tsp task status ${taskCode} 核对执行记录，检查技能授权与本机文件后恢复。`;
+    const recoveryTask = PublicCodeSchema.safeParse(canonicalTask);
+    const recovery = shared && recoveryTask.success && cause !== 'task_attachment_exists'
+      ? ` 若本机执行目录尚未生成，排除问题并确认原工作目录后，在其中运行 tsp task recover ${recoveryTask.data} --run-code ${runCode} --workspace .` : '';
+    throw new DomainError('claim_context_failed', message + recovery, { ...identity, cause });
   }
 }
 
-/**
- * 将平台 Run 绑定到已经由外部编排器启动的共享工作目录。
- * 不创建或改写 Git worktree；调用者必须自行保证文件范围隔离。
- */
-async function attachExistingWorkspace(taskCode: string, profileRaw: string, workspace: string): Promise<ClaimOutcome> {
-  const profile = parseEnum(ProfileSchema, profileRaw);
-  if (!profile) {
-    throw new DomainError('invalid_profile', `非法 Profile：${profileRaw}`, { valid: ProfileSchema.options });
-  }
-  const workspaceRoot = path.resolve(workspace);
-  const runCode = createPublicCode();
-  const workspaceCode = createPublicCode();
-  const gitBase = repoHead(workspaceRoot);
-  const api = requireApiClient();
-  const current = unwrapApiResult(await api.getTask(taskCode));
-  const projectCode = typeof current.project_code === 'string' && current.project_code
-    ? current.project_code
-    : typeof current.project_id === 'string' && current.project_id
-      ? current.project_id
-      : null;
-  if (!projectCode) {
-    throw new DomainError('task_project_not_found', `任务 ${taskCode} 未关联有效项目，无法构建执行上下文`);
-  }
-  const projectHome = unwrapApiResult(await api.getProjectHome(projectCode)) as unknown as RemoteProjectHome;
-  const projectDocument: RemoteProjectDocument = { project_code: projectCode, title: projectHome.overview?.title ?? '项目说明', content: projectHome.overview?.content ?? '', revision: projectHome.overview?.revision ?? 0 };
-  const requirementDocuments = unwrapApiResult(await api.listRequirementDocuments(projectCode)) as unknown as RemoteRequirementDocumentSummary[];
-  const handoffContext = await fetchHandoffContext(api, projectCode);
-  handoffContext.home = projectHome;
-  const requirementDocContext = await collectLinkedRequirementDocuments(api, current);
-  const baseSnapshot = typeof current.base_snapshot === 'number' ? current.base_snapshot : 0;
-  const stateRoot = path.join(workspaceRoot, '.agent', 'runs', runCode, 'project-state');
-  const claimed = unwrapApiResult(await api.claimTask(taskCode, {
-    profile,
-    base_snapshot: baseSnapshot,
-    workspace_path: workspaceRoot,
-    git_base: gitBase,
-    run_code: runCode,
-    workspace_code: workspaceCode,
-  }));
-  let pack: ReturnType<typeof renderContextPackFromTask>;
-  try {
-    const skillContext = await prepareRunSkillContext(api, workspaceRoot, runCode);
-    pack = renderContextPackFromTask(
-      { ...current, ...claimed } as RemoteTaskShape,
-      { workspaceRoot, stateRoot, runCode, principalCode: principalCode(), executionMode: 'external_shared', skillContext },
-      projectDocument,
-      { documents: requirementDocuments, ...requirementDocContext },
-      handoffContext,
-    );
-  } catch (error) {
-    throw new DomainError('claim_context_failed', 'Run 已创建，本机上下文准备失败；工作区已保留，请检查技能授权与本机文件后恢复', {
-      run_code: runCode, workspace_code: workspaceCode, workspace_path: workspaceRoot,
-      cause: error instanceof DomainError ? error.code : 'context_write_failed',
-    });
-  }
-  return {
-    runCode,
-    workspaceCode,
-    workspaceRoot,
-    projectCode,
-    packPath: pack.briefPath,
-    projectDocumentPath: pack.projectDocumentPath,
-    requirementsIndexPath: pack.requirementsIndexPath,
-    requirementDocumentPath: pack.requirementDocumentPath,
-    designIndexPath: pack.designIndexPath,
-    designPrototypePaths: pack.designPrototypePaths,
-    designNotesPaths: pack.designNotesPaths,
-    handoffIndexPath: pack.handoffIndexPath,
-    handoffDocumentPaths: pack.handoffDocumentPaths,
-    skillsIndexPath: pack.skillsIndexPath,
-    taskStatus: String(claimed.status),
-  };
-}
+
+const claimHelp = '\n领取后先读 brief.md。verification_run 为 true 时独立复测，用 tsp task verify 提交验收结论，其余执行用 tsp task submit 提交产物。'
+  + '\n连接中断后会按原编码回查一次。结果仍不明确时请用 tsp task status <task_code> 核对记录，确认前保留工作区并避免重复领取。';
 
 task
   .command('claim')
-  .description('领取任务（仅 Assignee；校验依赖/冲突/Profile；创建真实 worktree；状态经 core-api HTTP 同步）')
+  .description('领取任务并创建 Git 工作树。已分派的任务由指定执行人领取，已提交的任务可用 verifier 角色单独领取验证。')
   .argument('<task_code>')
   .requiredOption('--profile <profile>', 'planner / builder / verifier')
   .requiredOption('--repo <path>', '主仓库路径（worktree 基线来源）')
+  .addHelpText('after', claimHelp)
   .action(async (taskCode: string, opts: { profile: string; repo: string }) => {
     try {
-      const outcome = await runClaim(taskCode, opts.profile, opts.repo);
-      printResult({
-        ok: true,
-        data: {
-          task_code: taskCode,
-          project_code: outcome.projectCode,
-          run_code: outcome.runCode,
-          workspace_code: outcome.workspaceCode,
-          status: outcome.taskStatus,
-          pack: outcome.packPath,
-          project_document: outcome.projectDocumentPath,
-          requirements_index: outcome.requirementsIndexPath,
-          requirement_document: outcome.requirementDocumentPath,
-          design_index: outcome.designIndexPath,
-          design_prototypes: outcome.designPrototypePaths,
-          design_notes: outcome.designNotesPaths,
-          handoff_index: outcome.handoffIndexPath,
-          skills_index: outcome.skillsIndexPath,
-          handoff_documents: outcome.handoffDocumentPaths,
-        },
-      });
+      printResult({ ok: true, data: await runClaim(taskCode, opts.profile, { repo: opts.repo }) });
     } catch (e) {
       printResult(failResult(e));
       process.exitCode = 1;
@@ -864,32 +782,26 @@ task
   .description('把外部编排器已启动的 Agent 绑定到平台 Run；共享目录不创建 worktree')
   .argument('<task_code>')
   .requiredOption('--profile <profile>', 'planner / builder / verifier')
-  .option('--workspace <path>', '外部 Agent 正在使用的 Git 工作目录', '.')
+  .option('--workspace <path>', '外部 Agent 正在使用的 Git 工作目录。已有绑定须与任务项目和平台一致', '.')
+  .addHelpText('after', claimHelp)
   .action(async (taskCode: string, opts: { profile: string; workspace: string }) => {
     try {
-      const outcome = await attachExistingWorkspace(taskCode, opts.profile, opts.workspace);
-      printResult({
-        ok: true,
-        data: {
-          task_code: taskCode,
-          project_code: outcome.projectCode,
-          run_code: outcome.runCode,
-          workspace_code: outcome.workspaceCode,
-          status: outcome.taskStatus,
-          execution_mode: 'external_shared',
-          shared_workspace: true,
-          pack: outcome.packPath,
-          project_document: outcome.projectDocumentPath,
-          requirements_index: outcome.requirementsIndexPath,
-          requirement_document: outcome.requirementDocumentPath,
-          design_index: outcome.designIndexPath,
-          design_prototypes: outcome.designPrototypePaths,
-          design_notes: outcome.designNotesPaths,
-          handoff_index: outcome.handoffIndexPath,
-          skills_index: outcome.skillsIndexPath,
-          handoff_documents: outcome.handoffDocumentPaths,
-        },
-      });
+      printResult({ ok: true, data: await runClaim(taskCode, opts.profile, { workspace: opts.workspace }) });
+    } catch (error) {
+      printResult(failResult(error));
+      process.exitCode = 1;
+    }
+  });
+
+task
+  .command('recover <task_code>')
+  .description('补回 task attach 已领取但未在本机生成的执行资料，保留已有目录，不重新领取或执行命令')
+  .requiredOption('--run-code <run_code>', '原执行记录的公开编码')
+  .requiredOption('--workspace <path>', '已核对平台和项目绑定的原 Git 工作目录')
+  .addHelpText('after', '\n请先用 tsp auth status 和 tsp task status <task_code> 确认账号及执行记录。恢复成功后阅读 pack 指向的 brief.md。')
+  .action(async (taskCode: string, opts: { runCode: string; workspace: string }) => {
+    try {
+      printResult({ ok: true, data: await recoverTaskContext(taskCode, opts, repoHead) });
     } catch (error) {
       printResult(failResult(error));
       process.exitCode = 1;
@@ -899,33 +811,34 @@ task
 // ---- run：一条命令启动 Agent 执行循环（TASK-110：claim → 执行器 → 收尾检查） ----
 task
   .command('run')
-  .description('一条命令启动执行循环：claim → 在 Run 工作区执行命令 → 收尾检查（不自动 submit，提交仍是显式动作）')
+  .description('领取任务并在工作树执行命令，结束后提示提交产物或验收结论。提交和验收都需要显式操作。')
   .argument('<task_code>')
   .requiredOption('--profile <profile>', 'planner / builder / verifier')
   .requiredOption('--repo <path>', '主仓库路径（worktree 基线来源）')
   .requiredOption('--command <cmd>', '执行命令（在 Run 工作区的 repo/ 内运行，如 codex exec ...）')
   .option('--print-result', '执行完成后打印收尾检查报告（默认输出到 stdout 最后一段）')
+  .addHelpText('after', claimHelp)
   .action(async (taskCode: string, opts: { profile: string; repo: string; command: string }) => {
-    let outcome: ClaimOutcome | null = null;
     try {
-      outcome = await runClaim(taskCode, opts.profile, opts.repo);
-      const repoDir = path.join(outcome.workspaceRoot, 'repo');
+      const outcome = await runClaim(taskCode, opts.profile, { repo: opts.repo });
+      const repoDir = path.join(outcome.workspace_root, 'repo');
       const childEnv = {
         ...process.env,
         TSP_TASK_CODE: taskCode,
-        TSP_RUN_CODE: outcome.runCode,
-        TSP_PROJECT_CODE: outcome.projectCode,
-        TSP_WORKSPACE_ROOT: outcome.workspaceRoot,
-        TSP_BRIEF_PATH: outcome.packPath,
-        TSP_PROJECT_DOCUMENT_PATH: outcome.projectDocumentPath,
-        TSP_REQUIREMENTS_INDEX_PATH: outcome.requirementsIndexPath,
-        TSP_DESIGN_INDEX_PATH: outcome.designIndexPath,
-        TSP_DESIGN_PROTOTYPE_PATHS: JSON.stringify(outcome.designPrototypePaths),
-        TSP_DESIGN_NOTES_PATHS: JSON.stringify(outcome.designNotesPaths),
-        TSP_HANDOFF_INDEX_PATH: outcome.handoffIndexPath,
-        TSP_SKILLS_INDEX_PATH: outcome.skillsIndexPath,
-        TSP_HANDOFF_DOCUMENT_PATHS: JSON.stringify(outcome.handoffDocumentPaths),
-        ...(outcome.requirementDocumentPath ? { TSP_REQUIREMENT_DOCUMENT_PATH: outcome.requirementDocumentPath } : {}),
+        TSP_VERIFICATION_RUN: outcome.verification_run ? '1' : '0',
+        TSP_RUN_CODE: outcome.run_code,
+        TSP_PROJECT_CODE: outcome.project_code,
+        TSP_WORKSPACE_ROOT: outcome.workspace_root,
+        TSP_BRIEF_PATH: outcome.pack,
+        TSP_PROJECT_DOCUMENT_PATH: outcome.project_document,
+        TSP_REQUIREMENTS_INDEX_PATH: outcome.requirements_index,
+        TSP_DESIGN_INDEX_PATH: outcome.design_index,
+        TSP_DESIGN_PROTOTYPE_PATHS: JSON.stringify(outcome.design_prototypes),
+        TSP_DESIGN_NOTES_PATHS: JSON.stringify(outcome.design_notes),
+        TSP_HANDOFF_INDEX_PATH: outcome.handoff_index,
+        TSP_SKILLS_INDEX_PATH: outcome.skills_index,
+        TSP_HANDOFF_DOCUMENT_PATHS: JSON.stringify(outcome.handoff_documents),
+        TSP_REQUIREMENT_DOCUMENT_PATH: outcome.requirement_document ?? '',
       };
       // 执行器（codex / 脚本 / 任意命令）在 Run 工作区内运行
       const child = spawn(opts.command, {
@@ -938,37 +851,26 @@ task
         child.on('error', reject);
         child.on('close', (code) => {
           if (code === 0) resolve();
-          else reject(new DomainError('executor_failed', `执行命令退出码 ${code}`, { command: opts.command, run_code: outcome?.runCode }));
+          else reject(new DomainError('executor_failed', `执行命令退出码 ${code}`, { command: opts.command, task_code: taskCode, run_code: outcome.run_code, workspace_code: outcome.workspace_code, workspace_path: outcome.workspace_root }));
         });
       });
-      // 收尾检查：工作区改动摘要 + submit 指引（docs/21：提交是显式动作，不自动 submit）
-      const status = spawnSync('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' });
-      const dirtyFiles = status.stdout.trim().split(/\r?\n/).filter(Boolean);
+      const git = spawnSync('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' });
+      const dirtyFiles = git.stdout.trim().split(/\r?\n/).filter(Boolean);
+      const { status: task_status, pack: brief, ...context } = outcome;
       printResult({
         ok: true,
         data: {
-          task_code: taskCode,
-          run_code: outcome.runCode,
-          task_status: outcome.taskStatus,
-          project_code: outcome.projectCode,
-          workspace_root: outcome.workspaceRoot,
-          brief: outcome.packPath,
-          project_document: outcome.projectDocumentPath,
-          requirements_index: outcome.requirementsIndexPath,
-          requirement_document: outcome.requirementDocumentPath,
-          design_index: outcome.designIndexPath,
-          design_prototypes: outcome.designPrototypePaths,
-          design_notes: outcome.designNotesPaths,
-          handoff_index: outcome.handoffIndexPath,
-          skills_index: outcome.skillsIndexPath,
-          handoff_documents: outcome.handoffDocumentPaths,
+          ...context, task_status, brief,
           executor: { command: opts.command, exit_code: 0 },
           wrap_up: {
             dirty_files: dirtyFiles,
             dirty_count: dirtyFiles.length,
-            next: [
-              `提交产物：tsp task submit ${taskCode} --run-code ${outcome.runCode} --artifact-kind commit --artifact-uri git:<commit> --artifact-hash <hash> --evidence-type self_test --evidence-result pass --acceptance-refs <ids>`,
-              '提交前请确认：验收标准全部满足（见 brief.md），自测证据 pass。',
+            next: outcome.verification_run ? [
+              outcome.verification_command ? `逐项复测全部通过后提交验收结论：${outcome.verification_command}` : '用 --acceptance-refs-file 传入已复测编号的 JSON 数组文件，运行 tsp task verify --help 查看完整参数。',
+              '请保留待验成果。发现问题填 fail，无法确认填 inconclusive，用 --evidence-summary 说明原因。',
+            ] : [
+              `提交产物：tsp task submit ${taskCode} --run-code ${outcome.run_code} --artifact-kind commit --artifact-uri git:<commit> --artifact-hash <hash> --evidence-type self_test --evidence-result pass --acceptance-refs <ids>`,
+              '提交前请核对 brief.md 中的验收标准，并确认自测通过。编号含逗号或列表较长时可用 --acceptance-refs-file 指定 JSON 数组文件。',
             ],
           },
         },
@@ -994,8 +896,37 @@ task
     }
   });
 
-task
-  .command('submit')
+type AcceptanceRefOptions = { acceptanceRefs?: string; acceptanceRefsJson?: string; acceptanceRefsFile?: string };
+
+function taskEvidenceCommand(name: 'submit' | 'verify' | 'supplement' | 'review-finish') {
+  return task.command(name)
+    .option('--acceptance-refs <ids>', '用英文逗号分隔验收项编号，如 AC-1,AC-2')
+    .option('--acceptance-refs-json <json>', '编号含逗号时传 JSON 字符串数组，如 ["A,B","AC-2"]')
+    .option('--acceptance-refs-file <path>', '从 UTF-8 文件读取编号 JSON 数组，适合长列表')
+    .addHelpText('after', '三种验收项参数只用一种。' + (name === 'review-finish' ? '要求补证时可以省略。' : ''));
+}
+
+function taskAcceptanceRefs(opts: AcceptanceRefOptions, optional = false) {
+  const { acceptanceRefs: csv, acceptanceRefsJson: json, acceptanceRefsFile: file } = opts;
+  const count = [csv, json, file].filter(input => input !== undefined).length;
+  if (!count && optional) return [];
+  if (!count) throw new DomainError('acceptance_refs_required', '请提供验收项编号。');
+  if (count > 1) throw new DomainError('validation_failed', '请只用一种方式提供验收项编号。');
+  const raw = file === undefined ? json : readTextInputFile(file, TASK_ACCEPTANCE_MAX_BYTES);
+  let refs: unknown;
+  try {
+    refs = raw === undefined ? csv?.split(',') : JSON.parse(raw);
+  } catch {
+    throw new DomainError('validation_failed', '验收项编号需要合法的 JSON 字符串数组。');
+  }
+  const result = TaskAcceptanceRefsSchema.safeParse(refs);
+  if (!result.success || (!optional && !result.data.length)) {
+    throw new DomainError('validation_failed', '请提供有效的验收项编号，每个编号都应为非空字符串。');
+  }
+  return result.data;
+}
+
+taskEvidenceCommand('submit')
   .description('提交产物与自测证据（running → self_tested → submitted，两段转换）')
   .argument('<task_code>')
   .requiredOption('--run-code <run_code>', 'Run 编码')
@@ -1004,15 +935,14 @@ task
   .requiredOption('--artifact-hash <hash>', '产物内容哈希')
   .requiredOption('--evidence-type <type>', 'self_test / verifier_review / deployment / manual')
   .requiredOption('--evidence-result <result>', 'pass / fail / inconclusive')
-  .option('--acceptance-refs <ids>', '覆盖的验收标准 ID，逗号分隔')
   .option('--evidence-command <cmd>', '自测命令')
   .option('--evidence-summary <text>', '自测摘要')
   .action(
     async (
       taskId: string,
-      opts: {
+      opts: AcceptanceRefOptions & {
         runCode: string; artifactKind: string; artifactUri: string; artifactHash: string;
-        evidenceType: string; evidenceResult: string; acceptanceRefs?: string;
+        evidenceType: string; evidenceResult: string;
         evidenceCommand?: string; evidenceSummary?: string;
       },
     ) => {
@@ -1023,6 +953,7 @@ task
         if (!evidenceType) throw new DomainError('invalid_evidence_type', `非法证据类型：${opts.evidenceType}`);
         const evidenceResult = parseEnum(EvidenceResultSchema, opts.evidenceResult);
         if (!evidenceResult) throw new DomainError('invalid_evidence_result', `非法证据结果：${opts.evidenceResult}`);
+        const acceptanceRefs = taskAcceptanceRefs(opts);
         const api = requireApiClient();
         const current = unwrapApiResult(await api.getTask(taskId));
         const result = await api.submitTask(taskId, {
@@ -1032,7 +963,7 @@ task
           evidence: {
             type: evidenceType,
             result: evidenceResult,
-            acceptanceRefs: opts.acceptanceRefs ? opts.acceptanceRefs.split(',').map((s) => s.trim()) : [],
+            acceptanceRefs,
             command: opts.evidenceCommand,
             summary: opts.evidenceSummary,
           },
@@ -1049,40 +980,61 @@ task
 // ---- task create / verify / close / history（docs/02/11 闭环：拆分、验收、交付确认） ----
 task
   .command('create')
-  .description('创建任务（编码由服务端生成，draft 起步；docs/11 人工确认）')
+  .description('创建任务草稿（draft）。ad-hoc 临时任务需要项目写权限，其他来源需要项目负责人或管理员。')
   .requiredOption('--feature <feature_code>', '所属 Feature 编码')
   .requiredOption('--title <title>', '任务标题')
   .requiredOption('--profile <profile>', 'planner / builder / verifier')
   .requiredOption('--source <source>', 'requirement / defect-fix / ad-hoc / integration')
-  .requiredOption('--acceptance <json>', '验收标准 JSON：[{"id":"AC-1","text":"..."}]')
+  .option('--acceptance <json>', '验收标准 JSON：[{"id":"AC-1","text":"..."}]，与 --acceptance-file 必选其一')
+  .option('--acceptance-file <path>', acceptanceFileHelp)
+  .option('--idempotency-key <key>', '防止重复创建的请求键，可用 1 至 128 个英文字母、数字或 . _ : -')
   .option('--brief <markdown>', '完整执行简报（Markdown）')
   .option('--brief-file <path>', '从本地 Markdown 文件读取完整执行简报')
   .option('--requirement <requirement_code>', '关联单条稳定需求条目编码（向下兼容）')
   .option('--requirements <requirement_codes>', '关联多条稳定需求条目编码，逗号分隔')
   .option('--defect <defect_code>', '修复任务所关联的缺陷编码（--source defect-fix）')
-  .option('--baseline <baseline_code>', '按指定冻结需求基线创建任务（仅 Owner）')
+  .option('--expected-round <round_code|first>', roundHelp)
+  .option('--baseline <baseline_code>', '按指定冻结需求基线创建任务（仅项目负责人或管理员）')
   .option('--depends-on <codes>', '依赖任务编码，逗号分隔')
   .option('--validation-seams <json>', '验证接缝 JSON 数组')
   .option('--scope <json>', '范围 JSON：{"writable_paths":[...]}')
+  .addHelpText('after', `
+创建草稿示例（Bash，替换功能编码和请求键）
+  tsp task create --feature FEATURE_CODE --title "导入订单" --profile builder --source ad-hoc --acceptance '[{"id":"AC-1","text":"重复导入不会新增订单"}]' --idempotency-key orders:import-42
+
+若未收到结果，重试时请使用同一账号、同一请求键和相同内容。
+修改内容或另建任务请换用新的请求键。省略请求键时，重复执行可能创建多条任务。`)
   .action(
     async (
-      opts: { feature: string; title: string; profile: string; source: string; acceptance: string;
-        brief?: string; briefFile?: string; requirement?: string; requirements?: string; defect?: string; baseline?: string; dependsOn?: string; validationSeams?: string; scope?: string },
+      opts: { feature: string; title: string; profile: string; source: string; acceptance?: string; acceptanceFile?: string; idempotencyKey?: string;
+        brief?: string; briefFile?: string; requirement?: string; requirements?: string; defect?: string; expectedRound?: string;
+        baseline?: string; dependsOn?: string; validationSeams?: string; scope?: string },
     ) => {
       try {
         if (opts.brief && opts.briefFile) {
           throw new DomainError('task_brief_conflict', '--brief 与 --brief-file 不能同时使用');
         }
+        if (opts.idempotencyKey !== undefined && !/^[a-zA-Z0-9._:-]{1,128}$/u.test(opts.idempotencyKey)) {
+          throw new DomainError('validation_failed', '--idempotency-key 只能使用 1 至 128 个英文字母、数字或 . _ : -');
+        }
+        if (!opts.title.trim()) throw new DomainError('task_title_required', '任务标题不能为空。');
         const profile = parseEnum(ProfileSchema, opts.profile);
         if (!profile) throw new DomainError('invalid_profile', `非法 Profile：${opts.profile}`);
         const source = parseEnum(TaskSourceSchema, opts.source);
         if (!source) throw new DomainError('invalid_source', `非法来源：${opts.source}`);
+        if (opts.expectedRound !== undefined && source !== 'defect-fix') {
+          throw new DomainError('validation_failed', '仅 --source defect-fix 可使用 --expected-round。');
+        }
+        const expectedRound = parseExpectedRound(opts.expectedRound);
+        const acceptance = await taskAcceptance(opts);
+        if (!acceptance) throw new DomainError('acceptance_required', '请用 --acceptance 或 --acceptance-file 提供至少一条验收标准。');
         const requirementCodes = opts.requirements !== undefined
           ? opts.requirements.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
           : undefined;
         const api = requireApiClient();
         const result = await api.createTask({
           feature_code: opts.feature,
+          idempotency_key: opts.idempotencyKey,
           title: opts.title,
           brief: opts.briefFile ? readTextInputFile(opts.briefFile) : opts.brief,
           profile,
@@ -1090,14 +1042,16 @@ task
           requirement_code: opts.requirement,
           requirement_codes: requirementCodes,
           defect_code: opts.defect,
+          expected_round_code: expectedRound,
           baseline_code: opts.baseline,
-          acceptance: parseAcceptanceJson(opts.acceptance),
+          acceptance,
           depends_on_codes: opts.dependsOn ? opts.dependsOn.split(',').map((s) => s.trim()) : undefined,
           validation_seams: opts.validationSeams ? JSON.parse(opts.validationSeams) : undefined,
           scope: opts.scope ? JSON.parse(opts.scope) : undefined,
         });
         printResult(result);
         if (!result.ok) process.exitCode = 1;
+        else await notifyCliUpdate();
       } catch (e) {
         printResult(failResult(e));
         process.exitCode = 1;
@@ -1107,20 +1061,24 @@ task
 
 task
   .command('update')
-  .description('在执行前维护任务契约；running 后禁止修改（仅 Owner）')
+  .description('项目负责人或管理员在执行前修改任务契约，适用于 draft、ready 和 assigned。')
   .argument('<task_code>')
+  .option('--base-snapshot <version>', 'tsp task workflow 返回的任务快照，省略时查询当前快照')
   .option('--title <title>', '任务标题')
   .option('--brief <markdown>', '完整执行简报（Markdown）')
   .option('--brief-file <path>', '从本地 Markdown 文件读取完整执行简报')
   .option('--acceptance <json>', '验收标准 JSON 数组')
+  .option('--acceptance-file <path>', acceptanceFileHelp)
   .option('--requirements <requirement_codes>', '更新关联的需求条目编码，逗号分隔（传空字符串可清空）')
   .option('--validation-seams <json>', '验证接缝 JSON 数组')
   .option('--scope <json>', '范围 JSON：{"writable_paths":[...]}')
   .action(async (taskCode: string, opts: {
+    baseSnapshot?: string;
     title?: string;
     brief?: string;
     briefFile?: string;
     acceptance?: string;
+    acceptanceFile?: string;
     requirements?: string;
     validationSeams?: string;
     scope?: string;
@@ -1129,19 +1087,24 @@ task
       if (opts.brief && opts.briefFile) {
         throw new DomainError('task_brief_conflict', '--brief 与 --brief-file 不能同时使用');
       }
-      if (![opts.title, opts.brief, opts.briefFile, opts.acceptance, opts.requirements, opts.validationSeams, opts.scope].some((value) => value !== undefined)) {
+      if (![opts.title, opts.brief, opts.briefFile, opts.acceptance, opts.acceptanceFile, opts.requirements, opts.validationSeams, opts.scope].some((value) => value !== undefined)) {
         throw new DomainError('task_contract_update_empty', '至少提供一个需要修改的任务契约字段');
       }
+      const acceptance = await taskAcceptance(opts);
+      const expected = opts.baseSnapshot === undefined ? undefined : taskWorkflowSnapshot(opts.baseSnapshot);
       const api = requireApiClient();
       const current = unwrapApiResult(await api.getTask(taskCode));
+      if (expected !== undefined && current.base_snapshot !== expected) {
+        throw new DomainError('base_snapshot_mismatch', '任务已更新，请用 tsp task status 和 tsp task workflow 核对最新内容后再修改');
+      }
       const requirementCodes = opts.requirements !== undefined
         ? opts.requirements.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
         : undefined;
       const result = await api.updateTaskContract(taskCode, {
-        base_snapshot: typeof current.base_snapshot === 'number' ? current.base_snapshot : 0,
+        base_snapshot: expected ?? (typeof current.base_snapshot === 'number' ? current.base_snapshot : 0),
         title: opts.title ?? String(current.title ?? ''),
         brief: opts.briefFile ? readTextInputFile(opts.briefFile) : (opts.brief ?? current.brief ?? ''),
-        acceptance: opts.acceptance ? parseAcceptanceJson(opts.acceptance) : (Array.isArray(current.acceptance) ? current.acceptance : []),
+        acceptance: acceptance ?? (Array.isArray(current.acceptance) ? current.acceptance : []),
         validation_seams: opts.validationSeams ? parseStringArrayJson(opts.validationSeams) : current.validation_seams,
         scope: opts.scope ? JSON.parse(opts.scope) : current.scope,
         ...(requirementCodes !== undefined ? { requirement_codes: requirementCodes } : {}),
@@ -1157,6 +1120,8 @@ task
 task
   .command('workflow')
   .description('查看任务当前快照、执行状态、交付版本和验收操作')
+  .addHelpText('after', 'delivery.review_status 为 needs_evidence 时，请核对 review_reason、review_report_uri 和 review_acceptance_refs。\n' +
+    '用 review_evidence_code 对照本轮记录。原交付复测通过后用 tsp task supplement。若复测失败，请当前验收人核实后退回修改。')
   .argument('<task_code>')
   .action(async (taskCode: string) => {
     const result = await requireApiClient().getTaskWorkflow(taskCode);
@@ -1168,6 +1133,12 @@ function taskWorkflowSnapshot(value?: string): number {
   const parsed = TaskStartReviewCommandSchema.shape.base_snapshot.safeParse(value && /^\d+$/u.test(value) ? Number(value) : undefined);
   if (!parsed.success) throw new DomainError('base_snapshot_required', '请用 --base-snapshot 提供 task workflow 返回的有效任务快照');
   return parsed.data;
+}
+
+async function resolveTaskSnapshot(api: ReturnType<typeof createApiClient>, taskCode: string, expected?: string) {
+  if (expected !== undefined) return taskWorkflowSnapshot(expected);
+  const current = unwrapApiResult(await api.getTask(taskCode));
+  return typeof current.base_snapshot === 'number' ? current.base_snapshot : 0;
 }
 
 async function applyTaskWorkflow(taskCode: string, command: unknown) {
@@ -1182,7 +1153,7 @@ async function applyTaskWorkflow(taskCode: string, command: unknown) {
 
 task
   .command('cancel')
-  .description('取消任务（负责人或管理员），已开始执行时使用 --execution')
+  .description('项目负责人或管理员取消任务，已开始执行时使用 --execution')
   .argument('<task_code>')
   .option('--reason <reason>', '取消原因，执行中取消时必填')
   .option('--base-snapshot <version>', 'task workflow 返回的任务快照，执行中取消时必填')
@@ -1203,11 +1174,8 @@ task
     }
     try {
       const api = requireApiClient();
-      const baseSnapshot = opts.baseSnapshot === undefined
-        ? unwrapApiResult(await api.getTask(taskCode)).base_snapshot
-        : taskWorkflowSnapshot(opts.baseSnapshot);
       const result = await api.cancelTask(taskCode, {
-        base_snapshot: typeof baseSnapshot === 'number' ? baseSnapshot : 0,
+        base_snapshot: await resolveTaskSnapshot(api, taskCode, opts.baseSnapshot),
         reason: opts.reason,
       });
       printResult(result);
@@ -1218,6 +1186,35 @@ task
     }
   });
 
+taskEvidenceCommand('supplement')
+  .description('按验收人的补证要求为原交付补充自测证据。先用 tsp task workflow 核对当前交付和补证说明。')
+  .addHelpText('after', '只提交原交付复测通过的验收项。复测失败或需要更新交付物时，请当前验收人退回修改，再重新提验。')
+  .argument('<task_code>')
+  .requiredOption('--base-snapshot <version>', 'task workflow 返回的当前任务快照')
+  .requiredOption('--submission-code <code>', 'task workflow 返回的原交付编码 delivery.submission_code')
+  .requiredOption('--summary <text>', '本轮补充自测的执行过程和实际结果')
+  .action((taskCode: string, opts: AcceptanceRefOptions & {
+    baseSnapshot: string; submissionCode: string; summary: string;
+  }) => applyTaskWorkflow(taskCode, {
+    action: 'supplement_evidence', base_snapshot: taskWorkflowSnapshot(opts.baseSnapshot), submission_code: opts.submissionCode,
+    summary: opts.summary, acceptance_refs: taskAcceptanceRefs(opts),
+  }));
+
+task
+  .command('review-assign')
+  .description('项目负责人或管理员指派或改派独立验收人。先用 tsp task workflow 核对交付、验收状态和所需确认。')
+  .argument('<task_code>')
+  .requiredOption('--base-snapshot <version>', 'task workflow 返回的当前任务快照')
+  .requiredOption('--reviewer <user_code>', '有项目写权限且非成果作者的成员编码')
+  .option('--reason <text>', '改派验收时必填的原因')
+  .option('--confirm-active', '确认结束进行中的验收，再改派给新验收人')
+  .action((taskCode: string, opts: {
+    baseSnapshot: string; reviewer: string; reason?: string; confirmActive?: boolean;
+  }) => applyTaskWorkflow(taskCode, {
+    action: 'assign_review', base_snapshot: taskWorkflowSnapshot(opts.baseSnapshot), reviewer_principal_code: opts.reviewer,
+    reason: opts.reason, confirm_active: opts.confirmActive,
+  }));
+
 task
   .command('review-start')
   .description('开始独立人工验收当前提交')
@@ -1227,41 +1224,40 @@ task
     action: 'start_review', base_snapshot: taskWorkflowSnapshot(opts.baseSnapshot),
   }));
 
-task
-  .command('review-finish')
+taskEvidenceCommand('review-finish')
   .description('记录人工验收结论，通过时覆盖全部验收项')
+  .addHelpText('after', '先用 tsp task workflow 核对本轮版本。等待补证时，只有 delivery.can_return_review 为 true 的验收人可用 --result return 退回修改，\n' +
+    '请指定需返工的验收项并说明原因。通过验收还需 delivery.can_finish_review 为 true。')
   .argument('<task_code>')
-  .requiredOption('--base-snapshot <version>', '验收开始后的当前任务快照')
+  .requiredOption('--base-snapshot <version>', 'task workflow 返回的当前任务快照')
   .requiredOption('--submission-code <code>', 'task workflow 返回的交付编码')
   .requiredOption('--result <result>', 'pass / return / request_evidence')
   .requiredOption('--summary <text>', '验收观察与结论')
-  .option('--acceptance-refs <ids>', '覆盖的验收标准 ID，逗号分隔，提出补证时可省略')
   .option('--report-uri <url>', '验收报告的 HTTPS 链接')
-  .action((taskCode: string, opts: {
-    baseSnapshot: string; submissionCode: string; result: string; summary: string; acceptanceRefs?: string; reportUri?: string;
+  .action((taskCode: string, opts: AcceptanceRefOptions & {
+    baseSnapshot: string; submissionCode: string; result: string; summary: string; reportUri?: string;
   }) => applyTaskWorkflow(taskCode, {
     action: 'finish_review', base_snapshot: taskWorkflowSnapshot(opts.baseSnapshot), submission_code: opts.submissionCode,
-    result: opts.result, acceptance_refs: opts.acceptanceRefs?.split(',').map(id => id.trim()) ?? [],
+    result: opts.result, acceptance_refs: taskAcceptanceRefs(opts, true),
     summary: opts.summary, report_uri: opts.reportUri,
   }));
 
-task
-  .command('verify')
-  .description('提交验证证据（verifier 独立 Run；submitted → verified；Builder 禁止）')
+taskEvidenceCommand('verify')
+  .description('用本人独立的 verifier 执行记录提交验证证据，不能使用 builder 的执行记录。')
   .argument('<task_code>')
   .requiredOption('--run-code <run_code>', '验证 Run 编码')
   .requiredOption('--evidence-result <result>', 'pass / fail / inconclusive')
-  .requiredOption('--acceptance-refs <ids>', '覆盖的验收标准 ID，逗号分隔')
   .option('--evidence-command <cmd>', '验证命令')
   .option('--evidence-summary <text>', '验证摘要')
   .action(
     async (
       taskId: string,
-      opts: { runCode: string; evidenceResult: string; acceptanceRefs: string; evidenceCommand?: string; evidenceSummary?: string },
+      opts: AcceptanceRefOptions & { runCode: string; evidenceResult: string; evidenceCommand?: string; evidenceSummary?: string },
     ) => {
       try {
         const evidenceResult = parseEnum(EvidenceResultSchema, opts.evidenceResult);
         if (!evidenceResult) throw new DomainError('invalid_evidence_result', `非法证据结果：${opts.evidenceResult}`);
+        const acceptanceRefs = taskAcceptanceRefs(opts);
         const api = requireApiClient();
         const current = unwrapApiResult(await api.getTask(taskId));
         const result = await api.verifyTask(taskId, {
@@ -1269,7 +1265,7 @@ task
           base_snapshot: typeof current.base_snapshot === 'number' ? current.base_snapshot : 0,
           evidence: {
             result: evidenceResult,
-            acceptanceRefs: opts.acceptanceRefs.split(',').map((s) => s.trim()),
+            acceptanceRefs,
             command: opts.evidenceCommand,
             summary: opts.evidenceSummary,
           },
@@ -1285,17 +1281,14 @@ task
 
 task
   .command('close')
-  .description('关闭已验收通过的任务（verified → closed，负责人或管理员）')
+  .description('项目负责人或管理员关闭已验收通过的任务（verified → closed）')
   .argument('<task_code>')
   .option('--base-snapshot <version>', '验收后的任务快照，省略时查询当前快照')
   .action(async (taskId: string, opts: { baseSnapshot?: string }) => {
     try {
       const api = requireApiClient();
-      const baseSnapshot = opts.baseSnapshot === undefined
-        ? unwrapApiResult(await api.getTask(taskId)).base_snapshot
-        : taskWorkflowSnapshot(opts.baseSnapshot);
       const result = await api.closeTask(taskId, {
-        base_snapshot: typeof baseSnapshot === 'number' ? baseSnapshot : 0,
+        base_snapshot: await resolveTaskSnapshot(api, taskId, opts.baseSnapshot),
       });
       printResult(result);
       if (!result.ok) process.exitCode = 1;
@@ -1325,7 +1318,7 @@ const feature = program.command('feature').description('Feature 操作：create 
 
 feature
   .command('create')
-  .description('创建 Feature（编码由服务端生成；仅 Owner）')
+  .description('项目负责人或管理员创建功能，编码由服务端生成')
   .requiredOption('--title <title>', '标题')
   .option('--project <project_code>', '所属项目编码；默认从当前目录绑定推断')
   .option('--goal <text>', '目标')
@@ -1384,7 +1377,7 @@ feature
 
 feature
   .command('update')
-  .description('编辑 Feature、目标里程碑及里程碑窗口内的独立排期（仅 Owner）')
+  .description('项目负责人或管理员编辑功能、目标里程碑及里程碑窗口内的独立排期')
   .argument('<feature_code>')
   .option('--title <title>', '标题')
   .option('--goal <text>', '目标')
@@ -1433,7 +1426,7 @@ projectModule
 
 projectModule
   .command('create')
-  .description('创建项目功能模块（仅 Owner）')
+  .description('项目负责人或管理员创建功能模块')
   .requiredOption('--name <name>', '模块名称')
   .option('--project <project_code>', '项目编码；默认从当前目录绑定推断')
   .option('--description <text>', '模块边界说明')
@@ -1455,7 +1448,7 @@ projectModule
 
 projectModule
   .command('update')
-  .description('编辑、排序或归档功能模块（仅 Owner）')
+  .description('项目负责人或管理员编辑、排序或归档功能模块')
   .argument('<module_code>')
   .option('--name <name>', '模块名称')
   .option('--description <text>', '模块边界说明')
@@ -1496,7 +1489,7 @@ phase
 
 phase
   .command('create')
-  .description('创建项目阶段（仅 Owner）')
+  .description('项目负责人或管理员创建项目阶段')
   .requiredOption('--name <name>', '阶段名称')
   .option('--project <project_code>', '项目编码；默认从当前目录绑定推断')
   .option('--goal <text>', '阶段目标')
@@ -1522,7 +1515,7 @@ phase
 
 phase
   .command('update')
-  .description('编辑项目阶段（仅 Owner）')
+  .description('项目负责人或管理员编辑项目阶段')
   .argument('<phase_code>')
   .option('--name <name>', '阶段名称')
   .option('--goal <text>', '阶段目标')
@@ -1569,7 +1562,7 @@ milestone
 
 milestone
   .command('create')
-  .description('在阶段中创建里程碑（仅 Owner）')
+  .description('项目负责人或管理员在阶段中创建里程碑')
   .requiredOption('--phase <phase_code>', '所属项目阶段编码')
   .requiredOption('--name <name>', '里程碑名称')
   .option('--project <project_code>', '项目编码；默认从当前目录绑定推断')
@@ -1599,7 +1592,7 @@ milestone
 
 milestone
   .command('update')
-  .description('编辑里程碑或调整所属阶段（仅 Owner）')
+  .description('项目负责人或管理员编辑里程碑或调整所属阶段')
   .argument('<milestone_code>')
   .option('--phase <phase_code>', '所属项目阶段编码')
   .option('--name <name>', '里程碑名称')
@@ -1631,12 +1624,11 @@ milestone
     }
   });
 
-// ---- team 命令族（docs/15 MVP：Owner/Member 两级，CLI 加入） ----
-const team = program.command('team').description('团队操作：create / list / add');
+const team = program.command('team').description('团队及成员管理');
 
 team
   .command('create')
-  .description('创建团队，编码由服务端生成，创建者自动成为 Owner')
+  .description('创建团队，创建者自动成为团队负责人')
   .requiredOption('--name <name>', '团队名称')
   .action(async (opts: { name: string }) => {
     try {
@@ -1651,7 +1643,7 @@ team
 
 team
   .command('add')
-  .description('向团队添加成员（Owner / Admin 按层级授权）')
+  .description('团队负责人或管理员添加成员。只有团队负责人可以添加管理员。')
   .argument('<team_code>')
   .argument('<user_code>')
   .requiredOption('--role <role>', 'admin / member')
@@ -1732,10 +1724,10 @@ defect
 
 defect
   .command('list')
-  .description('缺陷列表（--status 过滤）')
+  .description('查看缺陷、修复轮次 round_code 和修复任务。current_round=true 表示本轮任务。')
   .option('--status <status>', 'reported / triaged / fixing / retest / closed / rejected')
   .option('--project <project_code>', '指定项目')
-  .option('--feature <feature_code>', '指定 Feature')
+  .option('--feature <feature_code>', '指定功能')
   .action(async (opts: { status?: string; project?: string; feature?: string }) => {
     try {
       if (opts.status) {
@@ -1773,17 +1765,21 @@ defect.command('download <defect_code> <index>')
 
 defect
   .command('transition')
-  .description('缺陷状态流转：triaged（项目 Owner 或 Admin 分诊）/ fixing（绑定修复任务）/ retest / closed / rejected')
+  .description('先用 tsp defect list 核对缺陷。triaged、closed 和 rejected 需要项目负责人或管理员。至少一个本轮修复任务通过验收后才能进入 retest。')
   .argument('<defect_code>')
-  .requiredOption('--to <status>', '目标状态')
-  .option('--fix-task <task_code>', '修复任务编码（进入 fixing 必填，来源须 defect-fix）')
-  .action(async (defectId: string, opts: { to: string; fixTask?: string }) => {
+  .requiredOption('--to <status>', 'triaged / fixing / retest / closed / rejected')
+  .option('--fix-task <task_code>', '进入 fixing 时必填，选择该缺陷本轮未取消的 defect-fix 任务')
+  .option('--expected-round <round_code|first>', roundHelp)
+  .action(async (defectId: string, opts: { to: string; fixTask?: string; expectedRound?: string }) => {
     try {
       const to = parseEnum(DefectStatusSchema, opts.to);
       if (!to) {
         throw new DomainError('defect_transition_invalid', `非法流转目标：${opts.to}`, { valid: DefectStatusSchema.options });
       }
-      const result = await requireApiClient().transitionDefect(defectId, { to, fix_task_code: opts.fixTask });
+      const expectedRound = parseExpectedRound(opts.expectedRound);
+      const result = await requireApiClient().transitionDefect(defectId, {
+        to, fix_task_code: opts.fixTask, expected_round_code: expectedRound,
+      });
       printResult(result);
       if (!result.ok) process.exitCode = 1;
     } catch (e) {
@@ -1861,32 +1857,33 @@ const workspace = program.command('workspace').description('项目工作空间�
 
 workspace
   .command('init')
-  .description('初始化独立 Git 项目工作空间并绑定云端项目')
+  .description('在独立目录初始化 Git 项目工作空间。同目录同平台同项目的普通绑定可升级，已登记的工作空间会复用。')
   .argument('<project_code>')
   .option('--dir <path>', '项目工作空间目录', '.')
   .option('--name <name>', '云端显示的工作空间名称')
   .action(async (projectCode: string, opts: { dir: string; name?: string }) => {
     try {
       const apiUrl = requireAuthApiUrl();
-      const { prepareProjectWorkspace, finalizeProjectWorkspaceBinding } = await import('./project-workspace.js');
-      const { identifyBoundProject } = await import('./project-binding.js');
+      const { prepareProjectWorkspace } = await import('./project-workspace.js');
+      const { checkProjectBinding, reserveProjectBinding } = await import('./project-binding.js');
+      const options = { schemaVersion: 2 };
+      checkProjectBinding(opts.dir, projectCode, apiUrl, options);
       const prepared = prepareProjectWorkspace(opts.dir);
-      const existing = identifyBoundProject(prepared.root);
-      if (existing && path.dirname(path.dirname(existing.path)) === prepared.root && existing.binding.project_workspace_code) {
-        if (existing.binding.project_code !== projectCode) {
-          throw new DomainError('project_workspace_already_bound', '该项目工作空间已经绑定到另一个云端项目', {
-            current_project_code: existing.binding.project_code,
-          });
-        }
-        printResult({ ok: true, data: { ...prepared, binding: existing.binding, binding_path: existing.path, reused: true } });
+      const reservation = reserveProjectBinding(prepared.root, projectCode, apiUrl, options);
+      if (reservation.existing) {
+        printResult({ ok: true, data: { ...prepared, binding: reservation.existing.binding, binding_path: reservation.existing.path, reused: true } });
         return;
       }
-      const registered = unwrapApiResult(await requireApiClient().registerProjectWorkspace(projectCode, {
-        name: opts.name?.trim() || `${hostname()} 项目工作空间`,
-      }));
-      const workspaceCode = String(registered.project_workspace_code ?? '');
-      if (!workspaceCode) throw new DomainError('project_workspace_registration_invalid', '云端未返回项目工作空间编码');
-      const bound = finalizeProjectWorkspaceBinding(prepared.root, projectCode, workspaceCode, apiUrl);
+      let bound;
+      try {
+        const registered = unwrapApiResult(await requireApiClient().registerProjectWorkspace(projectCode, {
+          name: opts.name?.trim() || `${hostname()} 项目工作空间`,
+        }));
+        const workspaceCode = String(registered.project_workspace_code ?? '');
+        bound = reservation.publish(workspaceCode);
+      } finally {
+        reservation.release();
+      }
       let guidance: unknown = null;
       try {
         guidance = await generateWorkspaceGuidance({ dir: prepared.root });
@@ -1903,6 +1900,7 @@ workspace
 workspace
   .command('guidance')
   .description('从平台项目规范生成 AGENTS.md、CLAUDE.md 和规范快照')
+  .addHelpText('after', '\n手写文件、Git 跟踪文件和已修改的副本都会保留，并列在 preserved_files 中。如需生成同名文件，请先检查并备份原件。')
   .option('--dir <path>', '工作空间目录', '.')
   .option('--check', '只检查本地快照是否与平台 revision 一致')
   .action(async (opts: { dir: string; check?: boolean }) => {
@@ -2837,7 +2835,7 @@ requirement
 
 requirement
   .command('update')
-  .description('编辑需求项正文、验收标准和待澄清问题（支持部分更新与文件入参，仅 Owner）')
+  .description('项目负责人或管理员编辑需求项正文、验收标准和待澄清问题，支持部分更新与文件入参')
   .argument('<requirement_code>')
   .option('--title <title>', '需求标题；不传则保留当前值')
   .option('--body <body>', '需求正文；不传则保留当前值')
@@ -2912,7 +2910,7 @@ requirement
 // ---- project 命令族扩展（多项目 + 当前目录单方面绑定） ----
 project
   .command('create')
-  .description('创建项目，编码由服务端生成，创建者自动成为 Owner')
+  .description('团队负责人或管理员创建项目，创建者自动成为项目负责人')
   .requiredOption('--name <name>', '项目名')
   .requiredOption('--team <team_code>', '所属团队编码')
   .action(async (opts: { name: string; team: string }) => {
@@ -3003,13 +3001,14 @@ project
 
 project
   .command('bind')
-  .description('将当前目录单方面绑定到项目（服务端不保存本地路径）')
+  .description('在本机绑定项目，不上传目录。先用 tsp project current 核对绑定。同项目同平台会复用，上级绑定和已登记的工作空间不能覆盖。')
   .argument('<project_code>')
-  .action(async (projectCode: string) => {
+  .option('--replace <old_project_code>', '仅在原绑定根目录显式切换普通绑定，旧项目编码必须匹配。切换前核对当前平台地址。')
+  .action(async (projectCode: string, opts: { replace?: string }) => {
     try {
       const apiUrl = requireAuthApiUrl();
       const { bindProject } = await import('./project-binding.js');
-      printResult({ ok: true, data: bindProject(process.cwd(), projectCode, apiUrl) });
+      printResult({ ok: true, data: bindProject(process.cwd(), projectCode, apiUrl, { replace: opts.replace }) });
     } catch (error) {
       printResult(failResult(error));
       process.exitCode = 1;
@@ -3018,12 +3017,12 @@ project
 
 project
   .command('current')
-  .description('从当前目录向上查找项目绑定')
+  .description('从当前目录向上查找最近的本机绑定，查看文件路径、项目、平台地址和工作空间编码')
   .action(async () => {
     try {
       const { identifyBoundProject } = await import('./project-binding.js');
       const current = identifyBoundProject(process.cwd());
-      if (!current) throw new DomainError('project_binding_not_found', '未找到 .agent/bound-project.yaml');
+      if (!current) throw new DomainError('project_binding_not_found', '未找到 .agent/bound-project.yaml。请在目标项目根目录执行 tsp project bind <project_code>。');
       printResult({ ok: true, data: current });
     } catch (error) {
       printResult(failResult(error));
@@ -3129,7 +3128,7 @@ registerAuditCommands(program, requireApiClient);
 registerHandoverCommands(program, task);
 registerArchitectureCommands(program, { requireApiClient, resolveProjectCode, printResult, failResult });
 registerTestingCommands(program, { requireApiClient, resolveProjectCode, printResult, failResult });
-registerSkillCommands(program, { requireApiClient, resolveProjectCode, printResult, failResult });
+registerSkillCommands(program, { requireApiClient, requireAuthApiUrl, resolveProjectCode, printResult, failResult });
 registerIntakeCommands(program, { requireApiClient, resolveProjectCode, printResult, failResult });
 registerCodeUnderstandingCommands(program, { requireApiClient, resolveProjectCode, printResult, failResult });
 
@@ -3164,7 +3163,9 @@ function resolveCliArgv(): string[] {
 
 // ---- 机器模式 JSON 全覆盖（review 重要项 6） ----
 try {
-  await program.parseAsync(resolveCliArgv());
+  const argv = resolveCliArgv();
+  const showHelp = argv.length === 2 || (argv.length === 3 && argv[2] === 'tools');
+  await program.parseAsync(showHelp ? [...argv, '--help'] : argv);
 } catch (err) {
   const e = err as { code?: string; exitCode?: number };
   if (e.code === 'commander.helpDisplayed' || e.code === 'commander.version') {

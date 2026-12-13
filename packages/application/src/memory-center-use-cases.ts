@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { MemoryCenterView, MemoryCaptureState } from '@team-synergy/contracts';
 import { memoryCaptureStates } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
@@ -6,7 +6,8 @@ import { schema, type Db } from '@team-synergy/persistence';
 import { assertProjectAccess, visibleProjectIds } from './project-access.js';
 import { codeCondition } from './public-code.js';
 import { createMemoryProjectManagementUseCases, type MemoryManagementOptions } from './memory-project-management.js';
-import { createMemorySliceUseCases } from './memory-slice-use-cases.js';
+import { readCurrentSharedMemory } from './memory-fragment-sources.js';
+import { memoryReadSnapshot } from './memory-read-snapshot.js';
 
 const { memoryCaptureJobs: captures, memoryCaptureReceipts: receipts, memoryFragments: fragments,
   projectMaterialIndexVersions: indexes, memoryProjectionJobs: projections, projects, users } = schema;
@@ -19,9 +20,10 @@ const safeErrors = new Set(['memory_needs_clarification', 'memory_ambiguous', 'm
  * Capture metadata remains private even for project managers/system admins. */
 export function createMemoryCenterUseCases(db: Db) {
   async function read(cmd: { principalCode: string; projectCode?: string }, options: (projectCode: string) => MemoryManagementOptions = () => ({})) {
+    if (!cmd.principalCode?.trim()) throw new DomainError('memory_forbidden', '缺少账号身份');
     return db.transaction(async tx => {
       const [principal] = await tx.select({ id: users.id, code: users.code, admin: users.is_system_admin }).from(users).where(and(
-        codeCondition(users, cmd.principalCode), eq(users.status, 'active'), eq(users.pending_deletion, false), isNull(users.deleted_at))).limit(1).for('share');
+        codeCondition(users, cmd.principalCode), eq(users.status, 'active'), eq(users.pending_deletion, false), isNull(users.deleted_at))).limit(1);
       if (!principal) throw new DomainError('memory_forbidden', '当前账号无权读取记忆中心。');
       const visible = await visibleProjectIds(tx, principal.id);
       const directory = visible.length ? await tx.select({ id: projects.id, code: projects.code, name: projects.name, status: projects.status })
@@ -61,26 +63,8 @@ export function createMemoryCenterUseCases(db: Db) {
         const actor = { principalCode: principal.code, projectCode: selected.code };
         const nestedDb = tx as unknown as Db;
         const materials = await createMemoryProjectManagementUseCases(nestedDb).status(actor, options(selected.code));
-        const candidates = await tx.select({ source: sql<string>`coalesce(${schema.requirementTopicEntries.code},${fragments.code})` })
-          .from(fragments).innerJoin(receipts, eq(receipts.id, fragments.receipt_id))
-          .leftJoin(schema.requirementTopicEntries, eq(schema.requirementTopicEntries.id, fragments.entry_id))
-          .where(and(eq(receipts.project_id, selected.id), ne(fragments.state, 'preference'), isNull(fragments.withdrawn_at),
-            sql`not exists(select 1 from memory_fragments next where next.supersedes_id=${fragments.id})`))
-          .orderBy(desc(fragments.id)).limit(201);
-        const shared: NonNullable<MemoryCenterView['selectedProject']>['shared'] = [];
-        const sourceReader = createMemorySliceUseCases(nestedDb);
-        for (let offset = 0; offset < Math.min(candidates.length, 200); offset += 40) {
-          const sources = candidates.slice(offset, Math.min(offset + 40, 200)).map(row => row.source);
-          for (const row of await sourceReader.readSources({ ...actor, sources })) {
-            if (row.scope === 'project' && (row.state === 'discussed' || row.state === 'confirmed')) {
-              shared.push({ source: row.source, state: row.state, text: row.text,
-                ...('topicCode' in row && row.topicCode ? { topicCode: row.topicCode } : {}),
-                ...('requirementCode' in row && row.requirementCode ? { requirementCode: row.requirementCode } : {}),
-                ...('sourceRevision' in row && row.sourceRevision !== null ? { sourceRevision: row.sourceRevision } : {}) });
-            }
-          }
-        }
-        selectedProject = { materials, shared, sharedTruncated: candidates.length > 200 };
+        const { items, truncated } = await readCurrentSharedMemory(tx, selected.id);
+        selectedProject = { materials, shared: items.map(item => item.data), sharedTruncated: truncated };
       }
       return { ownerCode: principal.code, canViewServiceObservations: principal.admin,
         projects: directory.map(project => { const index = indexed.find(row => row.projectId === project.id);
@@ -95,7 +79,7 @@ export function createMemoryCenterUseCases(db: Db) {
             ...(row.receiptCode ? { receiptCode: row.receiptCode } : {}),
             ...(row.errorCode ? { errorCode: safeErrors.has(row.errorCode) ? row.errorCode : 'memory_capture_failed' } : {}) })) },
         ...(selectedProject ? { selectedProject } : {}), observedAt: new Date().toISOString() };
-    });
+    }, memoryReadSnapshot);
   }
   return { read };
 }

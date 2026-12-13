@@ -20,6 +20,8 @@ export interface OpenDbOptions {
   migrationsFolder?: string;
   /** 是否自动执行迁移 */
   migrate?: boolean;
+  /** 单个连接池的最大连接数，默认读取 TSP_DB_POOL_MAX，缺省为 10。 */
+  poolMax?: number;
   /** Server-side statement deadline; defaults to TSP_DB_STATEMENT_TIMEOUT_MS or 30 seconds. Zero disables it. */
   statementTimeoutMs?: number;
 }
@@ -36,12 +38,18 @@ export function resolveMigrationsFolder(bundledFolder?: string): string {
  * - 默认自动执行 drizzle 迁移（幂等，由 __drizzle_migrations 跟踪）
  */
 export async function openDb(options: OpenDbOptions = {}): Promise<Db> {
+  const rawPoolMax = process.env.TSP_DB_POOL_MAX ?? '10';
+  const poolMax = options.poolMax ?? (/^[1-9]\d*$/.test(rawPoolMax) ? Number(rawPoolMax) : NaN);
+  if (!Number.isSafeInteger(poolMax) || poolMax < 1) {
+    throw new Error('TSP_DB_POOL_MAX must be a positive integer');
+  }
   const statementTimeoutMs = options.statementTimeoutMs ?? Number(process.env.TSP_DB_STATEMENT_TIMEOUT_MS ?? 30_000);
   if (!Number.isSafeInteger(statementTimeoutMs) || statementTimeoutMs < 0 || statementTimeoutMs > 2_147_483_647) {
     throw new Error('TSP_DB_STATEMENT_TIMEOUT_MS must be an integer from 0 to 2147483647');
   }
   const pool = new Pool({
     connectionString: options.databaseUrl ?? process.env.TSP_DATABASE_URL ?? DEFAULT_DATABASE_URL,
+    max: poolMax,
     connectionTimeoutMillis: 3_000,
     // Keep timestamp wire strings stable under database-level zone/DateStyle settings.
     options: '-c timezone=UTC -c DateStyle=ISO,MDY',

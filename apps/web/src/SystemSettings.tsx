@@ -1,11 +1,9 @@
 import { useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { getSystemSettings, updateSystemSettings, type SystemSettings as Settings } from './adminApi';
-import { fetchCliReleaseManifest } from './CliInstaller';
+import { CLI_TARGETS, useCliReleaseManifest } from './CliInstaller';
 import { SkillError } from './SkillShared';
 import { t, formatDateTime } from './i18n';
-
-const TARGETS = [['win32', 'Windows'], ['darwin', 'macOS'], ['linux', 'Linux']] as const;
 
 export function SystemSettings() {
   const [saved, setSaved] = useState(false);
@@ -53,13 +51,14 @@ export function SettingsForm({ settings, onSaved, onChanged }: { settings: Setti
 }
 
 export function CliReleaseStatus() {
-  const manifest = useQuery({ queryKey: ['cli-release'], queryFn: fetchCliReleaseManifest, retry: false, staleTime: 60_000 });
+  const manifest = useCliReleaseManifest();
   return <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
     <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-base font-bold text-slate-900">{t('CLI 安装包')}</h2><p className="mt-2 text-sm leading-6 text-slate-500">{t('检查平台实际提供的安装包。发布文件由部署流程管理，刷新后生效。')}</p></div><button type="button" className="ui-button ui-button-secondary ui-button-compact" disabled={manifest.isFetching} onClick={() => void manifest.refetch()}>{t('刷新')}</button></div>
     <div className="mt-4"><SkillError error={manifest.error} /></div>
-    {manifest.isPending && <p role="status" className="text-sm text-slate-500">{t('正在检查平台发布版本…')}</p>}
-    {manifest.data && <><p className="mb-3 text-xs text-slate-500">{t('版本 {version} · 运行时 Node.js {runtime}', { version: manifest.data.version, runtime: manifest.data.node_version })}</p>
-      <div className="grid gap-3 sm:grid-cols-3">{TARGETS.map(([platform, label]) => <div key={platform} className="rounded-xl border border-slate-200 p-4"><h3 className="text-sm font-semibold text-slate-800">{label}</h3><ul className="mt-3 space-y-2">{(['x64', 'arm64'] as const).map(arch => {
+    {manifest.isPaused ? <p role="status" className="ui-help">{t('已离线，恢复连接后请重试。')}</p>
+      : manifest.isPending && <p role="status" className="text-sm text-slate-500">{t('正在检查平台发布版本…')}</p>}
+    {manifest.isSuccess && !manifest.isPaused && <><p className="mb-3 text-xs text-slate-500">{t('版本 {version} · 运行时 Node.js {runtime}', { version: manifest.data.version, runtime: manifest.data.node_version })}</p>
+      <div className="grid gap-3 sm:grid-cols-3">{CLI_TARGETS.map(([platform, label]) => <div key={platform} className="rounded-xl border border-slate-200 p-4"><h3 className="text-sm font-semibold text-slate-800">{label}</h3><ul className="mt-3 space-y-2">{(['x64', 'arm64'] as const).map(arch => {
         const artifact = manifest.data.artifacts.find(item => item.platform === platform && item.arch === arch);
         return <li key={arch} className="flex flex-wrap items-center justify-between gap-2 text-xs"><span className="text-slate-500">{arch}</span><span className={artifact ? 'text-emerald-700' : 'text-amber-700'}>{t(artifact ? '已发布' : '未发布')}</span></li>;
       })}</ul></div>)}</div>

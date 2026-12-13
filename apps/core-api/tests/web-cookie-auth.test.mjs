@@ -123,3 +123,23 @@ test('native CSP reports bypass session CSRF but authenticated browser routes re
  const userList=await app.inject({method:'GET',url:'/users',headers:headers({cookie:cookies(logged)})});assert.equal(userList.statusCode,200);
  const approval=await app.inject({method:'POST',url:'/auth/device/approve',headers:headers({cookie:cookies(logged),'x-csrf-token':logged.json().data.csrf_token}),payload:{user_code:'ABCD-EFGH',decision:'approve'}});assert.equal(approval.statusCode,400);assert.notEqual(approval.json().error.code,'unauthorized');
 });
+
+test('a tab can require its known identity but the expected user never authenticates a request', async () => {
+  await fixture();
+  const logged = await login();
+  const cookie = cookies(logged);
+  const expected = { 'x-tsp-expected-user': publicCode(99201) };
+  const read = extra => app.inject({ method: 'GET', url: '/auth/whoami', headers: headers(extra) });
+  assert.equal((await read({ cookie, ...expected })).statusCode, 200);
+  const stale = await read({ cookie, 'x-tsp-expected-user': publicCode(99202) });
+  assert.equal(stale.statusCode, 409);
+  assert.equal(stale.json().error.code, 'web_session_changed');
+  assert.equal(stale.body.includes('web.user'), false);
+  assert.equal((await read(expected)).statusCode, 401);
+  assert.equal((await read({ cookie })).statusCode, 200);
+  const write = await app.inject({ method: 'POST', url: '/auth/web/logout', headers: headers({
+    cookie, 'x-csrf-token': logged.json().data.csrf_token, 'x-tsp-expected-user': publicCode(99202),
+  }), payload: {} });
+  assert.equal(write.statusCode, 409);
+  assert.equal((await read({ cookie })).statusCode, 200);
+});

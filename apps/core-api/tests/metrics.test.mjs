@@ -51,9 +51,76 @@ test('metrics is bearer-admin protected and reports HTTP templates, latency and 
   assert.match(body, /tsp_db_pool_connections\{state="idle"\}/);
   assert.match(body, /tsp_db_pool_connections\{state="active"\}/);
   assert.match(body, /tsp_db_pool_connections\{state="waiting"\}/);
+  assert.match(body, new RegExp(`^tsp_db_pool_max_connections ${f.db.$client.options.max}$`, 'm'));
   for (const secret of ['private-code', 'private-query', 'missing-private-path', 'metrics-admin-secret']) assert.ok(!body.includes(secret));
   await f.app.close();
   assert.equal(f.db.$client.listenerCount('tsp:slow-query'), f.observerCount, 'closing the server removes its DB observer');
+});
+
+test('pool metrics read a saturated pool without acquiring a connection and reflect release', async () => {
+  const db = await openDb({ databaseUrl: process.env.TSP_TEST_DATABASE_URL, migrate: false, poolMax: 1 });
+  const app = Fastify({ logger: false });
+  try {
+    const registry = registerMetrics(app, db);
+    const pool = db.$client;
+    const occupancy = async () => {
+      const { values } = await registry.getSingleMetric('tsp_db_pool_connections').get();
+      return Object.fromEntries(values.map(({ labels, value }) => [labels.state, value]));
+    };
+    const held = await pool.connect();
+    const queued = pool.connect();
+    try {
+      assert.deepEqual(await occupancy(), { total: 1, idle: 0, active: 1, waiting: 1 });
+      assert.match(await registry.getSingleMetricAsString('tsp_db_pool_max_connections'), /^tsp_db_pool_max_connections 1$/m);
+      assert.equal(pool.waitingCount, 1);
+    } finally {
+      held.release();
+      (await queued).release();
+    }
+    assert.deepEqual(await occupancy(), { total: 1, idle: 1, active: 0, waiting: 0 });
+  } finally {
+    await app.close();
+    await closeDb(db);
+  }
+});
+
+test('injected databases without pool statistics do not report fictitious capacity', async () => {
+  for (const db of [{}, { $client: { query() { assert.fail('unexpected query'); } } }]) {
+    const app = Fastify({ logger: false });
+    try {
+      const registry = registerMetrics(app, db);
+      assert.equal(registry.getSingleMetric('tsp_db_pool_max_connections'), undefined);
+      assert.equal(registry.getSingleMetric('tsp_db_pool_connections'), undefined);
+      assert.equal((await app.inject('/metrics')).statusCode, 401);
+    } finally { await app.close(); }
+  }
+});
+
+test('pool max defaults to 10, accepts an explicit override and rejects invalid limits before connecting', async () => {
+  const original = process.env.TSP_DB_POOL_MAX;
+  const readLimit = async (poolMax) => {
+    const db = await openDb({ databaseUrl: process.env.TSP_TEST_DATABASE_URL, migrate: false, poolMax });
+    try { return db.$client.options.max; } finally { await closeDb(db); }
+  };
+  try {
+    delete process.env.TSP_DB_POOL_MAX;
+    assert.equal(await readLimit(), 10);
+    process.env.TSP_DB_POOL_MAX = '3';
+    assert.equal(await readLimit(), 3);
+    assert.equal(await readLimit(2), 2);
+    for (const value of ['', '0', '-1', '+2', '01', ' 2', '2.0', '2e1', '0x10', '9007199254740992', 'secret']) {
+      process.env.TSP_DB_POOL_MAX = value;
+      await assert.rejects(readLimit(), { message: 'TSP_DB_POOL_MAX must be a positive integer' });
+    }
+    assert.equal(await readLimit(2), 2);
+    delete process.env.TSP_DB_POOL_MAX;
+    for (const value of [0, -1, 1.2, Infinity, NaN, '3', Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(readLimit(value), { message: 'TSP_DB_POOL_MAX must be a positive integer' });
+    }
+  } finally {
+    if (original === undefined) delete process.env.TSP_DB_POOL_MAX;
+    else process.env.TSP_DB_POOL_MAX = original;
+  }
 });
 
 test('business gauges count bounded task and agent states and derive generation success ratio', async () => {

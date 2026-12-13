@@ -51,6 +51,59 @@ export const AcceptanceCriterionSchema = z.object({
 });
 export type AcceptanceCriterion = z.infer<typeof AcceptanceCriterionSchema>;
 
+export const MCP_REQUEST_MAX_BYTES = 128 * 1024;
+
+// Task HTTP requests are limited to 1 MiB. Keep reads and handovers of existing contracts unchanged.
+// Even the shortest valid { id, text } occupies more than 20 bytes in a JSON array.
+export const TASK_ACCEPTANCE_MAX_BYTES = 1024 * 1024;
+const maxCriteria = 50_000;
+const sizeMessage = '验收项或编号列表不能超过 1 MiB。';
+const criterionValue = z.string().trim().min(1, '验收标准的编号和内容不能为空。').max(TASK_ACCEPTANCE_MAX_BYTES, sizeMessage);
+const writableCriterion = AcceptanceCriterionSchema.extend({ id: criterionValue, text: criterionValue });
+
+function boundedTaskList<T extends z.ZodType>(items: z.ZodArray<T>) {
+  return z.preprocess((input: z.input<typeof items>, context) => {
+    // Avoid building an error per item for very large malformed arrays.
+    if (Array.isArray(input) && input.length > maxCriteria) {
+      context.addIssue({ code: 'custom', message: '验收项或编号不能超过 50000 个。' });
+      return z.NEVER;
+    }
+    return input;
+  }, items.max(maxCriteria).refine(values => new TextEncoder().encode(JSON.stringify(values)).length <= TASK_ACCEPTANCE_MAX_BYTES, sizeMessage)).nonoptional();
+}
+
+function taskCriteria(strict: boolean) {
+  return boundedTaskList(z.array(strict ? writableCriterion.strict() : writableCriterion)
+    .min(1, '请至少填写一条验收标准。')
+    .superRefine((items, context) => {
+      const ids = new Set<string>();
+      for (const [index, { id }] of items.entries()) {
+        if (ids.has(id)) {
+          context.addIssue({ code: 'custom', path: [index, 'id'], message: '验收标准编号不能重复。', params: { duplicate_id: id } });
+          return;
+        }
+        ids.add(id);
+      }
+    }));
+}
+
+export const TaskAcceptanceSchema = taskCriteria(false);
+export const StrictTaskAcceptanceSchema = taskCriteria(true);
+export const TaskAcceptanceRefsSchema = boundedTaskList(z.array(criterionValue));
+export const RequiredTaskAcceptanceRefsSchema = boundedTaskList(z.array(criterionValue).min(1));
+
+export function parseTaskAcceptance(input: unknown) {
+  const result = TaskAcceptanceSchema.safeParse(input);
+  if (result.success) return result;
+  const issue = result.error.issues[0];
+  return {
+    success: false as const,
+    code: Array.isArray(input) && !input.length ? 'acceptance_required' : 'acceptance_invalid',
+    message: !issue || issue.code === 'invalid_type' ? '每条验收标准都要包含编号和内容。' : issue.message,
+    details: issue?.code === 'custom' ? issue.params : undefined,
+  };
+}
+
 /**
  * 任务契约（docs/02/11）：不是一句自然语言指令。
  * 任何来源的任务都必须有验收标准（架构不变量 2）。
@@ -186,6 +239,15 @@ export const DefectSchema = z.object({
   evidence: z.array(DefectEvidenceSchema).default([]),
   related_requirement_code: PublicCodeSchema.nullish(),
   status: DefectStatusSchema,
+  round_code: PublicCodeSchema.nullish(),
+  fix_tasks: z.array(z.object({
+    task_code: PublicCodeSchema,
+    title: z.string(),
+    status: TaskStatusSchema,
+    current_round: z.boolean().optional(),
+    assignee_principal_code: PublicCodeSchema.nullable(),
+    created_at: z.string(),
+  })).optional(),
   fix_task_code: PublicCodeSchema.optional(),
   verification_evidence_code: PublicCodeSchema.optional(),
 });

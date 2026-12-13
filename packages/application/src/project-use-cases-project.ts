@@ -1,22 +1,20 @@
 import { lockAggregate } from './aggregate-lock.js';
-import { and, asc, eq, inArray, max, or } from 'drizzle-orm';
+import { and, asc, eq, inArray, max, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import type { Db } from '@team-synergy/persistence';
 import { schema } from '@team-synergy/persistence';
 import { DomainError, assertAuditedChange, toAuditEvent } from '@team-synergy/domain';
 import type { ArtifactKind, MemberRole, ProjectMemberPolicy } from '@team-synergy/contracts';
 import { fail, insertAudit, now } from './task-service.js';
-import { createPublicCode, findProjectByCode, findTeamByCode, findUserByCode } from './public-code.js';
+import { codeCondition, createPublicCode, findProjectByCode, findTeamByCode, findUserByCode } from './public-code.js';
 import { ensureProjectSystemFolders } from './project-document-folders.js';
-import { assertProjectAccess, effectiveProjectMember, isProjectManager, projectCapabilities, resolveProjectAccess, resolveTeamRole } from './project-access.js';
-import { createMemberUseCases } from './member-use-cases.js';
+import { assertProjectAccess, effectiveProjectMember, isProjectManager, projectCapabilities, resolveTeamRole } from './project-access.js';
+import { accessibleProjects, membershipAccess, projectRosterIds } from './project-membership.js';
 import { enqueueProjectDocumentMemory } from './project-document-memory.js';
 import { assertNoProjectArchiveRuns } from './project-archive.js';
 
-async function usersByIds(db: Db, ids: bigint[]) {
-  if (ids.length === 0) return new Map<bigint, typeof schema.users.$inferSelect>();
-  const rows = await db.select().from(schema.users).where(inArray(schema.users.id, ids));
-  return new Map(rows.map((row) => [row.id, row]));
-}
+const owner = alias(schema.users, 'project_owner');
+const creator = alias(schema.users, 'project_creator');
 
 function normalizeRepositoryRemote(value: string): string {
   const remote = value.trim().replace(/\/+$/, '');
@@ -39,6 +37,30 @@ function normalizeRepositoryRemote(value: string): string {
   return remote;
 }
 
+function repositorySummary(row: typeof schema.projectRepositories.$inferSelect, projectCode: string, canManage: boolean) {
+  return {
+    repository_code: row.code, project_code: projectCode, name: row.name, purpose: row.purpose,
+    remote_url: row.remote_url, default_branch: row.default_branch, status: row.status, can_manage: canManage,
+    created_at: row.created_at, updated_at: row.updated_at,
+  };
+}
+
+async function lockRepositoryProject(tx: Pick<Db, 'execute' | 'select'>, project: { id: bigint; team_id: bigint }, principalId: bigint) {
+  await lockAggregate(tx, 'project', project.id);
+  await tx.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, principalId)).for('share');
+  await tx.select({ id: schema.teams.id }).from(schema.teams).where(eq(schema.teams.id, project.team_id)).for('share');
+  const [current] = await tx.select({ code: schema.projects.code, current_snapshot: schema.projects.current_snapshot })
+    .from(schema.projects).where(and(eq(schema.projects.id, project.id), eq(schema.projects.team_id, project.team_id))).for('update');
+  if (!current) throw new DomainError('project_not_found', '项目不存在');
+  return current;
+}
+
+async function assertRepositoryRemoteAvailable(tx: Pick<Db, 'select'>, projectId: bigint, remoteUrl: string) {
+  const [duplicate] = await tx.select({ code: schema.projectRepositories.code }).from(schema.projectRepositories)
+    .where(and(eq(schema.projectRepositories.project_id, projectId), eq(schema.projectRepositories.remote_url, remoteUrl))).limit(1);
+  if (duplicate) throw new DomainError('repository_remote_duplicate', '当前项目已经配置该代码仓库地址', { repository_code: duplicate.code });
+}
+
 export function createProjectUseCasesProject(db: Db) {
   async function createProject(cmd: { teamCode: string; name: string; description?: string; principalCode: string; memberPolicy?: ProjectMemberPolicy }) {
     try {
@@ -53,7 +75,7 @@ export function createProjectUseCasesProject(db: Db) {
       if (creator.pending_deletion) throw new DomainError('account_closing', '注销交接期间不能创建项目');
       const teamRole = await resolveTeamRole(db, team.id, creator.id);
       if (!isProjectManager(teamRole ?? undefined)) {
-        return fail(new DomainError('project_create_forbidden', '只有团队 Owner 可以在该团队下创建项目', {
+        return fail(new DomainError('project_create_forbidden', '只有团队负责人或管理员可以在此团队中创建项目', {
           team_code: team.code,
           principal_code: creator.code,
         }));
@@ -124,41 +146,42 @@ export function createProjectUseCasesProject(db: Db) {
     }
   }
 
-  async function projectView(project: typeof schema.projects.$inferSelect, principal: typeof schema.users.$inferSelect) {
-    const access = await resolveProjectAccess(db, project.id, principal.id);
-    if (!access) return null;
-    const [team] = await db.select().from(schema.teams).where(eq(schema.teams.id, project.team_id)).limit(1);
-    const userMap = await usersByIds(db, [project.owner_principal_id, project.created_by].filter((id): id is bigint => id !== null));
-    const roster = await createMemberUseCases(db).listMembers(project.code, principal.code);
-    return {
-      project_code: project.code, team_code: team?.code ?? '', team_name: team?.name ?? '',
-      name: project.name, description: project.description, status: project.status,
-      created_at: project.created_at, current_snapshot: project.current_snapshot,
-      role: access.role, effective_role: access.role, access_source: access.source,
-      is_external: access.isExternal, member_policy: project.member_policy,
-      capabilities: { ...projectCapabilities(access.role), ...(project.status === 'archived' ? { write: false, manage: false, manage_policy: false } : {}) }, members_count: roster.length,
-      owner_code: project.owner_principal_id ? userMap.get(project.owner_principal_id)?.code ?? null : null,
-      created_by_code: project.created_by ? userMap.get(project.created_by)?.code ?? null : null,
-      ownership_pending: project.owner_principal_id === null,
-    };
+  async function projectViews(principalCode: string, filter: { projectCode?: string; teamCode?: string }) {
+    const { projects, teams, projectOrders, users } = schema;
+    const identity = codeCondition(users, principalCode);
+    const team = filter.teamCode ? codeCondition(teams, filter.teamCode) : undefined;
+    const project = filter.projectCode !== undefined ? codeCondition(projects, filter.projectCode) : eq(projects.status, 'active');
+    if (!identity || !project || (filter.teamCode && !team)) return [];
+    const visible = accessibleProjects(db, identity);
+    const rows = await db.select({
+      project: projects, team_code: teams.code, team_name: teams.name,
+      actorId: visible.actorId, teamMemberId: visible.teamMemberId, explicitRole: visible.explicitRole,
+      owner_code: owner.code, created_by_code: creator.code,
+      members_count: sql<number>`(select count(*)::int from (${projectRosterIds}) roster
+        join ${users} u on u.id = roster.principal_id where u.status = 'active' and u.deleted_at is null)`,
+    }).from(projects)
+      .innerJoin(visible, eq(visible.projectId, projects.id))
+      .innerJoin(teams, eq(teams.id, projects.team_id))
+      .leftJoin(owner, eq(owner.id, projects.owner_principal_id))
+      .leftJoin(creator, eq(creator.id, projects.created_by))
+      .leftJoin(projectOrders, and(eq(projectOrders.project_id, projects.id), eq(projectOrders.principal_id, visible.actorId)))
+      .where(and(project, team))
+      .orderBy(asc(projectOrders.sort_order), asc(projects.created_at), asc(projects.code));
+    return rows.map(({ project: p, actorId, teamMemberId, explicitRole, ...fields }) => {
+      const access = membershipAccess({ actorId, ownerId: p.owner_principal_id, policy: p.member_policy, explicitRole, teamMemberId });
+      return {
+        ...fields, project_code: p.code, name: p.name, description: p.description, status: p.status,
+        created_at: p.created_at, current_snapshot: p.current_snapshot,
+        role: access.role, effective_role: access.role, access_source: access.source,
+        is_external: access.isExternal, member_policy: p.member_policy,
+        capabilities: { ...projectCapabilities(access.role), ...(p.status === 'archived' ? { write: false, manage: false, manage_policy: false } : {}) },
+        ownership_pending: p.owner_principal_id === null,
+      };
+    });
   }
 
-  async function listProjects(principalCode: string, teamCode?: string) {
-    const principal = await findUserByCode(db, principalCode);
-    if (!principal || principal.status !== 'active') return [];
-    const team = teamCode ? await findTeamByCode(db, teamCode) : undefined;
-    if (teamCode && !team) return [];
-    const teamIds = (await db.select({ id: schema.teamMembers.team_id }).from(schema.teamMembers).where(eq(schema.teamMembers.principal_id, principal.id))).map(row => row.id);
-    const explicitIds = (await db.select({ id: schema.members.project_id }).from(schema.members).where(eq(schema.members.principal_id, principal.id))).map(row => row.id);
-    const rows = await db.select().from(schema.projects).where(and(
-      eq(schema.projects.status, 'active'),
-      team ? eq(schema.projects.team_id, team.id) : undefined,
-      or(eq(schema.projects.owner_principal_id, principal.id), teamIds.length ? inArray(schema.projects.team_id, teamIds) : undefined, explicitIds.length ? inArray(schema.projects.id, explicitIds) : undefined),
-    )).orderBy(asc(schema.projects.created_at), asc(schema.projects.code));
-    const orders = new Map((await db.select().from(schema.projectOrders).where(eq(schema.projectOrders.principal_id, principal.id))).map(row => [row.project_id, row.sort_order]));
-    rows.sort((a,b) => (orders.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (orders.get(b.id) ?? Number.MAX_SAFE_INTEGER));
-    const views = await Promise.all(rows.map(row => projectView(row, principal)));
-    return views.filter((row): row is NonNullable<typeof row> => row !== null);
+  function listProjects(principalCode: string, teamCode?: string) {
+    return projectViews(principalCode, { teamCode });
   }
 
   async function reorderProjects(cmd: { teamCode: string; projectCodes: string[]; principalCode: string }) {
@@ -192,7 +215,7 @@ export function createProjectUseCasesProject(db: Db) {
       }
       const membership = await effectiveProjectMember(db, project.id, principal.id);
       if (!membership || !isProjectManager(membership.role)) {
-        return fail(new DomainError('project_forbidden', '只有项目 Owner 可以修改项目基本信息', {
+        return fail(new DomainError('project_forbidden', '只有项目负责人或管理员可以修改项目基本信息', {
           project_code: project.code,
           principal_code: principal.code,
         }));
@@ -262,7 +285,7 @@ export function createProjectUseCasesProject(db: Db) {
         db.select().from(schema.teams).where(eq(schema.teams.id, project.team_id)).limit(1).then((rows) => rows[0]),
       ]);
       if (!membership || membership.role !== 'owner') {
-        return fail(new DomainError('project_forbidden', '只有项目 Owner 可以归档项目', {
+        return fail(new DomainError('project_forbidden', '只有项目负责人可以归档项目', {
           project_code: project.code,
           principal_code: principal.code,
         }));
@@ -313,9 +336,7 @@ export function createProjectUseCasesProject(db: Db) {
   }
 
   async function getProject(projectCode: string, principalCode: string) {
-    const [project, principal] = await Promise.all([findProjectByCode(db, projectCode), findUserByCode(db, principalCode)]);
-    if (!project || !principal || principal.status !== 'active') return fail(new DomainError('project_forbidden', '项目不存在或当前用户无权访问'));
-    const view = await projectView(project, principal);
+    const [view] = await projectViews(principalCode, { projectCode });
     if (!view) return fail(new DomainError('project_forbidden', '项目不存在或当前用户无权访问'));
     return { ok: true as const, data: view };
   }
@@ -465,8 +486,6 @@ export function createProjectUseCasesProject(db: Db) {
     const project = await findProjectByCode(db, projectCode);
     if (!project) return fail(new DomainError('project_not_found', `项目不存在：${projectCode}`));
     const rows = await db.select().from(schema.artifacts).where(eq(schema.artifacts.project_id, project.id));
-    const users = await usersByIds(db, []);
-    void users;
     const taskIds = rows.map((row) => row.task_id).filter((value): value is bigint => value !== null);
     const runIds = rows.map((row) => row.run_id).filter((value): value is bigint => value !== null);
     const [tasks, runs] = await Promise.all([
@@ -552,18 +571,7 @@ export function createProjectUseCasesProject(db: Db) {
       .orderBy(asc(schema.projectRepositories.status), asc(schema.projectRepositories.name), asc(schema.projectRepositories.code));
     return {
       ok: true as const,
-      data: rows.map((row) => ({
-        repository_code: row.code,
-        project_code: project.code,
-        name: row.name,
-        purpose: row.purpose,
-        remote_url: row.remote_url,
-        default_branch: row.default_branch,
-        status: row.status,
-        can_manage: isProjectManager(projectAccess.role) && project.status === 'active',
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-      })),
+      data: rows.map(row => repositorySummary(row, project.code, isProjectManager(projectAccess.role) && project.status === 'active')),
     };
   }
 
@@ -593,25 +601,11 @@ export function createProjectUseCasesProject(db: Db) {
       const remoteUrl = normalizeRepositoryRemote(cmd.remoteUrl);
       const purpose = cmd.purpose?.trim() || null;
       const defaultBranch = cmd.defaultBranch?.trim() || null;
-      const [duplicate] = await db.select({ code: schema.projectRepositories.code })
-        .from(schema.projectRepositories)
-        .where(and(
-          eq(schema.projectRepositories.project_id, project.id),
-          eq(schema.projectRepositories.remote_url, remoteUrl),
-        )).limit(1);
-      if (duplicate) {
-        return fail(new DomainError('repository_remote_duplicate', '当前项目已经配置该代码仓库地址', {
-          repository_code: duplicate.code,
-        }));
-      }
-      const changedAt = now();
       const result = await db.transaction(async (tx) => {
-        await lockAggregate(tx, 'project', project.id);
-        await tx.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, principal.id)).for('share');
-        await tx.select({ id: schema.teams.id }).from(schema.teams).where(eq(schema.teams.id, project.team_id)).for('share');
-        const [current] = await tx.select().from(schema.projects).where(eq(schema.projects.id, project.id)).for('update');
-        if (!current) throw new DomainError('project_not_found', '项目不存在');
+        const current = await lockRepositoryProject(tx, project, principal.id);
         await assertProjectAccess(tx, project.id, principal.id, 'manage');
+        await assertRepositoryRemoteAvailable(tx, project.id, remoteUrl);
+        const changedAt = now();
         const [repository] = await tx.insert(schema.projectRepositories).values({
           code: createPublicCode(),
           project_id: project.id,
@@ -631,22 +625,11 @@ export function createProjectUseCasesProject(db: Db) {
           principal_id: principal.id,
           base_snapshot: current.current_snapshot,
           action: 'project.repository_created',
-          payload: { project_code: project.code, repository_code: repository.code, name, remote_url: remoteUrl },
+          payload: { project_code: current.code, repository_code: repository.code, name, remote_url: remoteUrl },
         };
         assertAuditedChange(audit);
         await insertAudit(tx, toAuditEvent(audit, createPublicCode(), changedAt));
-        return {
-          repository_code: repository.code,
-          project_code: project.code,
-          name: repository.name,
-          purpose: repository.purpose,
-          remote_url: repository.remote_url,
-          default_branch: repository.default_branch,
-          status: repository.status,
-          can_manage: true,
-          created_at: repository.created_at,
-          updated_at: repository.updated_at,
-        };
+        return repositorySummary(repository, current.code, true);
       });
       return { ok: true as const, data: result };
     } catch (error) {
@@ -657,6 +640,7 @@ export function createProjectUseCasesProject(db: Db) {
   async function updateProjectRepository(cmd: {
     repositoryCode: string;
     principalCode: string;
+    expectedUpdatedAt?: string | null;
     name?: string;
     purpose?: string | null;
     remoteUrl?: string;
@@ -665,7 +649,8 @@ export function createProjectUseCasesProject(db: Db) {
   }) {
     try {
       const [repository, principal] = await Promise.all([
-        db.select().from(schema.projectRepositories).where(eq(schema.projectRepositories.code, cmd.repositoryCode)).limit(1).then((rows) => rows[0]),
+        db.select({ id: schema.projectRepositories.id, project_id: schema.projectRepositories.project_id })
+          .from(schema.projectRepositories).where(eq(schema.projectRepositories.code, cmd.repositoryCode)).limit(1).then((rows) => rows[0]),
         findUserByCode(db, cmd.principalCode),
       ]);
       if (!repository || !principal || principal.status !== 'active') {
@@ -679,37 +664,39 @@ export function createProjectUseCasesProject(db: Db) {
         return fail(new DomainError('project_repository_forbidden', '只有项目负责人或管理员可以修改代码仓库'));
       }
       await assertProjectAccess(db, project.id, principal.id, 'manage');
-      const name = cmd.name === undefined ? repository.name : cmd.name.trim();
-      if (!name) return fail(new DomainError('repository_name_required', '代码仓库名称不能为空'));
-      const purpose = cmd.purpose === undefined ? repository.purpose : cmd.purpose?.trim() || null;
-      const remoteUrl = cmd.remoteUrl === undefined ? repository.remote_url : normalizeRepositoryRemote(cmd.remoteUrl);
-      const defaultBranch = cmd.defaultBranch === undefined ? repository.default_branch : cmd.defaultBranch?.trim() || null;
-      const status = cmd.status ?? repository.status;
-      if (remoteUrl !== repository.remote_url) {
-        const [duplicate] = await db.select({ code: schema.projectRepositories.code })
-          .from(schema.projectRepositories)
-          .where(and(
-            eq(schema.projectRepositories.project_id, project.id),
-            eq(schema.projectRepositories.remote_url, remoteUrl),
-          )).limit(1);
-        if (duplicate) return fail(new DomainError('repository_remote_duplicate', '当前项目已经配置该代码仓库地址', { repository_code: duplicate.code }));
-      }
-      const changedAt = now();
-      await db.transaction(async (tx) => {
-        await lockAggregate(tx, 'project', project.id);
-        await tx.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, principal.id)).for('share');
-        await tx.select({ id: schema.teams.id }).from(schema.teams).where(eq(schema.teams.id, project.team_id)).for('share');
-        const [current] = await tx.select().from(schema.projects).where(eq(schema.projects.id, project.id)).for('update');
-        if (!current) throw new DomainError('project_not_found', '项目不存在');
+      const result = await db.transaction(async (tx) => {
+        const current = await lockRepositoryProject(tx, project, principal.id);
+        const [locked] = await tx.select({ updated_at: schema.projectRepositories.updated_at, remote_url: schema.projectRepositories.remote_url })
+          .from(schema.projectRepositories).where(and(
+            eq(schema.projectRepositories.id, repository.id), eq(schema.projectRepositories.project_id, project.id),
+            eq(schema.projectRepositories.code, cmd.repositoryCode),
+          )).for('update');
         await assertProjectAccess(tx, project.id, principal.id, 'manage');
-        await tx.update(schema.projectRepositories).set({
+        if (!locked) throw new DomainError('repository_not_found', '代码仓库不存在');
+        if (cmd.expectedUpdatedAt !== undefined) {
+          if (typeof cmd.expectedUpdatedAt !== 'string' || !cmd.expectedUpdatedAt.trim()) {
+            throw new DomainError('repository_revision_invalid', '仓库版本无效，请刷新仓库列表后重试');
+          }
+          if (cmd.expectedUpdatedAt !== locked.updated_at) {
+            throw new DomainError('repository_revision_conflict', '仓库配置已变化，请刷新仓库列表并核对后再保存');
+          }
+        }
+        const name = cmd.name?.trim();
+        if (name === '') throw new DomainError('repository_name_required', '代码仓库名称不能为空');
+        const remoteUrl = cmd.remoteUrl === undefined ? undefined : normalizeRepositoryRemote(cmd.remoteUrl);
+        if (remoteUrl !== undefined && remoteUrl !== locked.remote_url) await assertRepositoryRemoteAvailable(tx, project.id, remoteUrl);
+        // updated_at doubles as a revision token. Advance it even within one clock tick or after clock skew.
+        const previous = Date.parse(locked.updated_at);
+        const changedAt = Number.isFinite(previous) ? new Date(Math.max(Date.now(), previous + 1)).toISOString() : now();
+        const [updated] = await tx.update(schema.projectRepositories).set({
           name,
-          purpose,
+          purpose: cmd.purpose === undefined ? undefined : cmd.purpose?.trim() || null,
           remote_url: remoteUrl,
-          default_branch: defaultBranch,
-          status,
+          default_branch: cmd.defaultBranch === undefined ? undefined : cmd.defaultBranch?.trim() || null,
+          status: cmd.status,
           updated_at: changedAt,
-        }).where(eq(schema.projectRepositories.id, repository.id));
+        }).where(eq(schema.projectRepositories.id, repository.id)).returning();
+        if (!updated) throw new DomainError('repository_not_found', '代码仓库不存在');
         await tx.update(schema.projects).set({ current_snapshot: current.current_snapshot + 1 }).where(eq(schema.projects.id, project.id));
         const audit = {
           entity_type: 'project_repository',
@@ -717,26 +704,14 @@ export function createProjectUseCasesProject(db: Db) {
           principal_id: principal.id,
           base_snapshot: current.current_snapshot,
           action: 'project.repository_updated',
-          payload: { project_code: project.code, repository_code: repository.code, name, purpose, remote_url: remoteUrl, default_branch: defaultBranch, status },
+          payload: { project_code: current.code, repository_code: updated.code, name: updated.name, purpose: updated.purpose,
+            remote_url: updated.remote_url, default_branch: updated.default_branch, status: updated.status },
         };
         assertAuditedChange(audit);
         await insertAudit(tx, toAuditEvent(audit, createPublicCode(), changedAt));
+        return repositorySummary(updated, current.code, true);
       });
-      return {
-        ok: true as const,
-        data: {
-          repository_code: repository.code,
-          project_code: project.code,
-          name,
-          purpose,
-          remote_url: remoteUrl,
-          default_branch: defaultBranch,
-          status,
-          can_manage: true,
-          created_at: repository.created_at,
-          updated_at: changedAt,
-        },
-      };
+      return { ok: true as const, data: result };
     } catch (error) {
       return fail(error);
     }

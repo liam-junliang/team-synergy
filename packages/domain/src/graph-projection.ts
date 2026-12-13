@@ -43,7 +43,6 @@ export function projectSubgraph(
   const filteredCount = nodes.length - visible.size;
 
   // 第 2 步：在可见子图内 BFS 裁剪
-  const nodeById = new Map(nodes.map((n) => [n.node_id, n]));
   const adjacency = new Map<string, string[]>();
   for (const e of edges) {
     if (!visible.has(e.from) || !visible.has(e.to)) continue; // 隐藏边一并移除
@@ -52,22 +51,19 @@ export function projectSubgraph(
     adjacency.set(e.from, list);
   }
 
-  const reached = new Set<string>();
-  const queue: Array<{ id: string; level: number }> = req.focus_nodes
-    .filter((id) => visible.has(id))
-    .map((id) => ({ id, level: 0 }));
-
-  while (queue.length > 0) {
-    const { id, level } = queue.shift()!;
-    if (reached.has(id)) continue;
-    reached.add(id);
+  const reached = new Set(req.focus_nodes.filter((id) => visible.has(id)));
+  const queue = [...reached].map((id) => ({ id, level: 0 }));
+  // 入队时去重，按追加顺序遍历，每个可见节点最多入队一次。
+  for (const { id, level } of queue) {
     if (level >= req.depth) continue;
     for (const next of adjacency.get(id) ?? []) {
+      if (reached.has(next)) continue;
+      reached.add(next);
       queue.push({ id: next, level: level + 1 });
     }
   }
 
-  const keptNodes = nodes.filter((n) => reached.has(n.node_id) && nodeById.has(n.node_id));
+  const keptNodes = nodes.filter((n) => reached.has(n.node_id));
   const keptEdges = edges.filter((e) => reached.has(e.from) && reached.has(e.to));
 
   return { nodes: keptNodes, edges: keptEdges, filteredCount };

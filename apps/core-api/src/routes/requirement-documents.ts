@@ -62,17 +62,31 @@ export function registerRequirementDocumentRoutes(app: FastifyInstance, db: Db):
     },
   );
 
-  app.get<{ Params: { document_code: string } }>('/requirement-documents/:document_code', async (request) => (
-    await uc.getDocument(request.params.document_code, principalOf(request))
-  ));
+  app.get<{
+    Params: { document_code: string };
+    Querystring: { project?: string; revision?: string | string[]; history?: 'metadata' };
+  }>('/requirement-documents/:document_code', {
+    schema: { querystring: { type: 'object', properties: { history: { type: 'string', enum: ['metadata'] } } } },
+  }, async request => {
+    const { project, revision, history } = request.query;
+    if (revision !== undefined && (typeof revision !== 'string' || !/^[1-9]\d{0,9}$/u.test(revision))) {
+      return { ok: false, error: { code: 'validation_failed', message: '请指定一个正整数版本号。' } };
+    }
+    return uc.getDocument(request.params.document_code, principalOf(request), project,
+      revision === undefined ? undefined : Number(revision), history);
+  });
 
   app.patch<{ Params: { document_code: string }; Body: Record<string, unknown> }>(
     '/requirement-documents/:document_code',
     { bodyLimit: 8 * 1024 * 1024 },
     async (request) => {
       const body = request.body ?? {};
+      if (body.base_revision !== undefined && typeof body.base_revision !== 'number') {
+        return { ok: false, error: { code: 'validation_failed', message: '请提供编辑时的文档版本号。' } };
+      }
       return await uc.reviseDocument({
         documentCode: request.params.document_code,
+        baseRevision: body.base_revision,
         moduleCode: typeof body.module_code === 'string' ? body.module_code : undefined,
         moduleKey: typeof body.module_key === 'string' ? body.module_key : undefined,
         title: String(body.title ?? ''),

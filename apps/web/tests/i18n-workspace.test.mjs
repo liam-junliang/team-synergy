@@ -1,19 +1,31 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 let i18n;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   i18n = await vite.ssrLoadModule('/src/i18n.ts');
 });
 afterEach(() => i18n.setLocale('zh-CN', false));
 after(async () => { await vite?.close(); });
+
+test('parallel page renders isolate languages without opening development listeners', async t => {
+  const second = await createSsrServer();
+  t.after(() => second.close());
+  const other = await second.ssrLoadModule('/src/i18n.ts');
+  await other.setLocale('en-US', false);
+  assert.equal(other.getLocale(), 'en-US');
+  assert.equal(i18n.getLocale(), 'zh-CN');
+  for (const instance of [vite, second]) {
+    assert.equal(instance.httpServer, null);
+    assert.equal(instance.config.server.ws, false, 'SSR-only tests must not bind a shared WebSocket port');
+  }
+});
 
 function render(component, props, entries = []) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
@@ -47,6 +59,40 @@ test('workspace navigation and team labels switch after modules load while user 
   assert.match(html, /用户团队/);
   assert.match(html, /用户项目说明/);
   assert.doesNotMatch(html, /创建团队|团队管理|个团队/);
+});
+
+test('English actions, outcomes and list labels describe their actual controls', async () => {
+  const { AccountWorkbench } = await vite.ssrLoadModule('/src/AccountWorkbench.tsx');
+  const { TEST_RESULT_LABELS } = await vite.ssrLoadModule('/src/testing.ts');
+  await i18n.setLocale('en-US', false);
+  const entries = [[['users'], ['active', 'disabled'].map(status => ({
+    code: status, account: status, display_name: status, status, is_system_admin: false, must_change_password: false,
+  }))], [['devices', 'active'], []]];
+  const html = render(AccountWorkbench, {}, entries);
+  assert.match(html, />Enable<\/button>/);
+  assert.match(html, />Actions<\/th>/);
+  assert.doesNotMatch(html, />Active<\/button>/);
+  assert.equal(i18n.t(TEST_RESULT_LABELS.skipped), 'Skipped');
+  assert.equal(i18n.t('跳过'), 'Skip');
+  assert.equal(i18n.t('创建功能'), 'Create feature');
+  assert.equal(i18n.t('已创建功能'), 'Feature created');
+  assert.equal(i18n.t('已发布'), 'Published');
+  assert.equal(i18n.t('选择图片（可多选）'), 'Choose images');
+  assert.equal(i18n.t('要求修改'), 'Request changes');
+  assert.equal(i18n.t('需要修改'), 'Needs changes');
+});
+
+test('version history localizes only system-generated summaries on the initial revision', async () => {
+  const { DocumentVersionHistory } = await vite.ssrLoadModule('/src/DocumentVersionHistory.tsx');
+  const document = { current_revision: 2, revisions: [2, 1].map(revision => ({
+    revision, revision_code: 'R' + revision, change_summary: '初始版本', created_at: '2026-12-01',
+  })) };
+  await i18n.setLocale('en-US', false);
+  const history = render(DocumentVersionHistory, { document, viewRevision: null, onSelect() {}, onClose() {} });
+  assert.equal((history.match(/Initial version/g) ?? []).length, 1);
+  assert.equal((history.match(/初始版本/g) ?? []).length, 1);
+  assert.equal(i18n.formatRevisionSummary({ revision: 1, change_summary: '需求' }), '需求');
+  assert.equal(i18n.formatRevisionSummary({ revision: 2, change_summary: '初始原型' }), '初始原型');
 });
 
 test('project home translates system sections without changing documents, people, or repositories', async () => {

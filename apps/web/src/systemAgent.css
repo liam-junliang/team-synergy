@@ -1,8 +1,11 @@
-.system-agent-launcher { position: fixed; right: 24px; bottom: 24px; z-index: 44; display: flex; align-items: center; gap: 10px; border: 1px solid #334155; border-radius: 999px; padding: 11px 18px; background: #0f172a; color: #fff; box-shadow: 0 8px 28px #0f172a30; font-size: 13px; font-weight: 600; }
+.system-agent-launcher { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 36px; min-width: 36px; padding: 4px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: white; font-size: 12px; font-weight: 500; }
+.system-agent-launcher .system-agent-spark { background: transparent; width: 24px; height: 24px; }
+.system-agent-label { display: none; white-space: nowrap; }
+@media (40rem <= width < 80rem), (width >= 100rem) { .system-agent-label { display: inline; } .system-agent-launcher { padding-right: 10px; } }
 .system-agent-launcher:hover { background: #164e63; border-color: #0891b2; }
 .system-agent-spark { display: grid; flex-shrink: 0; place-items: center; width: 28px; height: 28px; border-radius: 9px; color: #67e8f9; background: #164e63; font-size: 22px; }
 .system-agent-count { border-radius: 12px; padding: 0 7px; background: #a5f3fc; color: #164e63; }
-.system-agent-overlay { position: fixed; inset: 0; z-index: 65; display: flex; justify-content: flex-end; background: #0f172a33; }
+.system-agent-overlay { display: flex; justify-content: flex-end; background: #0f172a33; }
 .system-agent-panel { display: flex; flex-direction: column; width: min(620px, 100%); height: 100%; background: #f8fafc; border-left: 1px solid #cbd5e1; box-shadow: -8px 0 40px #0f172a15; outline: none; color: #334155; font-size: 13px; }
 .system-agent-panel-wide { width: min(1100px, 100%); }
 .system-agent-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 22px; border-bottom: 1px solid #e2e8f0; background: #fff; }
@@ -83,4 +86,4 @@
 .system-agent-annotation details { margin-top: 5px; }
 .system-agent-annotation textarea { margin-top: 8px; font-family: ui-monospace, monospace; }
 .system-agent-selected-quote { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-@media (max-width: 640px) { .system-agent-launcher { right: 14px; bottom: 14px; padding: 9px 13px; } .system-agent-body { padding: 12px; } .system-agent-composer, .system-agent-job-context, .system-agent-proposal { padding: 13px; } .system-agent-header { padding: 14px; } .system-agent-composer-footer { align-items: stretch; flex-direction: column; } }
+@media (max-width: 640px) { .system-agent-count { position: absolute; right: -4px; top: -4px; padding: 0 4px; font-size: 10px; line-height: 14px; } .system-agent-body { padding: 12px; } .system-agent-composer, .system-agent-job-context, .system-agent-proposal { padding: 13px; } .system-agent-header { padding: 14px; } .system-agent-composer-footer { align-items: stretch; flex-direction: column; } }

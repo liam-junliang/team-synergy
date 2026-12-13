@@ -70,7 +70,9 @@ export function runMemoryReadTurn(db: Db, actor: { principalCode: string; projec
       case 'material': return readCurrentMaterial(scopedDb, actor, action.source, action.offset, action.limit);
       case 'wiki_graph': {
         const { kind: _kind, ...query } = action;
-        const graph = await createProjectWikiGraphUseCases(scopedDb).queryProjectGraph({ ...actor, ...query });
+        // Exclude clues before traversal so release evidence cannot include their edges or descendants.
+        const graph = await createProjectWikiGraphUseCases(scopedDb).queryProjectGraph({ ...actor, ...query },
+          { excludeClues: parsed.data.goal === 'release' });
         const rows: Array<Record<string, unknown>> = [];
         const addNodeRow = (node: (typeof graph.seeds)[number], hop: 0 | 1 | 2, edges: typeof graph.edges) => {
           const source = node.sourceCitation ?? (isPublicCode(node.code) ? node.code : undefined);

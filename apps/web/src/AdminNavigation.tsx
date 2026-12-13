@@ -9,5 +9,5 @@ export const ADMIN_SECTIONS: Array<{ id: AdminSection; label: string }> = [
 ];
 
 export function AdminNavigation({ tab }: { tab?: AdminSection }) {
-  return <>{ADMIN_SECTIONS.map(item => <a key={item.id} href={`/admin/${item.id}`} aria-current={tab === item.id ? 'page' : undefined} className={`shrink-0 border-b-2 px-3 py-2 text-sm font-medium transition ${tab === item.id ? 'border-cyan-400 text-white' : 'border-transparent text-slate-400 hover:text-slate-100'}`}>{t(item.label)}</a>)}</>;
+  return <>{ADMIN_SECTIONS.map(item => <a key={item.id} href={`/admin/${item.id}`} aria-current={tab === item.id ? 'page' : undefined}>{t(item.label)}</a>)}</>;
 }

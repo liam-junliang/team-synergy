@@ -36,6 +36,7 @@ export function DrawioFrame({ source, readOnly = false, title, onSave, onClose }
   useEffect(() => {
     let exportTimer: number | undefined;
     const loadTimer = window.setTimeout(() => {
+      setStatus('');
       setError('draw.io 暂时无法连接。可重试，或关闭后使用图源编辑。');
     }, 15_000);
     const session = createDrawioSession({
@@ -95,12 +96,9 @@ export function DrawioFrame({ source, readOnly = false, title, onSave, onClose }
       className={`diagram-frame${readOnly ? '' : ' diagram-frame-editor'}`}
       sandbox="allow-scripts allow-same-origin allow-downloads" referrerPolicy="no-referrer"
       onError={() => { setStatus(''); setError('draw.io 加载失败，可重试或使用图源编辑。'); }} />
-    {(error || !readOnly) && <div className="diagram-actions">
-      {error && !hasPendingSource && <button type="button" onClick={() => { setError(null); setStatus('正在加载 draw.io…'); setAttempt((value) => value + 1); }}>{t("重新加载")}</button>}
-      {error && hasPendingSource && <button type="button" onClick={() => sessionRef.current?.saveSourceOnly()}>{t("保留图源并关闭")}</button>}
-      {!readOnly && <button type="button" onClick={() => {
-        if (window.confirm(t('关闭编辑器将放弃尚未返回的图表修改，确定关闭吗？'))) callbacks.current.onClose?.();
-      }}>{t("关闭编辑器")}</button>}
+    {error && <div className="diagram-actions">
+      {!hasPendingSource && <button type="button" onClick={() => { setError(null); setStatus('正在加载 draw.io…'); setAttempt((value) => value + 1); }}>{t("重新加载")}</button>}
+      {hasPendingSource && <button type="button" onClick={() => sessionRef.current?.saveSourceOnly()}>{t("保留图源并关闭")}</button>}
     </div>}
   </div>;
 }

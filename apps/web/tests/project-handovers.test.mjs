@@ -1,13 +1,12 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
-before(async () => { vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', server: { middlewareMode: true, hmr: false } }); });
+before(async () => { vite = await createSsrServer(); });
 after(async () => { await vite?.close(); });
 
 const record = (code, status, extra = {}) => ({ handover_code: code, task_code: `TASK-${code}`, task_title: `任务 ${code}`, status,

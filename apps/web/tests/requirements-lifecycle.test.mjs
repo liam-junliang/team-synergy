@@ -42,8 +42,7 @@ test('想法工具栏保持搜索与操作分区稳定，并统一控件高度�
 });
 
 test('需求文档从项目功能模块中选择归属，不再手填模块标识', () => {
-  assert.match(workbench, /listProjectModules/);
-  assert.match(workbench, /queryKey: \['project-modules', activeProjectCode\]/);
+  assert.match(workbench, /projectModulesQuery\(activeProjectCode\)/);
   assert.match(workbench, /<FormSelect[\s\S]*required[\s\S]*value=\{moduleCode\}/);
   assert.match(workbench, /placeholder=\{t\("请选择功能模块"\)\}/);
   assert.match(workbench, /meta: module\.status === 'archived' \? t\("已归档"\)/);
@@ -87,8 +86,8 @@ test('议题保留讨论、备选方案、方案调整和决策，评审明确�
 
 test('议题详情接口按时间倒序返回记录，页面首屏优先展示最新决策', () => {
   const useCases = readFileSync(new URL('../../../packages/application/src/requirement-collaboration-use-cases.ts', import.meta.url), 'utf8');
-  assert.match(useCases, /requirementTopicEntries[\s\S]*orderBy\(desc\(schema\.requirementTopicEntries\.created_at\), desc\(schema\.requirementTopicEntries\.id\)\)/);
-  assert.match(discovery, /detail\.entries\.map\(\(entry\) => <TopicEntryCard/);
+  assert.match(useCases, /requirementTopicEntries: entries[\s\S]*from\(entries\)[\s\S]*orderBy\(desc\(entries\.created_at\), desc\(entries\.id\)\)/);
+  assert.match(discovery, /detail\.entries\.map\(entry => <TopicEntryCard/);
 });
 
 test('议题详情展示来源想法，并区分想法汇聚与直接创建', () => {
@@ -104,8 +103,8 @@ test('议题详情展示来源想法，并区分想法汇聚与直接创建', ()
 });
 
 test('议题记录动作集中在标题栏，关联按钮说明具体对象', () => {
-  const headerStart = discovery.indexOf('<header className="border-b border-slate-200 px-5 py-4">');
-  const timelineStart = discovery.indexOf('讨论与决策时间线', headerStart);
+  const timelineStart = discovery.indexOf('讨论与决策时间线');
+  const headerStart = discovery.lastIndexOf('<header', timelineStart);
   assert.ok(headerStart >= 0 && timelineStart > headerStart);
   let previousActionPosition = headerStart;
   for (const label of ['参与讨论', '备选方案', '形成决策', '方案调整']) {

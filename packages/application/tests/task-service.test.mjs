@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { eq } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import { schema } from '@team-synergy/persistence';
 import { createTaskService } from '../dist/index.js';
 import {
@@ -93,7 +94,7 @@ async function assignAndClaim(svc, ctx, task = ctx.tasks.task301, principal = ct
   return { assigned, claimed };
 }
 
-test('assign：非 Owner 分派被拒绝（assign_forbidden）', async () => {
+test('assign：普通成员不能分派任务，错误说明负责人和管理员都可分派', async () => {
   const ctx = await seededDb();
   const svc = createTaskService(ctx.db);
   const r = await svc.assignTask({
@@ -104,6 +105,7 @@ test('assign：非 Owner 分派被拒绝（assign_forbidden）', async () => {
   });
   assert.equal(r.ok, false);
   assert.equal(r.error.code, 'assign_forbidden');
+  assert.match(r.error.message, /项目负责人或管理员/);
 });
 
 test('assign：被分派人不是成员被拒绝（assignee_not_member）', async () => {
@@ -441,6 +443,11 @@ test('list：--assigned-to 与 --status 过滤', async () => {
   const mine = await svc.listTasks({ assignedTo: ctx.users.wang.code, principalCode: ctx.users.wang.code });
   assert.ok(mine.length >= 2);
   assert.ok(mine.every((task) => task.assignee_principal_code === ctx.users.wang.code));
+  const memberTasks = await svc.listTasks({ principalCode: 'user-chen', assignedTo: 'user-wang' });
+  assert.deepEqual(memberTasks, mine);
+  for (const assignedTo of ['missing', '  ']) {
+    assert.deepEqual(await svc.listTasks({ principalCode: ctx.users.chen.code, assignedTo }), []);
+  }
   const closed = await svc.listTasks({ status: 'closed', principalCode: ctx.users.wang.code });
   assert.deepEqual(closed.map((task) => task.task_code), [ctx.tasks.task303.code]);
   assert.equal(closed[0].created_at, '2026-01-01T00:00:00.000Z');
@@ -533,4 +540,115 @@ test('task graph preserves dependency edges and denies principals outside visibl
   ].sort((a, b) => a.to.localeCompare(b.to)));
   await ctx.db.delete(schema.members).where(eq(schema.members.principal_id, ctx.users.li.id));
   assert.deepEqual(await svc.taskGraph({ principalCode: ctx.users.li.code }), { nodes: [], edges: [] });
+});
+
+test('a task page never combines a count with rows committed after project access was revoked', async () => {
+  const { db, users, project, tasks } = await seededDb();
+  const svc = createTaskService(db);
+  const filter = { principalCode: users.li.code, projectCode: project.code, status: 'draft' };
+  // Only the row query joins defects. The access and count queries have already run.
+  const page = await fixture.overlap(writer => writer.query('lock table defects in access exclusive mode'),
+    () => svc.listTaskPage(filter), async (writer, blocked) => {
+      assert.ok(blocked);
+      await writer.query('delete from members where project_id=$1 and principal_id=$2', [project.id, users.li.id]);
+      await writer.query("update tasks set status='cancelled' where id=$1", [tasks.task305.id]);
+      await writer.query("update tasks set title='Private follow-up' where id=$1", [tasks.task306.id]);
+    });
+  assert.equal(page.total, 4);
+  assert.equal(page.data.length, page.total);
+  assert.equal(page.has_more, false);
+  assert.equal(page.data[0].title, tasks.task306.title);
+  assert.deepEqual((await svc.listTaskPage(filter)).data, []);
+});
+
+test('task rows and terminal timestamps describe one snapshot even across a concurrent close', async () => {
+  const { db, users, project, tasks } = await seededDb();
+  const svc = createTaskService(db);
+  const filter = { principalCode: users.chen.code, projectCode: project.code };
+  const task = tasks.task301;
+  await db.update(schema.tasks).set({ status: 'verified' }).where(eq(schema.tasks.id, task.id));
+  const read = async () => (await svc.listTasks(filter)).find(row => row.task_code === task.code);
+  const before = await fixture.overlap(writer => writer.query('lock table audit_events in access exclusive mode'),
+    read, async (writer, blocked) => {
+      assert.ok(blocked);
+      await writer.query("update tasks set status='closed' where id=$1", [task.id]);
+      await writer.query(`insert into audit_events (entity_type,entity_id,action,principal_id,base_snapshot)
+        values ('task',$1,'task.closed',$2,0)`, [task.id, users.chen.id]);
+    });
+  assert.equal(before.status, 'verified');
+  assert.equal(before.completed_at, null);
+  const after = await read();
+  assert.equal(after.status, 'closed');
+  assert.ok(after.completed_at);
+});
+
+test('task graph edges and nodes share one snapshot', async () => {
+  const { db, users, project, tasks } = await seededDb();
+  const svc = createTaskService(db);
+  const graph = () => svc.taskGraph({ principalCode: users.chen.code, projectCode: project.code });
+  const before = await fixture.overlap(writer => writer.query('lock table task_dependencies in access exclusive mode'),
+    graph, async (writer, blocked) => {
+      assert.ok(blocked);
+      await writer.query("update tasks set title='No dependencies' where id=$1", [tasks.task305.id]);
+      await writer.query('delete from task_dependencies where task_id=$1', [tasks.task305.id]);
+    });
+  assert.equal(before.nodes.find(node => node.task_code === tasks.task305.code).title, tasks.task305.title);
+  assert.equal(before.edges.length, 2);
+  const after = await graph();
+  assert.equal(after.edges.length, 0);
+  assert.equal(after.nodes.find(node => node.task_code === tasks.task305.code).title, 'No dependencies');
+});
+
+test('task graph keeps dependency lookup parameters bounded and both endpoints in scope', async t => {
+  const { db, users, project, feature, tasks } = await seededDb();
+  const parameters = [];
+  const svc = createTaskService(drizzle(db.$client, { schema, logger: { logQuery(sql, values) {
+    if (sql.includes('"task_dependencies"')) parameters.push(values.length);
+  } } }));
+  const graph = () => svc.taskGraph({ principalCode: users.chen.code, projectCode: project.code,
+    status: 'running', assignedTo: users.wang.code });
+  assert.equal((await graph()).nodes.length, 1);
+  const [first] = await db.insert(schema.tasks).values(Array.from({ length: 124 }, (_, index) => ({
+    feature_id: feature.id, title: 'Task ' + index, profile: 'builder', source: 'ad-hoc',
+    status: 'running', base_snapshot: 1, assignee_principal_id: users.wang.id, acceptance: '[]', created_at: '2026-01-01T00:00:00Z',
+  }))).returning();
+  await db.insert(schema.taskDependencies).values([
+    { task_id: first.id, depends_on_task_id: tasks.task304.id },
+    { task_id: first.id, depends_on_task_id: tasks.task303.id },
+  ]);
+  const after = await graph();
+  assert.equal(after.nodes.length, 125);
+  assert.deepEqual(after.edges, [{ from: first.code, to: tasks.task304.code }]);
+  t.diagnostic('Graph edge SQL parameters for 1/125 nodes: ' + parameters.join('/'));
+  assert.equal(parameters.length, 2);
+  assert.equal(parameters[1], parameters[0]);
+});
+
+test('task read snapshots preserve explicit archived history and bounded query counts', async t => {
+  const { db, users, project } = await seededDb();
+  const statements = [];
+  const svc = createTaskService(drizzle(db.$client, { schema, logger: { logQuery: sql => statements.push(sql) } }));
+  const filter = { principalCode: users.chen.code, projectCode: project.code };
+  const active = await svc.listTaskPage({ ...filter, activeProject: true, assignedTo: users.wang.code });
+  assert.equal(active.total, 2);
+  assert.equal(active.data.length, 2);
+  const explicitAssignee = statements.splice(0);
+  await db.update(schema.projects).set({ status: 'archived' }).where(eq(schema.projects.id, project.id));
+  const counts = [];
+  for (const limit of [1, 6]) {
+    assert.equal((await svc.listTaskPage({ ...filter, limit })).data.length, limit);
+    counts.push(statements.splice(0));
+  }
+  assert.equal((await svc.taskGraph(filter)).nodes.length, 6);
+  counts.push(statements.splice(0));
+  t.diagnostic('SQL including transactions, page 1/6 rows and graph: ' + counts.map(row => row.length).join('/'));
+  assert.equal(counts[0].length, counts[1].length);
+  assert.ok(counts[0].length <= 6 && counts[2].length <= 5, 'bounded reads include BEGIN and COMMIT');
+  assert.equal(explicitAssignee.length, counts[0].length, 'an explicit assignee should not load a full second user profile');
+  for (const queries of counts) {
+    assert.match(queries[0], /^begin isolation level repeatable read read only/i);
+    assert.match(queries.at(-1), /^commit/i);
+  }
+  assert.deepEqual(await svc.listTasks({ principalCode: users.chen.code }), []);
+  await assert.rejects(svc.listTaskPage({ ...filter, activeProject: true }), { code: 'project_forbidden' });
 });

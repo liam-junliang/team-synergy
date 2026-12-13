@@ -26,7 +26,12 @@ export const MemoryCaptureInput = z.object({
 }, '议题、需求及其版本必须完整提供或全部省略');
 export type MemoryCaptureInput = z.infer<typeof MemoryCaptureInput>;
 export const PersonalMemoryListQuery = z.object({ projectCode: PublicCodeSchema.optional(),
-  status: z.enum(['active', 'withdrawn', 'all']).optional() }).strict();
+  status: z.enum(['active', 'withdrawn', 'all']).optional(), cursor: PublicCodeSchema.optional(),
+  view: z.literal('summary').optional() }).strict();
+// Keep search text in a request body, never in the list URL.
+export const PersonalMemorySearchInput = PersonalMemoryListQuery.extend({
+  query: z.string().trim().min(1).max(120).refine(value => !value.includes('\0')),
+});
 const memoryReason = z.string().trim().min(1).max(1000).optional();
 export const PersonalMemoryEditInput = z.object({ expectedRevision: z.number().int().positive().safe(),
   text: z.string().trim().min(1).max(4000), reason: memoryReason }).strict();
@@ -45,6 +50,8 @@ export interface PersonalMemoryView {
   applicability: 'account' | 'project';
   projectCode: string;
   projectName?: string;
+  /** The owner retained private history but can no longer see the live project name. */
+  historicalProject?: boolean;
   createdAt: string;
   updatedAt: string;
   lastVerifiedAt?: string;
@@ -54,7 +61,21 @@ export interface PersonalMemoryView {
     operation: 'upsert' | 'delete'; generation: number; cleanupPending: boolean; lastError?: string };
   history: PersonalMemoryRevisionView[];
 }
-export interface PersonalMemoryListView { items: PersonalMemoryView[]; truncated: boolean }
+export type PersonalMemorySummary = Omit<PersonalMemoryView, 'history'>;
+export interface PersonalMemorySummaryListView { items: PersonalMemorySummary[]; truncated: boolean; nextCursor?: string }
+export interface PersonalMemoryListView extends PersonalMemorySummaryListView { items: PersonalMemoryView[] }
+
+// An applicable page is scoped to a reader and project, unlike an origin-filtered management page.
+export const PersonalMemoryApplicableCursor = z.string().regex(/^pm1\.[0-9A-HJKMNP-TV-Z]{20}\.[a-f0-9]{24}$/);
+export const PersonalMemoryApplicableInput = z.object({
+  projectCode: PublicCodeSchema.optional(), source: PublicCodeSchema.optional(), cursor: PersonalMemoryApplicableCursor.optional(),
+}).strict().refine(input => !input.source || !input.cursor);
+export type PersonalMemoryApplicableInput = z.infer<typeof PersonalMemoryApplicableInput>;
+export interface PersonalMemoryApplicablePage extends PersonalMemorySummaryListView {
+  projectCode: string | null;
+  currentSourcesVerified: true;
+  projectSourceReadEnabled?: boolean;
+}
 const MemoryScope = z.enum(['project', 'personal']);
 export const MemoryBriefInput = z.object({ scope: MemoryScope }).strict();
 export const MemorySourcesInput = z.object({

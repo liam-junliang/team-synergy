@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { eq } from 'drizzle-orm';
 import { schema } from '@team-synergy/persistence';
-import { createTaskService, createVerificationUseCases } from '../dist/index.js';
+import { createProjectUseCases, createTaskService, createVerificationUseCases } from '../dist/index.js';
 import { insertFeature, insertTask, seedWorkspaceProject, useTestDb } from './test-db.mjs';
 
 const fixture = useTestDb(import.meta.url);
@@ -51,6 +51,10 @@ test('verification: repeating AC-1 cannot substitute for covering AC-2 or mutate
   const command = { taskCode: ctx.task.code, runCode: ctx.verifierRun.run_code,
     principalCode: ctx.users.verifier.code, baseSnapshot: ctx.submitted.base_snapshot,
     evidence: { type: 'verifier_review', result: 'pass', acceptanceRefs: ['AC-1', 'AC-1'] } };
+  const oversized = await ctx.verification.verifyTask({ ...command, evidence: { ...command.evidence,
+    acceptanceRefs: ['AC-1', 'AC-2', ...Array(50_000).fill('AC-2')] } });
+  assert.equal(oversized.ok, false);
+  assert.equal(oversized.error.code, 'validation_failed');
   const denied = await ctx.verification.verifyTask(command);
   assert.equal(denied.ok, false, JSON.stringify(denied));
   assert.equal(denied.error.code, 'acceptance_coverage_incomplete');
@@ -66,4 +70,32 @@ test('verification: repeating AC-1 cannot substitute for covering AC-2 or mutate
   assert.equal(verified.status, 'verified');
   const [evidence] = await ctx.db.select().from(schema.evidences).where(eq(schema.evidences.type, 'verifier_review'));
   assert.deepEqual(JSON.parse(evidence.acceptance_refs), ['AC-1', 'AC-2']);
+});
+
+test('task writes keep all 101 IDs but reject a collection larger than the task transport budget', async () => {
+  const db = fixture.db;
+  const { project, users } = await seedWorkspaceProject(db, {
+    users: [{ key: 'owner', account: 'owner', displayName: 'Owner', teamRole: 'owner', projectRole: 'owner' }],
+  });
+  const feature = await insertFeature(db, { projectId: project.id, title: 'Acceptance limits' });
+  const tasks = createTaskService(db);
+  const projects = createProjectUseCases(db);
+  const acceptance = Array.from({ length: 101 }, (_, i) => ({ id: i ? 'x'.repeat(101) + i : 'A,B', text: 'Check' }));
+  const command = { principalCode: users.owner.code, featureCode: feature.code, title: 'Review all criteria', profile: 'builder', source: 'ad-hoc', acceptance };
+  const created = success(await projects.createTask(command), 'create');
+  const update = { principalCode: command.principalCode, taskCode: created.task_code, title: 'Review again', baseSnapshot: 0, acceptance };
+  const edited = success(await tasks.updateTaskContract(update), 'edit');
+  assert.deepEqual(edited.acceptance, acceptance);
+  const invalid = [{ id: 'A', text: '项'.repeat(175_000) }, { id: 'B', text: '项'.repeat(175_000) }];
+  for (const result of [
+    await projects.createTask({ ...command, acceptance: invalid }),
+    await tasks.updateTaskContract({ ...update, baseSnapshot: edited.base_snapshot, acceptance: invalid }),
+  ]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'acceptance_invalid');
+  }
+  const rows = await db.select().from(schema.tasks).where(eq(schema.tasks.feature_id, feature.id));
+  assert.equal(rows.length, 1);
+  assert.deepEqual(JSON.parse(rows[0].acceptance), acceptance);
+  assert.equal(rows[0].base_snapshot, edited.base_snapshot);
 });

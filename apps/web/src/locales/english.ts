@@ -1,0 +1,23 @@
+import core from './core.ts';
+import workspace from './workspace.ts';
+import knowledge from './knowledge.ts';
+import execution from './execution.ts';
+import projectSwitcher from './projectSwitcher.ts';
+import permissions from './permissions.ts';
+import testing from './testing.ts';
+import skills from './skills.ts';
+import agentConnection from './agentConnection.ts';
+import agentGuide from './agentGuide.ts';
+import admin from './admin.ts';
+import intake from './intake.ts';
+import documentQuality from './documentQuality.ts';
+import systemAgent from './systemAgent.ts';
+import codeUnderstanding from './codeUnderstanding.ts';
+import memory from './memory.ts';
+import plugins from './plugins.ts';
+import agentCenter from './agentCenter.ts';
+import agentFleet from './agentFleet.ts';
+import agentCollab from './agentCollab.ts';
+import gettingStarted from './gettingStarted.ts';
+
+export default { ...plugins, ...documentQuality, ...workspace, ...knowledge, ...execution, ...projectSwitcher, ...permissions, ...testing, ...skills, ...core, ...agentConnection, ...agentGuide, ...admin, ...intake, ...systemAgent, ...codeUnderstanding, ...memory, ...agentCenter, ...agentFleet, ...agentCollab, ...gettingStarted };

@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createAuthUseCases } from '@team-synergy/application';
 import type { Db } from '@team-synergy/persistence';
 import { Readable } from 'node:stream';
-import { resolveRemoteMcpGrant, type RemoteMcpGrant } from './remote-mcp-authorization.js';
+import { resolveAgentToolGrant, type RemoteMcpGrant } from './remote-mcp-authorization.js';
 import { isSafeMethod, readWebCookies, trustedWebOrigin, verifyWebCsrf, webCookieSecure } from './web-session.js';
 /** In-process only. An HTTP caller cannot set a property on the request prototype. */
 export const connectorReadPrincipal = Symbol('connector-read-principal');
@@ -97,12 +97,20 @@ export function registerAuthMiddleware(app: FastifyInstance, db: Db, connectorRo
     }
     const cookies = readWebCookies(request);
     if (cookies.invalid) return unauthorized(reply);
+    // A tab can pin a read to the account it displays. This hint never establishes identity.
+    const expectedUser = request.headers['x-tsp-expected-user'];
+    if (expectedUser !== undefined && cookies.session === undefined) return unauthorized(reply);
     if (cookies.session !== undefined) {
       if (!isSafeMethod(request.method) && !verifyWebCsrf(request, cookies.session, cookies.csrf)) return reply.code(403).send({ ok: false, error: { code: 'csrf_invalid', message: '会话安全校验失败，请刷新后重试' } });
       // Never select Bearer/legacy as a fallback around a presented Cookie identity.
       if (request.headers.authorization !== undefined || webCookieSecure(request) === null || !/^[a-f0-9]{64}$/.test(cookies.session)) return unauthorized(reply);
       const resolved = await auth.resolveToken(cookies.session);
       if (!resolved.ok) return unauthorized(reply);
+      if (expectedUser !== undefined && expectedUser !== resolved.data.principal_code) {
+        return reply.header('Cache-Control', 'private, no-store').code(409).send({
+          ok: false, error: { code: 'web_session_changed', message: '登录账号已切换，请重新确认当前会话' },
+        });
+      }
       request.principal = resolved.data.principal_code;
       request.authDeviceToken = cookies.session;
       request.authDeviceCode = resolved.data.device_code;
@@ -124,7 +132,7 @@ export function registerAuthMiddleware(app: FastifyInstance, db: Db, connectorRo
           (request.method === 'GET' && /^\/projects\/[^/]+\/agents$/.test(path)) ||
           (request.method === 'POST' && /^\/agents\/(?:[^/]+\/heartbeat|tools\/[^/]+)$/.test(path));
         if (!agentRoute) return unauthorized(reply);
-        const verified = await resolveRemoteMcpGrant(db, match[1], resourceUrl);
+        const verified = await resolveAgentToolGrant(db, match[1], resourceUrl);
         if (!verified?.agentCode || request.headers['x-agent-code'] || request.headers['x-principal-code']) return unauthorized(reply);
         request.agentGrant = verified;
         request.principal = verified.principalCode;

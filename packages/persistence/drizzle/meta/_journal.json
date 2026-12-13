@@ -547,6 +547,27 @@
       "when": 1795047240000,
       "tag": "0078_a2a_agent_network",
       "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "7",
+      "when": 1795047300000,
+      "tag": "0079_task_requirement_documents",
+      "breakpoints": true
+    },
+    {
+      "idx": 79,
+      "version": "7",
+      "when": 1795047360000,
+      "tag": "0080_requirement_revision_titles",
+      "breakpoints": true
+    },
+    {
+      "idx": 80,
+      "version": "7",
+      "when": 1795047420000,
+      "tag": "0081_test_result_defect_lookup",
+      "breakpoints": true
     }
   ]
 }

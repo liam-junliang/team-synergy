@@ -7,9 +7,6 @@ import { buildServer } from '../dist/server.js';
 import {
   closeTestDb,
   insertFeature,
-  insertProjectMilestone,
-  insertProjectModule,
-  insertProjectPhase,
   insertProject,
   insertProjectMember,
   insertTeam,
@@ -416,6 +413,11 @@ test('requirement document and requirement routes return public-code payloads an
   assert.equal(documentDetail.json().ok, true, documentDetail.body);
   assert.deepEqual(documentDetail.json().data.linked_requirements.map((item) => item.requirement_code), [requirementCode]);
   assert.deepEqual(documentDetail.json().data.revisions.map((item) => item.revision), [2, 1]);
+  const mismatched = await app.inject({
+    url: `/requirement-documents/${documentCode}?project=${owner.code}`, headers: { 'x-principal-code': owner.code },
+  });
+  assert.equal(mismatched.json().error?.code, 'requirement_document_not_found');
+  assert.doesNotMatch(mismatched.body, /Password change required/);
 });
 
 test('requirement topic entries accept image attachments and return them in the timeline', async () => {
@@ -446,6 +448,11 @@ test('requirement topic entries accept image attachments and return them in the 
     headers: { 'x-principal-code': owner.code },
   });
   assert.equal(detail.json().ok, true, detail.body);
+  assert.equal(detail.json().data.project_code, project.code);
+  const mismatch = await app.inject({ method: 'GET', url: `/requirement-topics/${topicCode}?project=${owner.code}`,
+    headers: { 'x-principal-code': owner.code } });
+  assert.equal(mismatch.json().error?.code, 'requirement_topic_not_found');
+  assert.doesNotMatch(mismatch.body, /导航栏|image\/png/);
   assert.equal(detail.json().data.entries[0].images[0].mime_type, 'image/png');
   assert.match(detail.json().data.entries[0].images[0].image_code, /^[0-9A-HJKMNP-TV-Z]{20}$/);
   const withdrawal = await app.inject({
@@ -534,7 +541,7 @@ test('handoff routes expose nested folders, API documents, search and immutable 
 });
 
 test('team and project routes create generated codes, enforce ownership, persist personal order, and filter by public codes', async () => {
-  const { app, db, owner, builder, other, team, project } = await createFixture();
+  const { app, db, builder, other, team, project } = await createFixture();
 
   const createdTeam = await app.inject({
     method: 'POST',
@@ -846,7 +853,7 @@ test('team and project routes create generated codes, enforce ownership, persist
 });
 
 test('project structure routes expose modules, phases, milestones, and feature bindings by public code', async () => {
-  const { app, db, owner, builder, project, feature } = await createFixture();
+  const { app, owner, builder, project, feature } = await createFixture();
 
   const moduleCreated = await app.inject({
     method: 'POST',
@@ -1140,6 +1147,66 @@ test('defect routes use feature and task public codes across report, transition,
   assert.equal(list.json().data[0].feature_code, feature.code);
   assert.equal(list.json().data[0].description, 'Route breaks');
   assert.equal(list.json().data[0].fix_tasks[0].task_code, fixTask.json().data.task_code);
+});
+
+test('defect HTTP links historical repairs but only this round can pass retesting or close', async () => {
+  const { app, db, owner, builder, feature } = await createFixture();
+  const post = (url, payload, actor = owner) => app.inject({ method: 'POST', url, headers: { 'x-principal-code': actor.code }, payload });
+  const created = await post('/defects', { feature_code: feature.code, title: 'Missing refund', severity: 'high',
+    action_steps: 'Export statement', expected_result: '15 items', actual_result: '14 items',
+    evidence: [{ kind: 'text', text: 'Last row missing' }] });
+  assert.equal(created.statusCode, 200, created.body);
+  const code = created.json().data.defect_code;
+  const move = (to, params = {}, actor = owner) => post(`/defects/${code}/transition`, { to, ...params }, actor);
+  const detail = async () => {
+    const result = await app.inject({ method: 'GET', url: '/defects', headers: { 'x-principal-code': builder.code } });
+    return result.json().data.find(row => row.defect_code === code);
+  };
+  const create = input => post('/tasks', { title: 'Repair export', feature_code: feature.code, source: 'defect-fix',
+    defect_code: code, profile: 'builder', acceptance: [{ id: 'AC-1', text: 'Export all rows' }], ...input });
+  const repair = async (title, expected_round_code) => {
+    const result = await create({ title, expected_round_code });
+    assert.equal(result.statusCode, 200, result.body);
+    return result.json().data.task_code;
+  };
+  const verify = task => db.update(schema.tasks).set({ status: 'verified' }).where(eq(schema.tasks.code, task));
+  for (const expected_round_code of [false, 1, '', 'abc', {}, [publicCode(88)]]) {
+    for (const invalid of [await move('triaged', { expected_round_code }), await create({ expected_round_code })]) {
+      assert.equal(invalid.statusCode, 422, invalid.body);
+      assert.equal(invalid.json().error.code, 'validation_failed');
+    }
+  }
+  const wrongSource = await create({ source: 'ad-hoc', defect_code: undefined, expected_round_code: null });
+  assert.equal(wrongSource.json().error.code, 'validation_failed');
+  assert.equal((await detail()).round_code, null);
+  assert.equal((await move('triaged', { expected_round_code: null })).statusCode, 200);
+  const first = await repair('First fix', null);
+  assert.equal((await move('fixing', { fix_task_code: first }, builder)).statusCode, 200);
+  await verify(first);
+  assert.equal((await move('retest', {}, builder)).statusCode, 200);
+  assert.equal((await move('triaged')).statusCode, 200);
+  const current = (await detail()).round_code;
+  assert.match(current, /^[A-Z0-9]{20}$/);
+  assert.equal((await move('fixing', { fix_task_code: first })).json().error.code, 'fix_task_required');
+  for (const expected_round_code of [null, publicCode(98)]) {
+    const stale = await create({ expected_round_code });
+    assert.equal(stale.json().error.code, 'defect_transition_invalid');
+  }
+  const second = await repair('Second fix', current);
+  const next = { expected_round_code: current };
+  const rows = await detail();
+  assert.deepEqual(rows.fix_tasks.map(row => [row.task_code, row.current_round]), [[second, true], [first, false]]);
+  assert.equal((await move('fixing', { fix_task_code: second, ...next }, builder)).statusCode, 200);
+  assert.equal((await move('retest')).json().error.code, 'fix_task_not_completed');
+  await verify(second);
+  assert.equal((await move('retest', next, builder)).statusCode, 200);
+  for (const expected_round_code of [null, publicCode(98)]) {
+    const stale = await move('closed', { expected_round_code });
+    assert.equal(stale.json().error.code, 'defect_transition_invalid');
+    assert.equal((await detail()).status, 'retest');
+  }
+  assert.equal((await move('closed', next, builder)).statusCode, 403);
+  assert.equal((await move('closed', next)).statusCode, 200);
 });
 
 test('project-scoped filters do not leak tasks, requirements, defects, or features across projects', async () => {

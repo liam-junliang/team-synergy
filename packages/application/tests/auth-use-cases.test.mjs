@@ -175,3 +175,42 @@ test('revokeDevice accepts a token and makes it unresolvable', async () => {
   assert.equal(resolved.ok, false);
   assert.equal(resolved.error.code, 'auth_token_invalid');
 });
+
+test('one live session lookup resolves the account, device and rotation window together without caching revocation', async () => {
+  const { db, user } = await seededDb();
+  const auth = createAuthUseCases(db);
+  const issued = await auth.bindDevice('bind-secret', 'live-session');
+  assert.equal(issued.ok, true);
+  const { device_token: token, device_code } = issued.data;
+  const previous = 'old-access';
+  const session = eq(schema.deviceSessions.token_hash, hashToken(token));
+  const future = new Date(Date.now() + 60_000).toISOString(), past = new Date(Date.now() - 1_000).toISOString();
+  await db.update(schema.deviceSessions).set({
+    previous_access_token_hash: hashToken(previous), previous_access_expires_at: future, access_expires_at: future,
+  }).where(session);
+  let acquired = 0;
+  const count = () => { acquired++; };
+  db.$client.on('acquire', count);
+  try {
+    for (const credential of [token, previous]) {
+      const resolved = await auth.resolveToken(credential);
+      assert.equal(resolved.data?.principal_code, user.code);
+      assert.equal(resolved.data?.device_code, device_code);
+    }
+  } finally { db.$client.off('acquire', count); }
+  await db.update(schema.deviceSessions).set({ previous_access_expires_at: past }).where(session);
+  assert.equal((await auth.resolveToken(previous)).error?.code, 'auth_token_invalid');
+  assert.equal((await auth.resolveToken(token)).ok, true);
+  await db.update(schema.deviceSessions).set({ access_expires_at: past }).where(session);
+  assert.equal((await auth.resolveToken(token)).error?.code, 'auth_token_invalid');
+  await db.update(schema.deviceSessions).set({ access_expires_at: 'invalid', previous_access_expires_at: null }).where(session);
+  assert.equal((await auth.resolveToken(previous)).error?.code, 'auth_token_invalid');
+  assert.equal((await auth.resolveToken(token)).error?.code, 'auth_token_invalid');
+  await db.update(schema.deviceSessions).set({ access_expires_at: future }).where(session);
+  await db.update(schema.users).set({ status: 'disabled' }).where(eq(schema.users.id, user.id));
+  assert.equal((await auth.resolveToken(token)).error?.code, 'auth_user_disabled');
+  await db.update(schema.users).set({ status: 'active' }).where(eq(schema.users.id, user.id));
+  await db.update(schema.devices).set({ revoked_at: past }).where(eq(schema.devices.code, device_code));
+  assert.equal((await auth.resolveToken(token)).error?.code, 'auth_token_invalid');
+  assert.equal(acquired, 2, 'one database acquisition per active credential');
+});

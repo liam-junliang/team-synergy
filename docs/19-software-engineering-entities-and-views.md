@@ -53,8 +53,10 @@ tsp defect download <defect_code> 1 --out ./report-screenshot.png
 
 - `fixing` 必须关联 `source=defect-fix` 且 `task.defect_id` 精确指向当前 Defect 的修复 Task；只校验同项目不够；
 - 修复 Task 与 Defect 必须属于同一个 Feature；其他来源的 Task 禁止写入 `defect_id`；
-- `fixing → retest` 前至少一个关联修复 Task 必须达到 `verified` 或 `closed`；
-- `retest → closed` 由项目 Owner 或 Admin 确认回归通过。回归失败走 `retest → triaged`，再创建下一轮修复任务。
+- `fixing → retest` 前至少有一个本轮修复任务达到 `verified` 或 `closed`。
+- `retest → closed` 由项目负责人或管理员确认回归通过。回归失败走 `retest → triaged`，再次开始修复需使用本轮创建的任务。历史任务保留供追溯。
+- `list_project_defects` 返回 `round_code` 和每个修复任务的 `current_round`。首轮的 `round_code` 是 `null`，之后由最近一次回归失败的审计事件确定。服务端按审计事件的顺序核验任务所属轮次。
+- 创建修复任务或流转状态时，把刚读到的 `round_code` 原样作为 `expected_round_code` 传入，包括首轮的 `null`。冲突时重新读取，并让操作者核对进展。兼容省略该参数的老客户端，服务端仍会核验修复任务所属轮次。
 - 修复 Task 的验收标准由 triage 时人确认的「期望行为」生成，不是 Agent 自行定义；
 - Defect 增改与状态变更进入审计事件（架构不变量 1）。
 

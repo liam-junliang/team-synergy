@@ -1,11 +1,11 @@
-import { and, asc, count, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
-import { generateToken, hashToken, resolveProjectAccess, resolveSessionToken, visibleProjectIds } from '@team-synergy/application';
+import { and, asc, count, eq, gt, inArray, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
+import { activeProjectScope, generateToken, hashToken, projectRosterIds, resolveProjectAccess, resolveSessionToken } from '@team-synergy/application';
 import {
   AGENT_ONLINE_HEARTBEAT_TTL_MS,
   type CreateRegisteredAgentInput, type DeriveAgentSessionInput, type ProjectSharedAgentCard,
   type RegisteredAgentSummary,
 } from '@team-synergy/contracts';
-import { DomainError } from '@team-synergy/domain';
+import { DomainError, type ListProjectAgents } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
 
@@ -69,6 +69,13 @@ function card(row: CardRow) {
   };
 }
 
+// Keep the fleet badge and actual delivery in sync when a member loses project write access.
+export function allowedInboxTask(allowTaskWrite: boolean, writableProjects: bigint[]) {
+  const { a2aTasks: tasks, a2aThreads: threads } = schema;
+  return and(inArray(tasks.gate_status, ['approved', 'not_required']),
+    or(ne(tasks.task_kind, 'write_delegation'), allowTaskWrite ? or(eq(threads.visibility, 'private'), inArray(threads.project_id, writableProjects)) : undefined));
+}
+
 export async function listOwnedAgents(db: Store, principalCode: string, currentProject?: string, onlyCode?: string): Promise<RegisteredAgentSummary[]> {
   const rows = await db.select({
     ...cardFields, endpoint: agents.endpoint_url, created: agents.created_at,
@@ -83,7 +90,7 @@ export async function listOwnedAgents(db: Store, principalCode: string, currentP
     onlyCode ? eq(agents.code, onlyCode) : undefined)).orderBy(asc(agents.handle_key));
   const owner = rows[0]?.ownerId;
   if (owner === undefined) return [];
-  const visible = await visibleProjectIds(db, owner);
+  const { visible, writable } = await activeProjectScope(db, owner);
   const activeIds = rows.filter(row => !row.revoked_at).map(row => row.id);
   const shared = await db.select({ agentId: bindings.agent_id, code: projects.code }).from(bindings)
     .innerJoin(projects, eq(projects.id, bindings.project_id)).where(and(inArray(bindings.agent_id, activeIds),
@@ -93,15 +100,22 @@ export async function listOwnedAgents(db: Store, principalCode: string, currentP
   const unread = await db.select({ id: tasks.target_agent_id, count: count() }).from(tasks)
     .innerJoin(threads, eq(threads.id, tasks.thread_id)).leftJoin(bindings, and(eq(bindings.agent_id, tasks.target_agent_id),
       eq(bindings.project_id, threads.project_id))).where(and(eq(tasks.unread_by_target, true), inArray(tasks.target_agent_id, activeIds),
-        inArray(tasks.gate_status, ['approved', 'not_required']),
+        allowedInboxTask(true, writable),
         or(and(eq(threads.visibility, 'private'), eq(threads.owner_principal_id, owner)),
           and(eq(threads.visibility, 'public'), inArray(threads.project_id, visible), eq(bindings.enabled, true)))))
     .groupBy(tasks.target_agent_id);
+  const codesByAgent = new Map<bigint, string[]>();
+  for (const binding of shared) {
+    const codes = codesByAgent.get(binding.agentId) ?? [];
+    codes.push(binding.code);
+    codesByAgent.set(binding.agentId, codes);
+  }
+  const unreadByAgent = new Map(unread.map(entry => [entry.id, entry.count]));
   return rows.map(row => {
-    const codes = shared.flatMap(b => b.agentId === row.id ? [b.code] : []);
+    const codes = codesByAgent.get(row.id) ?? [];
     return { ...card(row), endpoint_url: row.endpoint, shared_project_codes: codes,
       shared_in_current_project: currentProject !== undefined && codes.includes(currentProject),
-      bound_grant_count: row.grants, active_session_count: row.sessions, unread_inbox_count: unread.find(entry => entry.id === row.id)?.count ?? 0,
+      bound_grant_count: row.grants, active_session_count: row.sessions, unread_inbox_count: unreadByAgent.get(row.id) ?? 0,
       auth_summary: [row.inbound && 'Bearer', row.grants > 0 && 'MCP', row.sessions > 0 && 'CLI'].filter(Boolean).join(' · '),
       revoked_at: row.revoked_at?.toISOString() ?? null, created_at: row.created.toISOString() };
   });
@@ -130,13 +144,38 @@ export async function agentProjectAccess(db: Store, grant: ProjectViewer, projec
   return { project, role: access.role };
 }
 
-export async function listProjectAgents(db: Store, grant: ProjectViewer, projectCode: string): Promise<ProjectSharedAgentCard[]> {
-  const { project } = await agentProjectAccess(db, grant, projectCode);
-  const rows = await db.select(cardFields).from(bindings).innerJoin(agents, eq(agents.id, bindings.agent_id))
-    .innerJoin(users, eq(users.id, agents.principal_id)).where(and(eq(bindings.project_id, project.id), eq(bindings.enabled, true),
-      activeUser, isNull(agents.revoked_at))).orderBy(asc(agents.handle_key), asc(agents.id));
-  const eligible = await Promise.all(rows.map(async row => await resolveProjectAccess(db, project.id, row.ownerId) ? row : null));
-  return eligible.flatMap(row => row ? [{ ...card(row), agent_card_url: '/api/a2a/agents/' + row.agent_code + '/agent-card.json' }] : []);
+export async function listProjectAgents(db: Db, grant: ProjectViewer, projectCode: string, page?: Pick<ListProjectAgents, 'cursor' | 'limit'>) {
+  return db.transaction(async tx => {
+    const { project } = await agentProjectAccess(tx, grant, projectCode);
+    // Roster eligibility must precede the page boundary. A stale binding alone grants no visibility.
+    const directory = (filter?: SQL) => tx.select({ ...cardFields, handleKey: agents.handle_key }).from(projects)
+      .innerJoin(sql`lateral (${projectRosterIds}) roster`, sql`true`)
+      .innerJoin(users, eq(users.id, sql`roster.principal_id`))
+      .innerJoin(agents, eq(agents.principal_id, users.id))
+      .innerJoin(bindings, and(eq(bindings.project_id, projects.id), eq(bindings.agent_id, agents.id)))
+      .where(and(eq(projects.id, project.id), eq(bindings.enabled, true), activeUser, isNull(agents.revoked_at), filter));
+    const [anchor] = page?.cursor ? await directory(eq(agents.code, page.cursor)) : [];
+    if (page?.cursor && !anchor) throw new DomainError('validation_failed', '项目分身列表的游标已失效，请从第一页重新读取。');
+    const query = directory(anchor ? or(gt(agents.handle_key, anchor.handleKey),
+      and(eq(agents.handle_key, anchor.handleKey), gt(agents.id, anchor.id))) : undefined)
+      .orderBy(asc(agents.handle_key), asc(agents.id));
+    // Apply the default here, so stdio clients need not send a new argument to older services.
+    const limit = page?.limit ?? 50;
+    const rows = await (page ? query.limit(limit + 1) : query);
+    const items: ProjectSharedAgentCard[] = [];
+    let bytes = 128;
+    for (const row of rows) {
+      if (page && items.length >= limit) break;
+      const item = { ...card(row), agent_card_url: '/api/a2a/agents/' + row.agent_code + '/agent-card.json' };
+      if (page) {
+        bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
+        if (items.length && bytes > 120_000) break;
+      }
+      items.push(item);
+    }
+    const hasMore = rows.length > items.length;
+    return { agents: items, has_more: hasMore, next_cursor: hasMore ? items.at(-1)?.agent_code : undefined };
+  }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
 }
 
 export async function deriveAgentSession(db: Db, deviceToken: string, input: DeriveAgentSessionInput) {
@@ -162,40 +201,71 @@ export async function deriveAgentSession(db: Db, deviceToken: string, input: Der
   });
 }
 
-/** Resolve only an inbound agent key or a derived session, never a supplied agent name. */
-export async function resolveAgentCredential(db: Store, token: string): Promise<RemoteMcpGrant | null> {
-  const fields = { agentCode: agents.code, agentProfile: agents.default_profile, principalCode: users.code };
-  let identity;
-  if (/^tsp_agent_session_[a-f0-9]{64}$/.test(token)) {
-    [identity] = await db.select({ ...fields, connectionCode: sessions.code }).from(sessions)
+export type NativeCredential = 'derived' | 'inbound';
+export type InboxProbe = 'idle' | 'inbox_only' | 'pending';
+
+/** Credential verification and periodic probes must always apply the same activation and expiry rules. */
+function nativeCredentials(db: Store, kind: NativeCredential, hashes: string[], probe = false) {
+  const tasks = schema.a2aTasks;
+  const selection = probe ? db.select({
+    agentCode: agents.code, hash: kind === 'derived' ? sessions.token_hash : agents.inbound_token_hash,
+    inbox: sql<InboxProbe>`CASE
+      WHEN ${agents.inbound_policy} = 'inbox_only' THEN 'inbox_only'
+      WHEN EXISTS (SELECT 1 FROM ${tasks} WHERE ${tasks.target_agent_id} = ${agents.id} AND ${tasks.unread_by_target}) THEN 'pending'
+      ELSE 'idle' END`,
+  }) : db.select({
+    agentCode: agents.code, agentProfile: agents.default_profile, principalCode: users.code,
+    connectionCode: kind === 'derived' ? sessions.code : agents.code,
+  });
+  if (kind === 'derived') {
+    return selection.from(sessions)
       .innerJoin(agents, and(eq(agents.id, sessions.agent_id), eq(agents.principal_id, sessions.principal_id)))
       .innerJoin(users, eq(users.id, sessions.principal_id))
       .innerJoin(devices, and(eq(devices.id, sessions.device_id), eq(devices.principal_id, users.id)))
       .innerJoin(deviceSessions, and(eq(deviceSessions.id, sessions.device_session_id), eq(deviceSessions.device_id, devices.id)))
-      .where(and(eq(sessions.token_hash, hashToken(token)), gt(sessions.expires_at, sql`clock_timestamp()`), isNull(sessions.revoked_at),
+      .where(and(inArray(sessions.token_hash, hashes), gt(sessions.expires_at, sql`clock_timestamp()`), isNull(sessions.revoked_at),
         isNull(deviceSessions.revoked_at), isNull(devices.revoked_at), isNull(agents.revoked_at), activeUser,
-        or(isNull(deviceSessions.expires_at), sql`${deviceSessions.expires_at}::timestamptz > clock_timestamp()`))).limit(1);
-  } else if (/^tsp_agent_[a-f0-9]{64}$/.test(token)) {
-    [identity] = await db.select({ ...fields, connectionCode: agents.code }).from(agents).innerJoin(users, eq(users.id, agents.principal_id))
-      .where(and(eq(agents.inbound_token_hash, hashToken(token)), activeUser, isNull(agents.revoked_at))).limit(1);
+        or(isNull(deviceSessions.expires_at), sql`${deviceSessions.expires_at}::timestamptz > clock_timestamp()`)));
   }
-  if (!identity) return null;
-  return { ...identity, credentialKind: token.startsWith('tsp_agent_session_') ? 'derived' : 'inbound',
+  return selection.from(agents).innerJoin(users, eq(users.id, agents.principal_id))
+    .where(and(inArray(agents.inbound_token_hash, hashes), activeUser, isNull(agents.revoked_at)));
+}
+
+/** An empty inbox and a current credential must be established by the same statement.
+ * A possible match requires the full per-project delivery checks before notifying anyone. */
+export async function probeNativeInboxes(db: Db, kind: NativeCredential, hashes: string[]) {
+  const rows = await nativeCredentials(db, kind, hashes, true);
+  const result = new Map<string, { agentCode: string; inbox: InboxProbe }>();
+  for (const row of rows) if ('hash' in row && row.hash) result.set(row.hash, row);
+  return result;
+}
+
+export async function resolveAgentCredential(db: Store, token: string): Promise<RemoteMcpGrant | null> {
+  const credentialKind = /^tsp_agent_session_[a-f0-9]{64}$/.test(token) ? 'derived' : /^tsp_agent_[a-f0-9]{64}$/.test(token) ? 'inbound' : null;
+  if (!credentialKind) return null;
+  const [identity] = await nativeCredentials(db, credentialKind, [hashToken(token)]).limit(1);
+  if (!identity || !('connectionCode' in identity)) return null;
+  return { ...identity, credentialKind,
     projectCode: null, allowTaskWrite: true, allowPersonalMemory: false, allowWorkspaceWrite: false, allowPersonalPlugins: false };
 }
 
 export async function heartbeatAgent(tx: AgentTx, grant: RemoteMcpGrant, code: string, token?: string) {
   if (grant.agentCode !== code) throw new DomainError('access_denied', '只能更新当前认证分身的心跳');
   const now = new Date();
-  const owner = await agentOwner(tx, grant.principalCode);
-  const [agent] = await tx.update(agents).set({ last_heartbeat_at: now })
-    .where(and(eq(agents.code, code), eq(agents.principal_id, owner.id), isNull(agents.revoked_at))).returning({ id: agents.id });
-  if (!agent) throw new DomainError('unauthorized', '分身已撤销');
+  const [agent] = await tx.update(agents).set({ last_heartbeat_at: now }).from(users)
+    .where(and(eq(agents.code, code), isNull(agents.revoked_at), eq(agents.principal_id, users.id),
+      eq(users.code, grant.principalCode), activeUser))
+    .returning({ id: agents.id, ownerId: agents.principal_id });
+  if (!agent) {
+    // Keep the account-specific error without an extra read on every successful heartbeat.
+    await agentOwner(tx, grant.principalCode);
+    throw new DomainError('unauthorized', '分身已撤销');
+  }
   let expires: Date | undefined;
   if (grant.credentialKind === 'derived') {
     expires = new Date(now.getTime() + sessionLifetimeMs);
     const [updated] = await tx.update(sessions).set({ last_heartbeat_at: now, expires_at: expires }).where(and(eq(sessions.agent_id, agent.id),
-      eq(sessions.code, grant.connectionCode), eq(sessions.principal_id, owner.id), token ? eq(sessions.token_hash, hashToken(token)) : undefined,
+      eq(sessions.code, grant.connectionCode), eq(sessions.principal_id, agent.ownerId), token ? eq(sessions.token_hash, hashToken(token)) : undefined,
       isNull(sessions.revoked_at), gt(sessions.expires_at, sql`clock_timestamp()`))).returning({ id: sessions.id });
     if (!updated) throw new DomainError('unauthorized', '分身会话已过期');
   }

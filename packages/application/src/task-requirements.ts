@@ -1,6 +1,8 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull, or } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { schema } from '@team-synergy/persistence';
 import { DomainError } from '@team-synergy/domain';
+import type { loadRequirementBaseline } from './baseline-use-cases.js';
 import type { AccessDb } from './project-access.js';
 
 export interface ResolvedTaskRequirement {
@@ -13,6 +15,7 @@ export interface TaskRequirementLinkRow {
   id: bigint | null;
   requirement_id: bigint;
   source_requirement_revision_id: bigint | null;
+  source_document_revision_id: bigint | null;
   sort_order: number;
 }
 
@@ -34,24 +37,12 @@ export function normalizeTaskRequirementCodes(
   return deduped;
 }
 
-export async function assertTaskRequirementInProject(
-  db: AccessDb,
-  requirement: typeof schema.requirements.$inferSelect,
+function assertRequirementProject(
+  row: { featureProject: bigint | null; moduleProject: bigint | null; documentProject: bigint | null },
   projectId: bigint,
-): Promise<void> {
-  const [feature, module, document] = await Promise.all([
-    requirement.feature_id === null
-      ? undefined
-      : db.select().from(schema.features).where(eq(schema.features.id, requirement.feature_id)).limit(1).then((rows) => rows[0]),
-    requirement.module_id === null
-      ? undefined
-      : db.select().from(schema.projectModules).where(eq(schema.projectModules.id, requirement.module_id)).limit(1).then((rows) => rows[0]),
-    requirement.document_id === null
-      ? undefined
-      : db.select().from(schema.requirementDocuments).where(eq(schema.requirementDocuments.id, requirement.document_id)).limit(1).then((rows) => rows[0]),
-  ]);
-  const projectIds = [feature?.project_id, module?.project_id, document?.project_id].filter((id): id is bigint => id !== undefined);
-  if (!projectIds.length || projectIds.some((id) => id !== projectId)) {
+) {
+  const projects = [row.featureProject, row.moduleProject, row.documentProject].filter(id => id !== null);
+  if (!projects.length || projects.some(id => id !== projectId)) {
     throw new DomainError('requirement_cross_project', '关联的需求必须属于当前项目');
   }
 }
@@ -62,112 +53,231 @@ export async function resolveTaskRequirementsForProject(
   codes: string[],
 ): Promise<ResolvedTaskRequirement[]> {
   if (codes.length === 0) return [];
-  const resolved: ResolvedTaskRequirement[] = [];
-  for (const code of codes) {
-    const [requirement] = await db.select().from(schema.requirements).where(eq(schema.requirements.code, code)).limit(1);
-    if (!requirement) {
-      throw new DomainError('requirement_not_found', `需求不存在：${code}`);
+  const { requirements, features, projectModules, requirementDocuments, requirementRevisions, requirementDocumentRevisions } = schema;
+  const rows = await db.select({
+    requirement: requirements,
+    featureProject: features.project_id,
+    moduleProject: projectModules.project_id,
+    documentProject: requirementDocuments.project_id,
+    sourceRequirementRevisionId: requirementRevisions.id,
+    sourceDocumentRevisionId: requirementDocumentRevisions.id,
+  }).from(requirements)
+    .leftJoin(features, eq(features.id, requirements.feature_id))
+    .leftJoin(projectModules, eq(projectModules.id, requirements.module_id))
+    .leftJoin(requirementDocuments, eq(requirementDocuments.id, requirements.document_id))
+    .leftJoin(requirementRevisions, and(
+      eq(requirementRevisions.requirement_id, requirements.id),
+      eq(requirementRevisions.revision, requirements.current_revision),
+    ))
+    .leftJoin(requirementDocumentRevisions, and(
+      eq(requirementDocumentRevisions.document_id, requirementDocuments.id),
+      eq(requirementDocumentRevisions.revision, requirementDocuments.current_revision),
+    ))
+    .where(inArray(requirements.code, codes));
+
+  // The first requested code is the primary requirement. Preserve both that order and the first validation error.
+  const byCode = new Map(rows.map(row => [row.requirement.code, row]));
+  return codes.map(code => {
+    const row = byCode.get(code);
+    if (!row) throw new DomainError('requirement_not_found', `需求不存在：${code}`);
+    assertRequirementProject(row, projectId);
+    const { requirement, sourceRequirementRevisionId, sourceDocumentRevisionId } = row;
+    return { requirement, sourceRequirementRevisionId, sourceDocumentRevisionId };
+  });
+}
+
+export async function resolveFrozenTaskRequirements(
+  tx: AccessDb,
+  loaded: NonNullable<Awaited<ReturnType<typeof loadRequirementBaseline>>>,
+  ids: bigint[],
+) {
+  if (ids.length === 0) return [];
+  const { requirements, features, projectModules, requirementDocuments, requirementRevisions, requirementBaselineItems } = schema;
+  // Acquire shared locks in the same order for every caller. Read scope again after any lock wait.
+  await tx.select({ id: requirements.id }).from(requirements).where(inArray(requirements.id, ids))
+    .orderBy(asc(requirements.id)).for('share');
+  const rows = await tx.select({
+    requirement: requirements,
+    featureProject: features.project_id,
+    moduleProject: projectModules.project_id,
+    documentProject: requirementDocuments.project_id,
+    revisionId: requirementRevisions.id,
+    revisionCode: requirementRevisions.code,
+    revision: requirementRevisions.revision,
+  }).from(requirements)
+    .leftJoin(features, eq(features.id, requirements.feature_id))
+    .leftJoin(projectModules, eq(projectModules.id, requirements.module_id))
+    .leftJoin(requirementDocuments, eq(requirementDocuments.id, requirements.document_id))
+    .leftJoin(requirementBaselineItems, and(
+      eq(requirementBaselineItems.baseline_id, loaded.row.id),
+      eq(requirementBaselineItems.requirement_id, requirements.id),
+    ))
+    .leftJoin(requirementRevisions, and(
+      eq(requirementRevisions.requirement_id, requirements.id),
+      eq(requirementRevisions.id, requirementBaselineItems.requirement_revision_id),
+    ))
+    .where(inArray(requirements.id, ids));
+  const byId = new Map(rows.map(row => [row.requirement.id, row]));
+  const snapshots = new Map(loaded.baseline.requirements.map(entry => [entry.requirement_code, entry]));
+  return ids.map(id => {
+    const row = byId.get(id);
+    const snapshot = row && snapshots.get(row.requirement.code);
+    if (!row || !snapshot) throw new DomainError('baseline_requirement_missing', '基线未包含此任务关联的需求');
+    assertRequirementProject(row, loaded.row.project_id);
+    if (row.revisionId === null || row.revisionCode !== snapshot.revision_code || row.revision !== snapshot.revision) {
+      throw new DomainError('baseline_revision_mismatch', '需求基线引用的修订与快照不一致');
     }
-    await assertTaskRequirementInProject(db, requirement, projectId);
-    const [sourceRequirementRevision] = await db.select().from(schema.requirementRevisions).where(and(
-      eq(schema.requirementRevisions.requirement_id, requirement.id),
-      eq(schema.requirementRevisions.revision, requirement.current_revision),
-    )).limit(1);
-    let sourceDocumentRevisionId: bigint | null = null;
-    if (requirement.document_id !== null) {
-      const [document] = await db.select().from(schema.requirementDocuments)
-        .where(eq(schema.requirementDocuments.id, requirement.document_id)).limit(1);
-      if (document) {
-        const [sourceDocumentRevision] = await db.select().from(schema.requirementDocumentRevisions).where(and(
-          eq(schema.requirementDocumentRevisions.document_id, document.id),
-          eq(schema.requirementDocumentRevisions.revision, document.current_revision),
-        )).limit(1);
-        sourceDocumentRevisionId = sourceDocumentRevision?.id ?? null;
-      }
-    }
-    resolved.push({
-      requirement,
-      sourceRequirementRevisionId: sourceRequirementRevision?.id ?? null,
-      sourceDocumentRevisionId,
-    });
-  }
-  return resolved;
+    // Baselines freeze requirement revisions, without pinning the current document head.
+    return { requirement: row.requirement, sourceRequirementRevisionId: row.revisionId, sourceDocumentRevisionId: null };
+  });
+}
+
+export async function insertTaskRequirementLinks(tx: AccessDb, taskId: bigint, entries: ResolvedTaskRequirement[], createdAt: string) {
+  if (!entries.length) return;
+  await tx.insert(schema.taskRequirements).values(entries.map((entry, index) => ({
+    task_id: taskId,
+    requirement_id: entry.requirement.id,
+    source_requirement_revision_id: entry.sourceRequirementRevisionId,
+    source_document_revision_id: entry.sourceDocumentRevisionId,
+    sort_order: index,
+    created_at: createdAt,
+  })));
 }
 
 export async function listTaskRequirementLinks(
   db: AccessDb,
-  task: Pick<typeof schema.tasks.$inferSelect, 'id' | 'requirement_id' | 'source_requirement_revision_id'>,
+  task: Pick<typeof schema.tasks.$inferSelect, 'id' | 'requirement_id' | 'source_requirement_revision_id' | 'source_document_revision_id' | 'requirement_baseline_id'>,
 ): Promise<TaskRequirementLinkRow[]> {
   const rows = await db.select({
     id: schema.taskRequirements.id,
     requirement_id: schema.taskRequirements.requirement_id,
     source_requirement_revision_id: schema.taskRequirements.source_requirement_revision_id,
+    source_document_revision_id: schema.taskRequirements.source_document_revision_id,
     sort_order: schema.taskRequirements.sort_order,
   }).from(schema.taskRequirements)
     .where(eq(schema.taskRequirements.task_id, task.id))
     .orderBy(asc(schema.taskRequirements.sort_order), asc(schema.taskRequirements.id));
 
-  if (rows.length > 0) {
-    if (task.requirement_id !== null && !rows.some((row) => row.requirement_id === task.requirement_id)) {
-      return [
-        {
-          id: null,
-          requirement_id: task.requirement_id,
-          source_requirement_revision_id: task.source_requirement_revision_id,
-          sort_order: -1,
-        },
-        ...rows,
-      ];
-    }
-    return rows;
+  // 0078 and earlier stored a document revision only on the primary task. Keep that fact,
+  // but never infer another link's historical version from the document's current head.
+  const primary = task.requirement_id;
+  const links: TaskRequirementLinkRow[] = rows;
+  if (primary !== null && !links.some(row => row.requirement_id === primary)) {
+    links.unshift({ id: null, requirement_id: primary, source_requirement_revision_id: task.source_requirement_revision_id,
+      source_document_revision_id: null, sort_order: links.length ? -1 : 0 });
+  }
+  return links.map(row => ({
+    ...row,
+    source_document_revision_id: task.requirement_baseline_id !== null ? null
+      : row.source_document_revision_id ?? (row.requirement_id === primary ? task.source_document_revision_id : null),
+  }));
+}
+
+/** Read the task's actual sources. A pinned document stays with its historical revision even
+ * if the requirement is later attached to another document in the same project. */
+export async function loadTaskRequirementSources(
+  db: AccessDb, projectId: bigint, links: TaskRequirementLinkRow[], unpinned: 'latest' | 'current' = 'latest',
+) {
+  const { requirements, features, projectModules, requirementDocuments: documents,
+    requirementDocumentRevisions: documentRevisions, requirementRevisions } = schema;
+  const documentFields = { id: documents.id, code: documents.code, state: documents.state, current_revision: documents.current_revision };
+  const rows = links.length ? await db.select({
+    requirement: requirements, featureProject: features.project_id, moduleProject: projectModules.project_id,
+    documentProject: documents.project_id, document: documentFields,
+  }).from(requirements)
+    .leftJoin(features, eq(features.id, requirements.feature_id))
+    .leftJoin(projectModules, eq(projectModules.id, requirements.module_id))
+    .leftJoin(documents, eq(documents.id, requirements.document_id))
+    .where(inArray(requirements.id, links.map(link => link.requirement_id))) : [];
+  for (const row of rows) assertRequirementProject(row, projectId);
+  const heads = new Map(rows.map(row => [row.requirement.id, row]));
+
+  const pinnedIds = links.flatMap(link => link.source_requirement_revision_id === null ? [] : [link.source_requirement_revision_id]);
+  const latestIds = links.filter(link => link.source_requirement_revision_id === null).map(link => link.requirement_id);
+  const pinned = pinnedIds.length ? await db.select().from(requirementRevisions)
+    .where(inArray(requirementRevisions.id, pinnedIds)) : [];
+  // Legacy task details display the newest revision. A handover must match the declared head.
+  const revisions = new Map(pinned.map(row => [row.requirement_id, row]));
+  if (latestIds.length) {
+    const match = inArray(requirementRevisions.requirement_id, latestIds);
+    const fallback = unpinned === 'current'
+      ? (await db.select({ revision: requirementRevisions }).from(requirementRevisions).innerJoin(requirements,
+          and(eq(requirements.id, requirementRevisions.requirement_id), eq(requirements.current_revision, requirementRevisions.revision)))
+          .where(match)).map(row => row.revision)
+      : await db.selectDistinctOn([requirementRevisions.requirement_id]).from(requirementRevisions)
+          .where(match).orderBy(requirementRevisions.requirement_id, desc(requirementRevisions.revision));
+    for (const row of fallback) revisions.set(row.requirement_id, row);
   }
 
-  if (task.requirement_id !== null) {
-    return [{
-      id: null,
-      requirement_id: task.requirement_id,
-      source_requirement_revision_id: task.source_requirement_revision_id,
-      sort_order: 0,
-    }];
-  }
-  return [];
+  const documentIds = [...new Set(links.flatMap(link => link.source_document_revision_id === null ? [] : [link.source_document_revision_id]))];
+  const pins = documentIds.length ? await db.select({
+    document: documentFields, documentRevision: { id: documentRevisions.id, document_id: documentRevisions.document_id, revision: documentRevisions.revision },
+  }).from(documentRevisions).innerJoin(documents, eq(documents.id, documentRevisions.document_id))
+    .where(and(eq(documents.project_id, projectId), inArray(documentRevisions.id, documentIds))) : [];
+  const documentsByRevision = new Map(pins.map(pin => [pin.documentRevision.id, pin]));
+  return links.map(link => {
+    const head = heads.get(link.requirement_id);
+    if (!head) throw new DomainError('context_source_missing', '任务关联的需求已不可用');
+    const revision = revisions.get(link.requirement_id) ?? null;
+    if (link.source_requirement_revision_id !== null && revision?.id !== link.source_requirement_revision_id) {
+      throw new DomainError('context_source_missing', '任务固定的需求版本不存在或归属已变化');
+    }
+    const pin = link.source_document_revision_id !== null ? documentsByRevision.get(link.source_document_revision_id) : undefined;
+    if (link.source_document_revision_id !== null && !pin) {
+      throw new DomainError('context_source_missing', '任务固定的文档版本不存在或已移出当前项目');
+    }
+    return { link, requirement: head.requirement, revision,
+      document: pin?.document ?? head.document, documentRevision: pin?.documentRevision ?? null };
+  });
+}
+
+// A legacy primary link can also occur in task_requirements. UNION counts each pair only once.
+function tasksByRequirement(db: AccessDb, target: bigint[] | string) {
+  const { tasks, taskRequirements, requirements, features, projectModules, requirementDocuments } = schema;
+  const requirementIds = typeof target === 'string'
+    ? db.select({ id: requirements.id }).from(requirements).where(eq(requirements.code, target))
+    : target;
+  const links = db.select({ taskId: tasks.id, requirementId: tasks.requirement_id }).from(tasks)
+    .where(inArray(tasks.requirement_id, requirementIds))
+    .union(db.select({ taskId: taskRequirements.task_id, requirementId: taskRequirements.requirement_id })
+      .from(taskRequirements).where(inArray(taskRequirements.requirement_id, requirementIds)))
+    .as('candidate_links');
+  // A historic link may outlive its project assignment. Check every declared parent as in assertRequirementProject.
+  const taskFeature = alias(features, 'task_feature');
+  return db.select({ taskId: links.taskId, requirementId: links.requirementId }).from(links)
+    .innerJoin(tasks, eq(tasks.id, links.taskId))
+    .innerJoin(taskFeature, eq(taskFeature.id, tasks.feature_id))
+    .innerJoin(requirements, eq(requirements.id, links.requirementId))
+    .leftJoin(features, eq(features.id, requirements.feature_id))
+    .leftJoin(projectModules, eq(projectModules.id, requirements.module_id))
+    .leftJoin(requirementDocuments, eq(requirementDocuments.id, requirements.document_id))
+    .where(and(
+      or(isNotNull(requirements.feature_id), isNotNull(requirements.module_id), isNotNull(requirements.document_id)),
+      or(isNull(requirements.feature_id), eq(features.project_id, taskFeature.project_id)),
+      or(isNull(requirements.module_id), eq(projectModules.project_id, taskFeature.project_id)),
+      or(isNull(requirements.document_id), eq(requirementDocuments.project_id, taskFeature.project_id)),
+    )).as('task_links');
+}
+
+export function taskIdsForRequirement(db: AccessDb, code: string) {
+  const links = tasksByRequirement(db, code);
+  return db.select({ id: links.taskId }).from(links);
 }
 
 export async function findTasksForRequirement(db: AccessDb, requirementId: bigint) {
-  const [directRows, linkRows] = await Promise.all([
-    db.select({ id: schema.tasks.id }).from(schema.tasks).where(eq(schema.tasks.requirement_id, requirementId)),
-    db.select({ id: schema.taskRequirements.task_id }).from(schema.taskRequirements)
-      .where(eq(schema.taskRequirements.requirement_id, requirementId)),
-  ]);
-  const taskIds = [...new Set([...directRows.map((row) => row.id), ...linkRows.map((row) => row.id)])];
-  if (taskIds.length === 0) return [];
-  return db.select().from(schema.tasks)
-    .where(inArray(schema.tasks.id, taskIds))
+  const links = tasksByRequirement(db, [requirementId]);
+  const rows = await db.select({ task: schema.tasks }).from(schema.tasks)
+    .innerJoin(links, eq(links.taskId, schema.tasks.id))
     .orderBy(desc(schema.tasks.created_at), desc(schema.tasks.id));
+  return rows.map(row => row.task);
 }
 
 export async function countTasksByRequirementIds(db: AccessDb, requirementIds: bigint[]): Promise<Map<bigint, number>> {
   const counts = new Map<bigint, number>();
   if (requirementIds.length === 0) return counts;
-  const [directRows, linkRows] = await Promise.all([
-    db.select({ task_id: schema.tasks.id, requirement_id: schema.tasks.requirement_id }).from(schema.tasks)
-      .where(inArray(schema.tasks.requirement_id, requirementIds)),
-    db.select({ task_id: schema.taskRequirements.task_id, requirement_id: schema.taskRequirements.requirement_id })
-      .from(schema.taskRequirements)
-      .where(inArray(schema.taskRequirements.requirement_id, requirementIds)),
-  ]);
-  const seen = new Map<bigint, Set<bigint>>();
-  const add = (requirementId: bigint | null, taskId: bigint) => {
-    if (requirementId === null) return;
-    let set = seen.get(requirementId);
-    if (!set) {
-      set = new Set();
-      seen.set(requirementId, set);
-    }
-    set.add(taskId);
-  };
-  for (const row of directRows) add(row.requirement_id, row.task_id);
-  for (const row of linkRows) add(row.requirement_id, row.task_id);
-  for (const [reqId, set] of seen.entries()) counts.set(reqId, set.size);
+  const links = tasksByRequirement(db, requirementIds);
+  const rows = await db.select({ requirementId: links.requirementId, total: count() })
+    .from(links).groupBy(links.requirementId);
+  for (const row of rows) if (row.requirementId !== null) counts.set(row.requirementId, row.total);
   return counts;
 }

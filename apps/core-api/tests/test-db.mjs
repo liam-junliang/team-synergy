@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Pool } from 'pg';
+import assert from 'node:assert/strict';
+import { setTimeout } from 'node:timers/promises';
+import { Client, Pool } from 'pg';
 import { closeDb, openDb, schema } from '@team-synergy/persistence';
 import { assertDisposableTestDatabase, assertOwnedTestDatabase, requireTestContext } from '../../../scripts/test-database-guard.mjs';
 
@@ -8,6 +10,36 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const migrationsFolder = path.resolve(here, '../dist/migrations');
 const testDatabaseUrl = requireTestContext().databaseUrl;
 assertDisposableTestDatabase(testDatabaseUrl);
+
+export async function racingDelivery(lock, invoke, revoke) {
+  const holder = new Client({ connectionString: testDatabaseUrl });
+  await holder.connect();
+  try {
+    await holder.query('BEGIN');
+    await lock(holder);
+    let finished = false;
+    const request = invoke().finally(() => { finished = true; });
+    try {
+      const deadline = Date.now() + 10_000;
+      while (true) {
+        const { rowCount } = await holder.query(`SELECT 1 FROM pg_locks
+          WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1`);
+        if (rowCount) break;
+        assert.ok(!finished && Date.now() < deadline, 'delivery did not wait for the locked row');
+        await setTimeout(10);
+      }
+      if (revoke) await revoke(holder);
+      await holder.query('COMMIT');
+    } catch (error) {
+      await holder.query('ROLLBACK');
+      await request.catch(() => {});
+      throw error;
+    }
+    return await request;
+  } finally {
+    await holder.end();
+  }
+}
 
 let ensured = false;
 

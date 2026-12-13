@@ -1,7 +1,7 @@
 // Opt-in real OpenViking API workload. Importing this module never calls a service.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -117,7 +117,7 @@ export async function runOpenVikingBenchmark({ runId, concurrency = [1, 4, 16], 
   assert.ok(outputDir && path.isAbsolute(outputDir), 'Use an absolute report directory');
   const { measurePhase, latencyStats } = await import('./common.mjs');
   const runtime = process.env.TSP_PILOT_RUNTIME ?? 'F:/workspace/team-knowledge-runtime';
-  const deployment = JSON.parse((await readFile(deploymentFile ?? path.join(runtime, 'openviking/deployment.json'), 'utf8')).replace(/^\uFEFF/u, ''));
+  const deployment = JSON.parse((await fs.readFile(deploymentFile ?? path.join(runtime, 'openviking/deployment.json'), 'utf8')).replace(/^\uFEFF/u, ''));
   assert.ok(deployment.rootKey && deployment.baseUrl, 'Missing private engine profile');
   const request = createOpenVikingClient({ baseUrl: deployment.baseUrl, timeoutMs, fetchImpl });
   const report = { schema: 'memory-performance-openviking/v1', runId, engine: 'openviking', startedAt: new Date().toISOString(),
@@ -139,8 +139,20 @@ export async function runOpenVikingBenchmark({ runId, concurrency = [1, 4, 16], 
     cleanup: { ownedAccounts: [], removedAccounts: [], accountRegistryGone: false, ownedFilesReadbackVerified: false } };
   const users = [], createdAccounts = [], files = new Map(), ownedTasks = [];
   const reportPath = path.join(outputDir, 'openviking.json');
-  const save = async () => { await mkdir(outputDir, { recursive: true }); const tmp = reportPath + '.tmp';
-    await writeFile(tmp, JSON.stringify(report, null, 2)); await rename(tmp, reportPath); };
+  const save = async () => {
+    await fs.mkdir(outputDir, { recursive: true });
+    const tmp = reportPath + '.tmp';
+    await fs.writeFile(tmp, JSON.stringify(report, null, 2));
+    // A short file lock can prevent atomic replacement on Windows. Retry only
+    // publishing the completed snapshot, never the measured engine operation.
+    for (let attempt = 0; ; attempt++) {
+      try { await fs.rename(tmp, reportPath); return; }
+      catch (error) {
+        if (attempt >= 3 || !['EPERM', 'EBUSY'].includes(error?.code)) throw error;
+        await delay(10 * 2 ** attempt);
+      }
+    }
+  };
   const rootRequest = (route, options = {}) => request(route, { ...options, key: deployment.rootKey });
   let currentStep = 'initialization';
   const checkpoint = async (step, work) => {
@@ -267,7 +279,7 @@ export async function runOpenVikingBenchmark({ runId, concurrency = [1, 4, 16], 
     } catch { report.taskSnapshots.push({ reason, sharedQueue: true, unavailable: true }); }
   };
   const phase = async (name, c, round, operation, count = samples, metadata = {}) => {
-    activePhase = name;
+    currentStep = activePhase = name;
     const before = { ...report.corpus }, startingSize = files.size;
     const phaseMetadata = { ...metadata, corpusBefore: before };
     const result = await measurePhase({ engine: 'openviking', name, concurrency: c, samples: count, round,

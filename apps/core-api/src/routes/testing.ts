@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { Db } from '@team-synergy/persistence';
 import { createTestingUseCases } from '@team-synergy/application';
+import { DefectStatusSchema } from '@team-synergy/contracts';
 import type { TestAssetInput, TestAssetRevisionInput, TestCaseInput, TestCaseRevisionInput, TestExecutionInput, TestResultDefectInput } from '@team-synergy/contracts';
 import { unauthorized } from '../auth.js';
 
@@ -71,6 +72,10 @@ export function registerTestingRoutes(app: FastifyInstance, db: Db): void {
     if (!request.principal) return unauthorized(reply);
     return uc.getExecution(request.params.code, request.principal);
   });
+  app.get<{ Params: ProjectParams & { defect_code: string } }>('/projects/:project_code/defects/:defect_code/test-results', async (request, reply) => {
+    if (!request.principal) return unauthorized(reply);
+    return uc.listDefectTestResults({ projectCode: request.params.project_code, defectCode: request.params.defect_code, principalCode: request.principal });
+  });
   app.post<{ Params: ProjectParams; Body: TestExecutionInput }>('/projects/:project_code/test-executions', body({
     title: string, environment: string, tested_version: string, commit_sha: string, source: { enum: ['manual', 'agent', 'ci'] },
     task_code: { type: ['string', 'null'] }, notes_markdown: string,
@@ -84,7 +89,8 @@ export function registerTestingRoutes(app: FastifyInstance, db: Db): void {
     return uc.createExecution({ projectCode: request.params.project_code, principalCode: request.principal, input: request.body });
   });
   app.post<{ Params: CodeParams & { result_code: string }; Body: TestResultDefectInput }>('/test-executions/:code/results/:result_code/defect', body({
-    defect_code: string, feature_code: string, title: string, severity: { enum: ['critical', 'high', 'medium', 'low'] },
+    defect_code: string, expected_defect_status: { enum: DefectStatusSchema.options },
+    feature_code: string, title: string, severity: { enum: ['critical', 'high', 'medium', 'low'] },
   }, []), async (request, reply) => {
     if (!request.principal) return unauthorized(reply);
     return uc.linkResultDefect({ code: request.params.code, resultCode: request.params.result_code, principalCode: request.principal, input: request.body });

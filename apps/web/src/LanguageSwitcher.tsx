@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { setLocale, t, type Locale } from './i18n.ts';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { getLanguageLoadState, setLocale, subscribeLocale, t, type Locale } from './i18n.ts';
 import { useLocale } from './useLocale';
 
 export default function LanguageSwitcher({ className = '' }: { className?: string }) {
   const locale = useLocale();
+  const loadState = useSyncExternalStore(subscribeLocale, getLanguageLoadState, getLanguageLoadState);
   const [open, setOpen] = useState(false);
   const container = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -25,7 +26,7 @@ export default function LanguageSwitcher({ className = '' }: { className?: strin
   }, [open]);
 
   function selectLanguage(value: Locale) {
-    setLocale(value);
+    void setLocale(value);
     setOpen(false);
     trigger.current?.focus();
   }
@@ -36,7 +37,7 @@ export default function LanguageSwitcher({ className = '' }: { className?: strin
         if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
       }}
     >
-      <button ref={trigger} id={`${id}-trigger`} type="button" aria-label={t('语言')}
+      <button ref={trigger} id={`${id}-trigger`} type="button" aria-label={t('语言')} aria-busy={loadState === 'loading'}
         title={t('切换语言（{language}）', { language: languages.find((item) => item.value === locale)?.label ?? locale })}
         aria-haspopup="menu" aria-expanded={open} aria-controls={open ? `${id}-menu` : undefined}
         onClick={() => setOpen(!open)} onKeyDown={(event) => {
@@ -44,10 +45,20 @@ export default function LanguageSwitcher({ className = '' }: { className?: strin
         }}
         className={`grid h-8 w-9 place-items-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${open ? 'border-cyan-500 bg-cyan-500/10 text-cyan-300' : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white'}`}
       >
-        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="none" stroke="currentColor" strokeWidth="1.6">
+        <svg aria-hidden="true" viewBox="0 0 24 24" className={`h-[18px] w-[18px] ${loadState === 'loading' ? 'motion-safe:animate-pulse' : ''}`} fill="none" stroke="currentColor" strokeWidth="1.6">
           <circle cx="12" cy="12" r="9" /><ellipse cx="12" cy="12" rx="4" ry="9" /><path d="M3 12h18M5 6.5h14M5 17.5h14" />
         </svg>
       </button>
+      {loadState === 'failed' && !open && <div role="status"
+        className="absolute right-0 top-full z-50 mt-2 flex w-52 items-start justify-between rounded-lg border border-amber-200 bg-amber-50 p-2 text-left text-xs text-amber-950 shadow-sm">
+        <div className="pl-1 pt-1">
+          <p>{t('英文加载失败')}</p>
+          <button type="button" lang="en" onClick={() => selectLanguage('en-US')}
+            className="min-h-8 font-semibold underline underline-offset-2">Retry English</button>
+        </div>
+        <button type="button" aria-label={t('关闭')} className="h-8 w-8 rounded-md text-lg hover:bg-amber-100"
+          onClick={() => { void setLocale(locale, false); trigger.current?.focus(); }}>×</button>
+      </div>}
       {open && <div ref={menu} id={`${id}-menu`} role="menu" aria-labelledby={`${id}-trigger`}
         className="absolute right-0 top-full z-50 mt-2 w-48 overflow-hidden rounded-xl border border-slate-200 bg-white p-1.5 text-slate-700 shadow-xl shadow-slate-950/15"
         onKeyDown={(event) => {

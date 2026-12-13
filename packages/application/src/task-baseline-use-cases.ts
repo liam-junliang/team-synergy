@@ -7,7 +7,7 @@ import { assertNoPendingHandover } from './execution-guard.js';
 import { createPublicCode } from './public-code.js';
 import { fail, insertAudit, now } from './task-service.js';
 import { assertProjectAccess, effectiveProjectMember, isProjectManager } from './project-access.js';
-import { listTaskRequirementLinks } from './task-requirements.js';
+import { listTaskRequirementLinks, resolveFrozenTaskRequirements } from './task-requirements.js';
 
 /** A baseline is an execution contract, so it can only be selected before any Run. */
 export function createTaskBaselineUseCases(db: Db) {
@@ -23,7 +23,7 @@ export function createTaskBaselineUseCases(db: Db) {
           const [project] = feature ? await tx.select().from(schema.projects).where(eq(schema.projects.id, feature.project_id)).limit(1) : [];
           const member = project && principal ? await effectiveProjectMember(tx, project.id, principal.id) : undefined;
           if (!project || project.status !== 'active' || principal?.status !== 'active' || !isProjectManager(member?.role)) {
-            throw new DomainError('baseline_forbidden', '只有项目 Owner 可以绑定需求基线');
+            throw new DomainError('baseline_forbidden', '只有项目负责人或管理员可以绑定需求基线');
           }
           await assertProjectAccess(tx, project.id, principal.id, 'manage');
           if (task.base_snapshot !== command.baseSnapshot) throw new DomainError('base_snapshot_mismatch', '任务已变化，请刷新后重试');
@@ -35,29 +35,28 @@ export function createTaskBaselineUseCases(db: Db) {
           const loaded = await loadRequirementBaseline(tx, project.id, command.baselineCode);
           if (!loaded) throw new DomainError('baseline_not_found', '需求基线不存在或不属于此项目');
           const links = await listTaskRequirementLinks(tx, task);
-          let revisionId = task.source_requirement_revision_id;
-          const updatedLinkRevisions: Array<{ linkId: bigint; revisionId: bigint }> = [];
-          for (const link of links) {
-            const [requirement] = await tx.select().from(schema.requirements).where(eq(schema.requirements.id, link.requirement_id)).limit(1);
-            const item = loaded.baseline.requirements.find(entry => entry.requirement_code === requirement?.code);
-            if (!item) throw new DomainError('baseline_requirement_missing', '基线未包含此任务关联的需求');
-            const [revision] = await tx.select().from(schema.requirementRevisions).where(and(
-              eq(schema.requirementRevisions.code, item.revision_code), eq(schema.requirementRevisions.requirement_id, link.requirement_id),
-            )).limit(1);
-            if (!revision || (link.source_requirement_revision_id !== null && link.source_requirement_revision_id !== revision.id)) {
-              throw new DomainError('baseline_revision_mismatch', '基线需求版本与任务固定的修订不一致，请选择匹配基线或创建后续任务');
-            }
-            if (link.id !== null) updatedLinkRevisions.push({ linkId: link.id, revisionId: revision.id });
-            if (task.requirement_id === link.requirement_id) revisionId = revision.id;
+          const frozen = await resolveFrozenTaskRequirements(tx, loaded, links.map(link => link.requirement_id));
+          const revisions = new Map(frozen.map(item => [item.requirement.id, item.sourceRequirementRevisionId]));
+          const revisionId = task.requirement_id === null ? task.source_requirement_revision_id : revisions.get(task.requirement_id);
+          if ((task.source_requirement_revision_id !== null && task.source_requirement_revision_id !== revisionId)
+              || links.some(link => link.source_requirement_revision_id !== null && link.source_requirement_revision_id !== revisions.get(link.requirement_id))) {
+            throw new DomainError('baseline_revision_mismatch', '基线需求版本与任务固定的修订不一致，请选择匹配基线或创建后续任务');
           }
           if (task.requirement_baseline_id === loaded.row.id) return {
             task_code: task.code, requirement_baseline_code: loaded.baseline.baseline_code, base_snapshot: task.base_snapshot,
           };
-          await tx.update(schema.tasks).set({ requirement_baseline_id: loaded.row.id, source_requirement_revision_id: revisionId,
-            base_snapshot: task.base_snapshot + 1 }).where(eq(schema.tasks.id, task.id));
-          for (const entry of updatedLinkRevisions) {
-            await tx.update(schema.taskRequirements).set({ source_requirement_revision_id: entry.revisionId })
-              .where(eq(schema.taskRequirements.id, entry.linkId));
+          await tx.update(schema.tasks).set({
+            requirement_baseline_id: loaded.row.id, source_requirement_revision_id: revisionId,
+            source_document_revision_id: null, base_snapshot: task.base_snapshot + 1,
+          }).where(eq(schema.tasks.id, task.id));
+          if (links.some(link => link.id !== null)) {
+            const { taskRequirements, requirementBaselineItems } = schema;
+            await tx.update(taskRequirements).set({ source_requirement_revision_id: requirementBaselineItems.requirement_revision_id, source_document_revision_id: null })
+              .from(requirementBaselineItems).where(and(
+                eq(taskRequirements.task_id, task.id),
+                eq(requirementBaselineItems.baseline_id, loaded.row.id),
+                eq(requirementBaselineItems.requirement_id, taskRequirements.requirement_id),
+              ));
           }
           await insertAudit(tx, toAuditEvent({ principal_id: principal.id,
             entity_type: 'task', entity_id: task.id, base_snapshot: task.base_snapshot, action: 'task.baseline_bound',

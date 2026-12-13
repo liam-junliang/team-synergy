@@ -4,6 +4,7 @@ import type {
   PersonalWikiGraphView,
   ProjectWikiGraphView,
   ProjectWikiLinkView,
+  ProjectWikiNode,
   ProjectWikiNodeSourceView,
   UpdateProjectWikiLinkInput,
 } from '../../../packages/contracts/src/wiki-graph';
@@ -30,8 +31,16 @@ export type {
 export const projectWikiGraphKey = (ownerCode: string, projectCode: string) =>
   ['project-wiki-graph', ownerCode, projectCode] as const;
 
-export const projectWikiNodeSourceKey = (ownerCode: string, projectCode: string, nodeKey: string) =>
-  ['project-wiki-node-source', ownerCode, projectCode, nodeKey] as const;
+type SourceVersion = Pick<ProjectWikiNode, 'kind' | 'state' | 'sourceCitation' | 'revision'>;
+
+export const projectWikiNodeSourceKey = (ownerCode: string, projectCode: string, nodeKey: string, version?: SourceVersion) =>
+  ['project-wiki-node-source', ownerCode, projectCode, nodeKey, version?.kind, version?.state, version?.sourceCitation, version?.revision] as const;
+
+// The endpoint resolves the current source. The graph may have been read before or after that revision.
+export function matchesWikiNodeSource(node: ProjectWikiNode, source: ProjectWikiNodeSourceView) {
+  return source.nodeKey === node.key && source.kind === node.kind && source.state === node.state
+    && source.sourceCitation === node.sourceCitation && source.revision === node.revision && typeof source.body === 'string';
+}
 
 export const personalWikiGraphKey = (ownerCode: string) =>
   ['personal-wiki-graph', ownerCode] as const;

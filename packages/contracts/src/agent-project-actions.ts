@@ -222,8 +222,8 @@ export const projectActions: readonly AgentActionDefinition[] = [
     prototype_code: code,
   }, { projectObject: { kind: 'designPrototype', key: 'prototype_code' } }),
   action('create_design_prototype_link', 'design', 'POST', '/projects/:projectCode/design-prototypes', '登记已有原型链接和来源需求。', prototype),
-  action('revise_design_prototype_link', 'design', 'PATCH', '/design-prototypes/:prototype_code', '为已有链接原型追加新修订，保留历史。先读取原型确定关系和内容。', {
-    ...prototype, prototype_code: code, requirement_codes: codeList, change_summary: changeSummary,
+  action('revise_design_prototype_link', 'design', 'PATCH', '/design-prototypes/:prototype_code', '先用 get_design_prototype 读取链接与需求关联。修订时将 current_revision 作为 base_revision，冲突后核对新版本再继续。', {
+    ...prototype, prototype_code: code, base_revision: revision.optional(), requirement_codes: codeList, change_summary: changeSummary,
   }, { projectObject: { kind: 'designPrototype', key: 'prototype_code' } }),
   action('list_architecture_documents', 'design', 'GET', '/projects/:projectCode/architecture-documents', '列出架构图源和说明文档。', textQuery),
   action('create_architecture_document', 'design', 'POST', '/projects/:projectCode/architecture-documents', '创建 Mermaid 或 Draw.io 文本图源及首个修订。', {
@@ -233,8 +233,9 @@ export const projectActions: readonly AgentActionDefinition[] = [
     ...architecture, document_code: code, base_revision: revision, title: inputText(512).optional(), change_summary: changeSummary,
   }, { projectObject: { kind: 'architecture', key: 'document_code' } }),
 
-  action('list_project_defects', 'defects', 'GET', '/defects', '列出本项目缺陷及复现、预期、实际和证据。', {
-    status: DefectStatusSchema.optional(), feature_code: code.optional(),
+  action('list_project_defects', 'defects', 'GET', '/defects', '查缺陷及证据。用 defect_code 查单个缺陷，或用 limit、offset 分页，has_more 为真时沿用 next_offset。流转前核对 round_code 和 fix_tasks 中 current_round=true 的本轮任务。', {
+    status: DefectStatusSchema.optional(), feature_code: code.optional(), defect_code: code.optional(),
+    limit: z.int().min(1).max(50).optional(), offset: z.int().min(0).max(2147483647).optional(),
   }, { projectArgument: 'project_code' }),
   action('report_defect', 'defects', 'POST', '/defects', '用操作步骤、预期结果、实际结果和文字或链接证据提交缺陷。', {
     feature_code: code, title: inputText(512), severity: DefectSeveritySchema,
@@ -245,8 +246,8 @@ export const projectActions: readonly AgentActionDefinition[] = [
     ])).min(1).max(DEFECT_EVIDENCE_MAX_ITEMS),
     description, found_in: inputText(512).optional(), related_requirement_code: code.optional(),
   }, { projectArgument: 'project_code', projectObject: { kind: 'feature', key: 'feature_code' } }),
-  action('transition_defect', 'defects', 'POST', '/defects/:defect_code/transition', '按缺陷状态机推进，修复中需提供同一缺陷的修复任务。', {
-    defect_code: code, to: DefectStatusSchema, fix_task_code: code.optional(),
+  action('transition_defect', 'defects', 'POST', '/defects/:defect_code/transition', '先用 list_project_defects 读取缺陷，将 round_code 原样传给 expected_round_code（首次为 null）。进入 fixing 需绑定该缺陷本轮未取消的修复任务，至少一个本轮任务通过验收后才能进入 retest。', {
+    defect_code: code, to: DefectStatusSchema, fix_task_code: code.optional(), expected_round_code: code.nullish(),
   }, { projectObject: { kind: 'defect', key: 'defect_code' }, destructive: true }),
 
   action('get_test_case', 'testing', 'GET', '/test-cases/:case_code', '读取测试用例、步骤和历史修订。', {

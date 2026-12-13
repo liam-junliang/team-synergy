@@ -1,16 +1,19 @@
-import { useQuery } from '@tanstack/react-query';
-import { useState } from 'react';
-import { fetchEnvelope, listProjects, listTeams, type AuthUser, type ProjectSummary } from './api';
-import { agentMemoryWorkspacePath, agentWorkspacePath, pluginWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { AgentHandleSchema } from '../../../packages/contracts/src/agent-network';
+import { useId, useRef, useState } from 'react';
+import { ProjectSwitcher } from './ProjectSwitcher';
+import { fetchEnvelope, getTask, listProjects, listTeams, type AuthUser, type ProjectSummary } from './api';
+import { agentContextForProject, agentFleetWorkspacePath, parseWorkspacePath, safeAgentReturnPath, agentMemoryWorkspacePath, agentWorkspacePath, pluginWorkspacePath, type AgentWorkspaceContext, type WorkspaceRoute } from './workspaceRouting';
 import { navigateWorkspace } from './workspaceNavigation';
 import { t } from './i18n';
 import { useLocale } from './useLocale';
 import { DeviceAuthorization } from './DeviceAuthorization';
+import { AgentChannelChoice, ProjectStart, type ProjectDiscovery, ConnectionCheck, JumpToConnectionCheck, LocalProjectBinding, safeCode, type ConnectionTarget } from './AgentStarter';
 import { AgentUsageGuide } from './AgentUsageGuide';
 import { CliInstaller } from './CliInstaller';
-import { SkillsWorkbench, type SkillLibraryTab } from './SkillsWorkbench';
+import { SkillsWorkbench, SkillSyncCommands, type SkillLibraryTab } from './SkillsWorkbench';
 import { CopyCommand, SkillError } from './SkillShared';
-import { clientConnectionUrls, cliLoginCommand, getPlatformClientConfig, PLATFORM_CLIENT_CONFIG_QUERY_KEY } from './platformClientConfig';
+import { clientConnectionUrls, cliLoginCommand, remoteMcpEndpoint, getPlatformClientConfig, PLATFORM_CLIENT_CONFIG_QUERY_KEY } from './platformClientConfig';
 import { RemoteMcpConnectionGuide } from './RemoteMcpConnectionGuide';
 import { McpConsentWorkspace } from './McpConsentWorkspace';
 import { PluginWorkbench } from './PluginWorkbench';
@@ -18,56 +21,125 @@ import { MemoryCenterWorkbench } from './MemoryCenterWorkbench';
 import { AgentCollabWorkbench } from './AgentCollabWorkbench';
 import { AgentFleetWorkbench } from './AgentFleetWorkbench';
 
-export function AgentConnectionWorkspace({ user, project, projects, setup }: { user: AuthUser; project?: ProjectSummary; projects?: ProjectSummary[]; setup?: 'capture' }) {
-  const [mode, setMode] = useState<'remote' | 'local'>(setup === 'capture' ? 'local' : 'remote');
-
-  return <>
-    <div aria-label={t('Agent 接入方式')} role="group" className="mb-4 inline-flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
-      {(['remote', 'local'] as const).map(value => <button key={value} type="button" aria-pressed={mode === value}
-        className={`rounded-lg px-4 py-2 text-sm font-semibold focus-visible:outline-cyan-600 ${mode === value ? 'bg-white text-cyan-900 shadow-sm' : 'text-slate-600 hover:text-slate-950'}`}
-        onClick={() => setMode(value)}>{t(value === 'remote' ? 'HTTP Connector（推荐）' : '本地 CLI')}</button>)}
+export function AgentConnectionWorkspace({ user, project, projects, discovery, retryProjects, setup, route, agent, identityPaused }: {
+  discovery?: ProjectDiscovery;
+  retryProjects?: () => void;
+  agent?: ConnectionTarget['agent'];
+  identityPaused?: boolean;
+  user: AuthUser; project?: ProjectSummary; projects?: ProjectSummary[]; setup?: WorkspaceRoute['agentSetup']; route?: WorkspaceRoute;
+}) {
+  const client = useQueryClient();
+  const [selected, setSelected] = useState<'remote' | 'local'>(setup ? 'local' : 'remote');
+  const mode = route ? setup ? 'local' : 'remote' : selected;
+  const current = project?.status === 'active' && safeCode(project.code)
+    && (!route?.projectCode || route.projectCode === project.code) ? project : undefined;
+  const from = safeAgentReturnPath(current && route?.agentReturnPath, current?.code);
+  const returning = parseWorkspacePath(from);
+  const taskCode = !agent && current && returning.view === 'board' ? safeCode(returning.taskCode) : undefined;
+  // A pasted link alone cannot establish that a task belongs to a project.
+  const task = useQuery({ queryKey: ['task', taskCode], queryFn: () => getTask(taskCode ?? ''), enabled: !!taskCode, retry: false });
+  const inProject = !!current && !!taskCode && task.isSuccess && task.data?.code === taskCode && task.data.project_code === current.code;
+  const triggerId = useId();
+  const channels = useRef<HTMLDivElement>(null);
+  const noProjects = !agent && !current && discovery === 'empty';
+  const target: ConnectionTarget = {
+    noProjects,
+    agent, goal: route?.agentGoal,
+    onGoalChange: route ? goal => navigateWorkspace(agentFleetWorkspacePath(route, { drawer: 'connect', setup, goal }), { replace: true }) : undefined,
+    onChooseProject: route ? () => {
+      const trigger = document.getElementById(triggerId);
+      trigger?.scrollIntoView({ block: 'start' });
+      trigger?.focus({ preventScroll: true });
+      trigger?.click();
+    } : undefined,
+    account: user.account, project: current, taskCode: inProject ? taskCode : undefined,
+    returnPath: taskCode && !inProject ? undefined : from,
+  };
+  function switchMode(value: 'remote' | 'local') {
+    const button = channels.current?.querySelector<HTMLButtonElement>(`button[value="${value}"]`);
+    if (button && button !== document.activeElement) {
+      button.focus({ preventScroll: true });
+      button.scrollIntoView({ block: 'center' });
+    }
+    if (!route) return setSelected(value);
+    navigateWorkspace(agentFleetWorkspacePath(route, { drawer: 'connect', setup: value === 'local' ? 'local' : undefined, agentCode: agent?.agent_code, goal: route.agentGoal }), { replace: true });
+  }
+  if (agent) return <>
+    <div className="mb-4 flex min-w-0 flex-wrap items-center gap-3">
+      <AgentChannelChoice ref={channels} selected={mode} onChange={switchMode} localLabel={t('本机分身')} />
+      <span className="text-sm text-slate-600 [overflow-wrap:anywhere]">{agent.display_name} · {agent.handle}</span>
     </div>
-    <section aria-label={t('两种接入方式对比')} className="mb-5 grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 text-xs shadow-sm md:grid-cols-2">
-      <div className={`rounded-xl border p-3.5 ${mode === 'remote' ? 'border-cyan-200 bg-cyan-50/40' : 'border-slate-200 bg-slate-50/50'}`}>
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-bold text-slate-900">{t('HTTP Connector（推荐）')}</h2>
-          <span className="rounded-full bg-cyan-100 px-2 py-0.5 font-semibold text-cyan-900">{t('免安装 · 浏览器 OAuth')}</span>
-        </div>
-        <dl className="mt-2.5 space-y-1.5 leading-5 text-slate-600">
-          <div><dt className="inline font-semibold text-slate-800">{t('适用场景：')}</dt><dd className="inline">{t('查项目资料、Wiki 图谱、记忆与远程任务协作，跨项目按需调用。')}</dd></div>
-          <div><dt className="inline font-semibold text-slate-800">{t('适用宿主：')}</dt><dd className="inline">{t('Claude Code、Cursor、Codex、Antigravity 等支持远程 HTTP MCP 的宿主。')}</dd></div>
-          <div><dt className="inline font-semibold text-slate-800">{t('会话采集：')}</dt><dd className="inline">{t('默认关闭，不自动上传聊天记录。')}</dd></div>
-        </dl>
+    {mode === 'remote'
+      ? <RemoteMcpConnectionGuide key={agent.agent_code} identityPaused={identityPaused} accountCode={user.code}
+        projects={projects} target={target} onLocalSetup={() => switchMode('local')} />
+      : identityPaused ? <div role="alert" className="ui-surface space-y-3 p-4 text-sm">
+        <p>{t('暂时无法核对分身和项目。请恢复连接后重试。')}</p>
+        <button type="button" className="ui-button ui-button-secondary" onClick={() => {
+          void client.invalidateQueries({ queryKey: ['agent-fleet', user.code] });
+          if (route?.projectCode) void client.invalidateQueries({ queryKey: ['project', route.projectCode] });
+        }}>{t('重试')}</button>
+      </div> : <CliConnectionGuide user={user} {...target} onRemoteSetup={() => switchMode('remote')} />}
+  </>;
+  return <>
+    <div className="mb-4 space-y-2">
+      {!agent && !current && (noProjects || discovery === 'failed')
+        ? <div className="ui-surface p-3 text-sm text-slate-700"><ProjectStart state={discovery} retry={retryProjects} /></div>
+        : route && <div className="relative flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="text-sm font-medium text-slate-700">{t('当前项目')}</span>
+        <ProjectSwitcher route={route} inline triggerId={triggerId} currentProjectName={current?.name} />
+        {current && <code className="text-xs text-slate-500 [overflow-wrap:anywhere]">{current.code}</code>}
+      </div>}
+      <p className="text-sm leading-6 text-slate-700">{t('查资料和协作选 HTTP Connector。需要在本机处理代码、工作树或会话采集时选 CLI。')}</p>
+      <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
+        <AgentChannelChoice ref={channels} selected={mode} onChange={switchMode} recommended />
+        <details className="min-w-0 flex-1 basis-44 text-xs leading-5 text-slate-600">
+          <summary className="w-fit cursor-pointer py-2 font-semibold text-cyan-800">{t('两种接入方式对比')}</summary>
+          <p>{t('无需下载 Connector 或安装 CLI。在支持远程 HTTP MCP 与 OAuth 的 Agent 中添加服务地址，完成浏览器授权后即可使用。')}</p>
+          <p className="mt-2">{t('本机 Git 工作树执行、代码交付提验、技能同步或批量命令行操作。')}</p>
+        </details>
       </div>
-      <div className={`rounded-xl border p-3.5 ${mode === 'local' ? 'border-cyan-200 bg-cyan-50/40' : 'border-slate-200 bg-slate-50/50'}`}>
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-bold text-slate-900">{t('本地 CLI')}</h2>
-          <span className="rounded-full bg-slate-200/80 px-2 py-0.5 font-semibold text-slate-700">{t('安装包 · 本机工作树')}</span>
-        </div>
-        <dl className="mt-2.5 space-y-1.5 leading-5 text-slate-600">
-          <div><dt className="inline font-semibold text-slate-800">{t('适用场景：')}</dt><dd className="inline">{t('本机 Git 工作树执行、代码交付提验、技能同步或批量命令行操作。')}</dd></div>
-          <div><dt className="inline font-semibold text-slate-800">{t('适用宿主：')}</dt><dd className="inline">{t('任意可执行终端命令的 Agent 宿主或开发者本机终端。')}</dd></div>
-          <div><dt className="inline font-semibold text-slate-800">{t('会话采集：')}</dt><dd className="inline">{t('支持按工作区显式安装 Codex / DSH / OpenCode 原生采集。')}</dd></div>
-        </dl>
-      </div>
-    </section>
-    {mode === 'remote' ? <RemoteMcpConnectionGuide key={user.code} accountCode={user.code} projects={projects} onLocalSetup={() => setMode('local')} />
-      : <CliConnectionGuide user={user} project={project} />}
+      {taskCode && !inProject && <p role="status" className="ui-help">{t(task.isPending ? '正在核对任务所属项目…' : '无法核对任务所属项目。以下只提供项目指令。')}</p>}
+    </div>
+    {mode === 'remote' ? <RemoteMcpConnectionGuide key={user.code} identityPaused={identityPaused} accountCode={user.code} projects={projects} target={target} onLocalSetup={() => switchMode('local')} />
+      : <CliConnectionGuide user={user} {...target} teamCode={current ? route?.teamCode : undefined} onRemoteSetup={() => switchMode('remote')} captureSetup={setup === 'capture'} />}
   </>;
 }
 
-export function CliConnectionGuide({ user, project }: { user: AuthUser; project?: ProjectSummary }) {
+function LocalCollaborationSetup({ agent, project, ...target }: ConnectionTarget & {
+  agent: NonNullable<ConnectionTarget['agent']>;
+}) {
+  const parsed = AgentHandleSchema.safeParse(agent.handle);
+  const projectCode = project?.status === 'active' ? safeCode(project.code) : undefined;
+  if (!parsed.success || agent.revoked_at || !safeCode(agent.agent_code) || (project && !projectCode)) {
+    return <p role="alert" className="ui-surface p-4 text-sm">{t('请返回我的 Agent，核对分身名称、状态和项目共享范围。')}</p>;
+  }
+  const command = 'tsp mcp --agent "' + parsed.data + '"' + (projectCode ? ' --project ' + projectCode + ' --lock-project' : '');
+  return <ConnectionCheck {...target} mode="local" agent={agent} project={project}>
+    <p className="ui-help">{t('在支持 stdio 的 MCP 客户端里添加下方启动命令。若已接入，直接核对客户端里的分身编码和工具。')}</p>
+    <CopyCommand command={command} />
+    <p className="ui-help">{t(projectCode
+      ? '这条命令固定当前项目。只需查目录时，在末尾加 --read-only。只读会话无法收发消息。'
+      : '私聊时不要指定项目。先在网页确认对方是本账号下另一个分身，发送前再次核对目标。')}</p>
+    <p className="ui-help">{t('本机分身专用于协作。普通 tsp mcp 提供资料与记忆工具，需要另行配置。')}</p>
+  </ConnectionCheck>;
+}
+
+export function CliConnectionGuide({ user, project, taskCode, returnPath, teamCode, captureSetup, onRemoteSetup, ...verification }: ConnectionTarget & { user: AuthUser; teamCode?: string; captureSetup?: boolean; onRemoteSetup?: () => void }) {
   const settings = useQuery({ queryKey: PLATFORM_CLIENT_CONFIG_QUERY_KEY, queryFn: getPlatformClientConfig, retry: false });
   if (settings.isPending) return <p role="status" className="p-6 text-sm text-slate-500">{t('正在读取平台接入配置…')}</p>;
   if (settings.isError) return <div className="space-y-3"><SkillError error={settings.error} /><button type="button" className="ui-button ui-button-secondary" onClick={() => void settings.refetch()}>{t('重新读取接入配置')}</button></div>;
   const currentOrigin = typeof window === 'undefined' ? 'https://platform.example.com' : window.location.origin;
   const { apiUrl } = clientConnectionUrls(settings.data, currentOrigin);
-  const projectCode = project?.code;
-  return <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_300px]">
-    <div className="space-y-5">
-      <CliInstaller apiUrl={apiUrl} />
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <h2 className="text-base font-bold">2. {t('授权本机设备')}</h2>
+  const projectCode = project?.status === 'active' ? safeCode(project.code) : undefined;
+  const capturePanel = <LocalAgentSetup key={`${user.code}:${projectCode ?? ''}`} accountCode={user.code} projectCode={projectCode}
+    teamCode={projectCode ? teamCode : undefined} agentReturnPath={projectCode ? returnPath : undefined} expanded={captureSetup} />;
+  return <div className="grid items-start gap-4 lg:grid-cols-2">
+    {captureSetup && <div className="min-w-0 lg:col-span-2">{capturePanel}</div>}
+    <div className="min-w-0 space-y-4">
+      <JumpToConnectionCheck />
+      <CliInstaller apiUrl={apiUrl} onRemoteSetup={!captureSetup && remoteMcpEndpoint(settings.data, currentOrigin) ? onRemoteSetup : undefined} />
+      <section className="ui-surface p-4 sm:p-5">
+        <h2 className="ui-section-title">2. {t('授权本机设备')}</h2>
         <p className="mb-4 mt-2 text-sm leading-6 text-slate-500">{t('执行后会打开浏览器。登录平台、核对终端中的授权码并确认，即可授权当前 CLI；无需管理员签发令牌。')}</p>
         <CopyCommand command={cliLoginCommand(settings.data, currentOrigin)} />
         <p className="mt-3 text-xs leading-5 text-slate-500">{t('接入地址由系统管理员统一配置；未配置时使用当前站点地址。')}</p>
@@ -78,32 +150,39 @@ export function CliConnectionGuide({ user, project }: { user: AuthUser; project?
           <p className="mt-2 text-xs leading-5 text-slate-500">{t('tsp doctor 会一次检查可执行文件路径、PATH 重复项、登录凭据与平台接口连通耗时。')}</p>
         </div>
       </section>
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <h2 className="text-base font-bold">3. {t('选择项目与检查连接')}</h2>
-        <p className="mb-4 mt-2 text-sm leading-6 text-slate-500">{project ? t('以下命令直接指定所选项目，无需先绑定工作目录。') : t('连接后先列出可访问项目，再为读取工具传入 projectCode。')}</p>
-        <CopyCommand command={`tsp tools call get_connection_context\ntsp project list\ntsp task list --assigned-to me${projectCode ? `\ntsp docs index --project ${projectCode} --limit 10` : '\ntsp tools call list_projects'}`} />
-        <p className="mt-2 text-xs leading-5 text-slate-500">{t('CLI 按当前账号权限访问项目。projectCode 只影响本次工具调用，工作区绑定是可选默认值。')}</p>
-        <details className="mt-4 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
-          <summary className="cursor-pointer text-sm font-semibold">{t('可选：绑定本机工作区')}</summary>
-          <p className="mb-3 mt-2 text-xs leading-5 text-slate-500">{t('经常在同一目录使用 CLI 时，可保存默认项目；启用会话采集前必须核对工作区绑定。')}</p>
-          {projectCode ? <CopyCommand command={`tsp project bind ${projectCode}\ntsp project current\ntsp docs index --limit 10`} /> : <p className="text-xs text-slate-500">{t('先在右上角选择项目，再复制对应的绑定命令。')}</p>}
+    </div>
+    <div className="min-w-0 space-y-4">
+      {verification.agent ? <LocalCollaborationSetup {...verification} agent={verification.agent} project={project} returnPath={returnPath} /> : <>
+      <ConnectionCheck {...verification} mode="local" account={user.account} project={project} taskCode={taskCode} returnPath={returnPath}>
+        <details className="text-sm">
+          <summary className="cursor-pointer font-semibold text-cyan-800">{t('直接在终端验证')}</summary>
+          <p className="mb-4 mt-2 text-sm leading-6 text-slate-500">{projectCode ? t('以下命令直接指定所选项目，无需先绑定工作目录。') : t('连接后先列出可访问项目，再为读取工具传入 projectCode。')}</p>
+          <CopyCommand command={projectCode ? `tsp auth whoami\ntsp tools call get_project_delivery_brief --project ${projectCode}\ntsp task list --project ${projectCode} --assigned-to me\ntsp docs index --project ${projectCode} --limit 10`
+            : 'tsp tools call get_connection_context\ntsp project list'} />
+          <p className="mt-2 text-xs leading-5 text-slate-500">{t('CLI 按当前账号权限访问项目。projectCode 只影响本次工具调用，工作区绑定是可选默认值。')}</p>
         </details>
-      </section>
-      <LocalAgentSetup key={`${user.code}:${projectCode ?? ''}`} accountCode={user.code} projectCode={project?.status === 'active' ? projectCode : undefined} />
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-label={t('CLI 使用说明')}>
-        <h2 className="text-base font-bold">{t('通过 CLI 调用工具')}</h2>
+      </ConnectionCheck>
+      <details className="ui-surface p-4">
+        <summary className="cursor-pointer text-sm font-semibold">{t('可选：绑定本机工作区')}</summary>
+        <p className="mb-3 mt-2 text-xs leading-5 text-slate-500">{t('经常在同一目录使用 CLI 时，可保存默认项目；启用会话采集前必须核对工作区绑定。')}</p>
+        {projectCode ? <LocalProjectBinding projectCode={projectCode} /> : <p className="text-xs text-slate-500">{t('在接入页上方选择项目后，这里会显示绑定命令。')}</p>}
+      </details>
+      {!captureSetup && capturePanel}
+      <details className="ui-surface p-4" aria-label={t('CLI 使用说明')}>
+        <summary className="cursor-pointer text-sm font-semibold">{t('通过 CLI 调用工具')}</summary>
         <p className="mb-3 mt-2 text-sm leading-6 text-slate-500">{t('先查看工具目录和检索说明，再用 --project 或输入中的 projectCode 指定项目；已有工作区绑定时也可沿用默认项目。')}</p>
         <CopyCommand command={`tsp tools list\ntsp memory guidance\ntsp tools call ${projectCode ? `read_code_catalog --project ${projectCode}` : 'list_projects'}`} />
         <p className="mt-4 text-xs leading-5 text-slate-500">{t('接入后先检查项目资料目录或代码目录，确认返回的是当前项目。个人记忆仅本人可见，工作偏好不代表提交、推送或合并授权。')}</p>
-      </section>
-      <details className="rounded-2xl border border-cyan-200 bg-cyan-50/50 p-5">
-        <summary className="cursor-pointer text-base font-bold">{t('可选：同步项目技能')}</summary>
+      </details>
+      <details className="ui-surface p-4">
+        <summary className="cursor-pointer text-sm font-semibold">{t('可选：同步项目技能')}</summary>
         <p className="mb-4 mt-3 text-sm leading-6 text-slate-600">{t('项目管理员在技能库固定采用的版本；本机同步只下载已启用且当前仍有授权的技能。')}</p>
-        {projectCode ? <CopyCommand command={`tsp skill list --project ${projectCode}\ntsp skill sync --project ${projectCode} --check\ntsp skill sync --project ${projectCode}`} /> : <p className="mb-3 text-sm text-slate-500">{t('先在右上角选择项目，再复制对应的绑定命令。')}</p>}
+        {projectCode ? <SkillSyncCommands projectCode={projectCode} />
+          : <p className="mb-3 text-sm text-slate-500">{t('先选择项目，再查看技能同步命令。')}</p>}
         <p className="text-xs leading-5 text-slate-500">{t('同步不会执行包内脚本；遇到本地修改或同名文件会报告冲突并保留原文件。')}</p>
       </details>
-      <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <h2 className="text-base font-bold">{t('常见问题')}</h2>
+      <details className="ui-surface p-4">
+        <summary className="cursor-pointer text-sm font-semibold">{t('常见问题')}</summary>
         <dl className="mt-4 space-y-4 text-sm">
           <div><dt className="font-semibold">{t('找不到 tsp 命令')}</dt><dd className="mt-1 text-slate-500">{t('重开终端以加载 PATH；仍不可用时，按安装脚本输出的路径运行 tsp，或重新执行安装脚本。')}</dd></div>
           <div><dt className="font-semibold">{t('认证或项目访问失败')}</dt><dd className="mt-1 text-slate-500">{t('先执行 tsp auth whoami 核对账号，再检查 API 地址、设备授权和项目成员权限。初始密码需要先修改。')}</dd></div>
@@ -111,9 +190,9 @@ export function CliConnectionGuide({ user, project }: { user: AuthUser; project?
           <div><dt className="font-semibold">{t('需要自动整理会话')}</dt><dd className="mt-1 text-slate-500">{t('HTTP Connector 和 CLI 提供按需调用的工具。会话采集需本人单独启用对应宿主的 Hook 或插件；连接成功不代表聊天已保存。')}</dd></div>
           <div><dt className="font-semibold">{t('技能不可同步')}</dt><dd className="mt-1 text-slate-500">{t('检查项目是否启用该版本、共享是否有效，以及新增外部成员后是否需要源管理员扩大授权。')}</dd></div>
         </dl>
-      </section>
+      </details>
+      </>}
     </div>
-    <aside className="space-y-4 xl:sticky xl:top-0"><section className="rounded-2xl border border-slate-200 bg-white p-5"><p className="text-xs font-semibold text-cyan-700">{t('当前身份')}</p><h2 className="mt-2 font-bold">{user.display_name}</h2><p className="text-xs text-slate-500">@{user.account}</p><p className="mt-4 text-xs text-slate-500">{t('当前项目')}</p><p className="mt-1 break-words font-semibold">{project?.name ?? t('尚未选择项目')}</p><a href="/account" className="ui-context-action mt-4 inline-block">{t('前往个人设置')}</a></section></aside>
   </div>;
 }
 
@@ -126,7 +205,7 @@ const localHarnesses = [
 
 type CapturePreflight = { serviceEnabled: boolean; allowed: boolean; reason: 'memory_capture_disabled' | 'memory_forbidden' | null };
 
-function LocalAgentSetup({ accountCode, projectCode }: { accountCode: string; projectCode?: string }) {
+function LocalAgentSetup({ accountCode, projectCode, teamCode, agentReturnPath, expanded }: AgentWorkspaceContext & { accountCode: string; expanded?: boolean }) {
   const [harness, setHarness] = useState<(typeof localHarnesses)[number]['value']>('codex');
   const [capture, setCapture] = useState(false);
   const captureAvailable = harness !== 'claudecode';
@@ -146,8 +225,8 @@ function LocalAgentSetup({ accountCode, projectCode }: { accountCode: string; pr
   else if (preflight.isSuccess && preflight.data?.reason === 'memory_capture_disabled') checkMessage = t('平台尚未开启会话采集服务。');
   else if (preflight.isSuccess && preflight.data?.reason === 'memory_forbidden') checkMessage = t('当前账号没有此项目的会话采集权限。');
 
-  return <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-labelledby="local-agent-setup-title">
-    <h2 id="local-agent-setup-title" className="text-base font-bold">4. {t('可选：配置会话采集')}</h2>
+  return <details open={expanded} className="ui-surface p-4">
+    <summary className="cursor-pointer text-sm font-semibold">{t('可选：配置会话采集')}</summary>
     <p className="mt-2 text-sm leading-6 text-slate-600">{t('Connector 读取记忆无需本地采集。只有你决定保存当前工作区的新会话时，才安装对应宿主的 Hook 或插件。')}</p>
     <label className="ui-field-label mt-3 block max-w-xs">{t('Agent 宿主')}
       <select className="form-control mt-2" value={harness} onChange={event => {
@@ -180,22 +259,22 @@ function LocalAgentSetup({ accountCode, projectCode }: { accountCode: string; pr
       </div>
     </details>}
     <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600">{t('未内置采集 Hook 的宿主（如 Antigravity、Cursor 或其他自定义宿主）无需安装本机采集，可直接通过 HTTP Connector 或 tsp 按需读写项目与个人记忆。')}</p>
-    <a className="ui-context-action mt-3 inline-block" href={agentMemoryWorkspacePath({ projectCode }, { view: 'processing' })}>{t('在记忆中心查看采集结果')}</a>
-    {!projectCode && <p className="mt-3 text-sm text-slate-600">{t('先在页首选择一个已启用项目，再配置会话采集。')}</p>}
-  </section>;
+    <a className="ui-context-action mt-3 inline-block" href={agentMemoryWorkspacePath({ projectCode, teamCode, agentReturnPath }, { view: 'processing' })}>{t('在记忆中心查看采集结果')}</a>
+    {!projectCode && <p className="mt-3 text-sm text-slate-600">{t('在接入页上方选择一个已启用的项目，再配置会话采集。')}</p>}
+  </details>;
 }
 
-export function AgentWorkspace({ route, user, guideProject }: { route: WorkspaceRoute; user: AuthUser; guideProject?: ProjectSummary }) {
+export function AgentWorkspace({ route, user, guideProject, guideProjectPaused }: { route: WorkspaceRoute; user: AuthUser; guideProject?: ProjectSummary; guideProjectPaused?: boolean }) {
   useLocale();
   if (route.agentTab === 'authorize') return <DeviceAuthorization key={route.authorizationCode ?? ''} user={user} code={route.authorizationCode} />;
   if (route.agentTab === 'mcp-consent') return <McpConsentWorkspace key={`${user.code}:${route.mcpConsentRequest ?? ''}`} request={route.mcpConsentRequest} user={user} />;
-  if (route.agentTab === 'fleet') return <AgentFleetRoute route={route} user={user} project={guideProject} />;
-  if (route.agentTab === 'collab' || !route.agentTab) return <AgentCollabWorkbench route={route} user={user} project={guideProject} />;
+  if (route.agentTab === 'fleet') return <AgentFleetRoute route={route} user={user} project={guideProject} projectPaused={guideProjectPaused} />;
+  if (route.agentTab === 'collab' || !route.agentTab) return <AgentCollabWorkbench route={route} user={user} project={guideProjectPaused ? undefined : guideProject} />;
   if (route.agentTab === 'plugins') {
     const view = route.pluginView ?? 'market';
     return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50">
       <section className="mx-auto max-w-[1440px] p-4 sm:p-6">
-        <h1 className="mb-5 text-2xl font-bold text-slate-900">{t('插件')}</h1>
+        <h1 className="ui-page-title mb-5">{t('插件')}</h1>
         <PluginWorkbench key={[user.code, view, route.projectCode, route.pluginCode, route.pluginRevision, route.pluginSkillCode].join(':')}
           accountCode={user.code} view={view} projectCode={route.projectCode} project={guideProject}
           initialCode={route.pluginCode} initialRevision={route.pluginRevision} initialSkillCode={route.pluginSkillCode}
@@ -211,25 +290,35 @@ export function AgentWorkspace({ route, user, guideProject }: { route: Workspace
       initialProject={route.projectCode}
       initialTab={route.memoryView ?? (route.projectCode ? 'projects' : 'overview')}
       initialNodeKey={route.memoryNode}
+      initialExperienceCode={route.experienceCode}
+      showSources={route.memorySources}
+      showTree={route.memoryTree}
       personalProject={route.personalMemoryProject}
       embeddedInAgent
+      teamCode={route.teamCode}
+      agentReturnPath={route.agentReturnPath}
       onRouteChange={next => navigateWorkspace(agentMemoryWorkspacePath(
-        { projectCode: next.projectCode, teamCode: route.teamCode, agentReturnPath: route.agentReturnPath },
-        { view: next.tab, node: next.nodeKey, sourceProject: route.personalMemoryProject },
+        agentContextForProject(route, next.projectCode),
+        { view: next.tab, node: next.nodeKey, experienceCode: next.experienceCode, showSources: next.showSources, showTree: next.showTree, sourceProject: route.personalMemoryProject },
       ))}
     />;
   }
   return <AgentLibraryWorkspace route={route} user={user} />;
 }
 
-function AgentFleetRoute({ route, user, project }: { route: WorkspaceRoute; user: AuthUser; project?: ProjectSummary }) {
+function AgentFleetRoute({ route, user, project, projectPaused }: { route: WorkspaceRoute; user: AuthUser; project?: ProjectSummary; projectPaused?: boolean }) {
   const projects = useQuery({
     queryKey: ['projects', 'agent', user.code],
     queryFn: () => listProjects(),
-    enabled: route.agentDrawer === 'connect',
+    enabled: !route.projectCode || route.agentDrawer === 'connect',
   });
-  return <AgentFleetWorkbench route={route} user={user} project={project}
-    connection={<AgentConnectionWorkspace key={route.agentSetup} setup={route.agentSetup} user={user} project={project} projects={projects.data} />}
+  const discovery = projects.isError || projects.isPaused ? 'failed' : projects.isPending ? 'pending'
+    : projects.data.length ? 'available' : 'empty';
+  const retryProjects = () => void projects.refetch();
+  return <AgentFleetWorkbench route={route} user={user} project={project} discovery={discovery} retryProjects={retryProjects}
+    connection={(agent, paused) => <AgentConnectionWorkspace key={JSON.stringify([user.code, project?.code, agent?.agent_code])}
+      discovery={discovery} retryProjects={retryProjects}
+      agent={agent} identityPaused={paused || projectPaused} route={route} setup={route.agentSetup} user={user} project={project} projects={projects.isSuccess && !projects.isPaused ? projects.data : undefined} />}
     guide={<AgentUsageGuide route={route} project={project} />} />;
 }
 
@@ -249,7 +338,7 @@ function AgentLibraryWorkspace({ route, user }: { route: WorkspaceRoute; user: A
   const team = teams.data?.find(item => item.code === route.teamCode) ?? (!route.teamCode ? teams.data?.find(item => item.code === project?.team_code) : undefined);
   const projectIssue = route.projectCode && projects.isSuccess && !project ? t('无法访问所选项目，请切换到有权限的项目。') : undefined;
   return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50"><section className="mx-auto max-w-[1440px] p-4 sm:p-6">
-    <header className="mb-6"><p className="text-xs font-bold tracking-[0.16em] text-cyan-700">AGENT WORKSPACE</p><h1 className="mt-1 text-2xl font-bold text-slate-950">{t('技能库')}</h1><p className="mt-2 text-sm text-slate-500">{t('管理可用技能、项目固定版本和本机同步。')}</p></header>
+    <header className="mb-6"><h1 className="ui-page-title">{t('技能库')}</h1><p className="ui-page-description">{t('管理可用技能、项目固定版本和本机同步。')}</p></header>
     <SkillError error={projects.error || teams.error} />
     <SkillsWorkbench key={user.code + ':' + (route.skillCode ?? '')} initialSkillCode={route.skillCode} initialTab={initialTab} project={project} team={team} projects={projects.data} teams={teams.data} projectIssue={projectIssue}
       onProjectChange={(code, view) => navigateWorkspace(skillLibraryContextPath({ ...route, projectCode: code || undefined }, view))}

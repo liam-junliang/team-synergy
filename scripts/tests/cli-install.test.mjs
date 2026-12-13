@@ -14,12 +14,48 @@ const { registerCliDistributionRoutes } = await import('../../apps/core-api/dist
 const distribution = process.env.TEST_CLI_DIST_DIR;
 function execute(command, args, env = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { windowsHide: true, env: { ...process.env, ...env } });
+    const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } });
     let stdout = ''; let stderr = ''; child.stdout.on('data', (data) => { stdout += data; }); child.stderr.on('data', (data) => { stderr += data; }); child.on('error', reject); child.on('exit', (code) => resolve({ code, stdout, stderr }));
   });
 }
 function powershell(args, env = {}) {
   return execute('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', ...args], env);
+}
+
+async function exercisePowerShellPipes({ address, temporary, installDir, releaseRoot, drafts }) {
+  const text = "O'Reilly 的到货提醒 🧭 与 --flag 及引号 \"报价\"。";
+  const title = "O'Reilly 订单";
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $OutputEncoding = [Text.Encoding]::ASCII
+    $params = 'task', 'create', '--feature', 'FEATURE', '--title', $env:TEST_TITLE, '--profile', 'builder', '--source', 'ad-hoc', '--acceptance-file', '-'
+    $json = ConvertTo-Json -Compress -InputObject @(@{ id = 'AC,1'; text = $env:TEST_TEXT * 4096 })
+    foreach ($shim in @($env:INSTALLED_SHIM, $env:ARCHIVE_SHIM)) {
+      $json | & $shim @params
+      if ($LASTEXITCODE -ne 0) { throw "Pipeline failed in $shim" }
+      if ($OutputEncoding.CodePage -ne 20127 -or $env:TSP_ARGV_JSON -ne '[]') { throw 'Shell settings changed' }
+      'invalid json' | & $shim @params | Out-Null
+      if ($LASTEXITCODE -ne 1) { throw 'Lost CLI error exit code' }
+    }
+    exit 0`;
+  for (const shell of ['powershell.exe', 'pwsh.exe']) {
+    const result = await execute(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+      INSTALLED_SHIM: path.join(installDir, 'bin/tsp.ps1'), ARCHIVE_SHIM: path.join(releaseRoot, 'tsp.ps1'),
+      TSP_API_URL: address + '/api', TSP_HOME: path.join(temporary, 'pipeline'), TSP_ARGV_JSON: '[]',
+      TEST_TEXT: text, TEST_TITLE: title,
+    }).catch(error => {
+      if (shell === 'pwsh.exe' && error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!result) continue;
+    assert.equal(result.code, 0, result.stderr + result.stdout);
+    assert.equal(drafts.length, 2);
+    for (const draft of drafts.splice(0)) {
+      assert.equal(draft.title, title);
+      assert.equal(draft.acceptance[0].id, 'AC,1');
+      assert.ok(draft.acceptance[0].text === text.repeat(4096), shell + ' changed UTF-8 input');
+    }
+  }
 }
 
 async function exerciseUpdater({ served, manifest, artifact, installDir, temporary, runTsp, runTspd }) {
@@ -98,6 +134,8 @@ test('Windows platform installation works without source, preserves configuratio
   await writeFile(path.join(served, 'manifest.json'), JSON.stringify(manifest));
   for (const name of ['install.ps1', 'install.sh']) await copyFile(path.join(root, 'scripts/cli-install', name), path.join(served, name));
   const app = Fastify(); await app.register(async (instance) => registerCliDistributionRoutes(instance, { directory: served }), { prefix: '/api' });
+  const drafts = [];
+  app.post('/api/tasks', async request => { drafts.push(request.body); return { ok: true, data: { status: 'draft' } }; });
   const address = await app.listen({ port: 0, host: '127.0.0.1' });
   t.after(async () => { await app.close(); await rm(temporary, { recursive: true, force: true }); });
   const installDir = path.join(temporary, 'installed CLI');
@@ -113,6 +151,7 @@ test('Windows platform installation works without source, preserves configuratio
   assert.match(first.stdout, /tsp\.ps1/);
   assert.equal((await powershell(['-Command', '& $env:TSP_TEST_RUNTIME --version'], { TSP_TEST_RUNTIME: path.join(releaseRoot, 'runtime/node.exe') })).stdout.trim(), `v${artifact.node_version}`);
   assert.ok((await readFile(path.join(releaseRoot, 'apps/tspd/dist/index.js'), 'utf8')).length > 100);
+  await exercisePowerShellPipes({ address, temporary, installDir, releaseRoot, drafts });
   const runShim = (shim) => (args, env) => powershell(['-Command', '$tspArgs = $env:TSP_TEST_ARGS -split " "; & $env:TSP_TEST_SHIM @tspArgs'], {
     ...env, TSP_TEST_SHIM: path.join(installDir, `bin/${shim}.cmd`), TSP_TEST_ARGS: args.join(' '),
   });

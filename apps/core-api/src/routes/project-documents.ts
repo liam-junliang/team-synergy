@@ -86,9 +86,19 @@ export function registerProjectDocumentRoutes(app: FastifyInstance, db: Db): voi
     },
   );
 
-  app.get<{ Params: { document_code: string } }>('/handoff-documents/:document_code', async (request) => (
-    await uc.getDocument(request.params.document_code, principalOf(request))
-  ));
+  app.get<{ Params: { document_code: string }; Querystring: { history?: 'metadata' } }>(
+    '/handoff-documents/:document_code',
+    { schema: { querystring: { type: 'object', properties: { history: { type: 'string', enum: ['metadata'] } } } } },
+    request => uc.getDocument(request.params.document_code, principalOf(request), { history: request.query.history }),
+  );
+
+  app.get<{ Params: { document_code: string; revision: string } }>(
+    '/handoff-documents/:document_code/revisions/:revision',
+    request => {
+      const raw = request.params.revision;
+      return uc.getRevision(request.params.document_code, principalOf(request), /^[1-9][0-9]*$/.test(raw) ? Number(raw) : NaN);
+    },
+  );
 
   app.patch<{ Params: { document_code: string }; Body: Record<string, unknown> }>(
     '/handoff-documents/:document_code',

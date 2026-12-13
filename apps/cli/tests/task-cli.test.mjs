@@ -110,6 +110,16 @@ test('CLI: task create --baseline selects a frozen revision through the API', as
     const [stored] = await ctx.db.select().from(schema.tasks).where(eq(schema.tasks.code, created.data.task_code));
     assert.equal(stored.requirement_baseline_id, baseline.id);
     assert.equal(stored.source_requirement_revision_id, revision.id);
+    const byRequirement = await ctx.runCli(['task', 'list', '--project', fixture.project.code, '--requirement', requirement.code, '--all', '--limit', '1'],
+      { TSP_TOKEN: token, TSP_PRINCIPAL_CODE: '' });
+    assert.equal(byRequirement.status, 0, byRequirement.out || byRequirement.err);
+    const page = JSON.parse(byRequirement.out);
+    assert.equal(page.total, 1);
+    assert.equal(page.has_more, false);
+    assert.deepEqual(page.data.map(item => item.task_code), [created.data.task_code]);
+    const invalid = await ctx.runCli(['task', 'list', '--project', fixture.project.code, '--requirement', '  ', '--all'],
+      { TSP_TOKEN: token, TSP_PRINCIPAL_CODE: '' });
+    assert.equal(JSON.parse(invalid.out).error.code, 'validation_failed');
   } finally { await ctx.cleanup(); }
 });
 
@@ -156,7 +166,47 @@ test('CLI：task assign 成功（draft → assigned，快照推进）', async ()
   }
 });
 
-test('CLI：非 Owner assign 被拒绝 exit 1 + 结构化 error', async () => {
+test('CLI：项目管理员能锁定编辑与分派的任务快照，旧版本或非法输入不写入', async () => {
+  const ctx = await createHttpTestContext(import.meta.url);
+  try {
+    const { task, project, member } = await seedTaskFixture(ctx.db);
+    const admin = await insertUser(ctx.db, { code: testCode(106), account: 'project.admin', displayName: 'admin' });
+    await insertMember(ctx.db, { principalId: admin.id, projectId: project.id, role: 'admin', displayName: 'admin' });
+    async function command(action, snapshot, ...fields) {
+      const res = await ctx.runCli(['task', action, task.code, '--base-snapshot', snapshot, ...fields], { TSP_PRINCIPAL_CODE: admin.code });
+      assert.ok(res.out, res.err);
+      const result = JSON.parse(res.out);
+      assert.equal(res.status, result.ok ? 0 : 1);
+      return result;
+    }
+    const edit = await command('update', '0', '--brief', '更新后的交付范围');
+    assert.equal(edit.ok, true, JSON.stringify(edit.error));
+    assert.equal(edit.data.base_snapshot, 1);
+    assert.equal(edit.data.title, task.title);
+    assert.equal((await command('update', '0', '--title', '旧版修改')).error.code, 'base_snapshot_mismatch');
+    assert.equal((await command('update', '1.5', '--brief', '错误快照')).error.code, 'base_snapshot_required');
+    // A concurrent edit may land after the CLI reads the task but before the PATCH is processed.
+    const delayed = await fetch(`${ctx.apiUrl}/tasks/${task.code}/contract`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'x-principal-code': admin.code },
+      body: JSON.stringify({ base_snapshot: 0, title: '迟到的表单', brief: '旧范围', acceptance: JSON.parse(task.acceptance) }),
+    });
+    assert.equal((await delayed.json()).error.code, 'base_snapshot_mismatch');
+    const assign = snapshot => command('assign', snapshot, '--assignee', member.code);
+    assert.equal((await assign('0')).error.code, 'base_snapshot_mismatch');
+    assert.equal((await assign('1x')).error.code, 'base_snapshot_required');
+    assert.equal((await assign('1')).data.base_snapshot, 2);
+    const [saved] = await ctx.db.select().from(schema.tasks).where(eq(schema.tasks.id, task.id));
+    assert.equal(saved.base_snapshot, 2);
+    assert.equal(saved.title, task.title);
+    assert.equal(saved.brief, '更新后的交付范围');
+    assert.equal(saved.assignee_principal_id, member.id);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('CLI：普通成员 assign 被拒绝 exit 1 + 结构化 error', async () => {
   const ctx = await createHttpTestContext(import.meta.url);
   try {
     const fixture = await seedTaskFixture(ctx.db);

@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { asc, eq } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import { schema } from '@team-synergy/persistence';
 import { createArchitectureDocumentUseCases, createProjectDocumentUseCases, createRequirementDocumentUseCases } from '../dist/index.js';
-import { insertUser, seedWorkspaceProject, useTestDb } from './test-db.mjs';
+import { insertProject, insertUser, seedWorkspaceProject, useTestDb } from './test-db.mjs';
 
 const fixture = useTestDb(import.meta.url);
 
@@ -29,6 +30,25 @@ async function seededDb() {
   });
   return { db, ...seeded, outsider };
 }
+
+test('shared document readers keep the same generated summary and outline for identical Markdown', async () => {
+  const { db, project, users } = await seededDb();
+  const library = createProjectDocumentUseCases(db);
+  const docs = createRequirementDocumentUseCases(db);
+  const base = { projectCode: project.code, principalCode: users.author.code, title: 'Rules',
+    content: '# **Delivery**\r\n\r\n- Note\r\n\r\n## 时间 & Store\r\n\r\n##### Ignored' };
+  const ordinary = await library.createDocument({ ...base, kind: 'doc' });
+  const requirement = await docs.createDocument({ ...base, moduleKey: 'AUTHMODULE' });
+  for (const [api, document] of [[library, ordinary], [docs, requirement]]) {
+    assert.equal(document.ok, true, JSON.stringify(document.error));
+    assert.equal(document.data.summary, 'Note');
+    const detail = await api.getDocument(document.data.document_code, base.principalCode);
+    assert.deepEqual(detail.data.outline, [
+      { title: 'Delivery', anchor: 'delivery', level: 1 },
+      { title: '时间 & Store', anchor: '时间-store', level: 2 },
+    ]);
+  }
+});
 
 test('交接文档库：多级文件夹组织前后端接口文档', async () => {
   const ctx = await seededDb();
@@ -211,7 +231,8 @@ test('需求文档在固定目录单源展示，搜索与修订实时同步并�
   assert.equal(detail.data.content, source.data.content);
   assert.equal(detail.data.source_can_edit, true);
   assert.equal(detail.data.can_edit, false);
-  assert.deepEqual(detail.data.revisions.map(({ title, ...revision }) => revision), source.data.revisions);
+  assert.deepEqual(detail.data.revisions, source.data.revisions);
+  assert.deepEqual(detail.data.revisions.map(row => row.title), ['账号说明更新', '账号说明']);
   assert.deepEqual(detail.data.revisions.map(revision => revision.revision), [2, 1]);
   assert.equal(detail.data.revisions[1].revision_code, originalRows[0].code);
   const [preserved] = await ctx.db.select().from(schema.requirementDocumentRevisions).where(eq(schema.requirementDocumentRevisions.id, originalRows[0].id));
@@ -450,4 +471,146 @@ test('same-project document revisions retain optimistic conflicts under the scop
   assert.equal(results.find(result => !result.ok).error.code, 'project_document_revision_conflict');
   const document = await uc.getDocument(created.data.document_code, ctx.users.owner.code);
   assert.equal(document.data.current_revision, 2);
+});
+
+async function measuredRead(db, action) {
+  const client = await db.$client.connect();
+  let bytes = 0, queries = 0;
+  const statements = [];
+  try {
+    const store = drizzle({ query: async (...args) => {
+      const result = await client.query(...args);
+      bytes += Buffer.byteLength(JSON.stringify(result.rows));
+      queries++;
+      return result;
+    } }, { schema, logger: { logQuery: query => statements.push(query) } });
+    const result = await action(createProjectDocumentUseCases(store), createRequirementDocumentUseCases(store));
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    return { data: result.data, bytes, queries, statements };
+  } finally {
+    client.release();
+  }
+}
+
+for (const kind of ['project', 'requirement']) {
+  test('metadata library history projects one body and author codes for 1/50 ' + kind + ' versions', async t => {
+    const { db, users, project } = await seededDb();
+    const native = kind === 'project';
+    const source = native ? createProjectDocumentUseCases(db) : createRequirementDocumentUseCases(db);
+    const documents = native ? schema.projectDocuments : schema.requirementDocuments;
+    const versions = native ? schema.projectDocumentRevisions : schema.requirementDocumentRevisions;
+    const body = '# Details\n\n' + 'x'.repeat(64 * 1024);
+    const actor = users.author.code;
+    const created = await source.createDocument({ projectCode: project.code, principalCode: actor, kind: 'doc',
+      moduleKey: 'AUTHMODULE', title: 'Guide', summary: 'Summary', content: body });
+    assert.equal(created.ok, true, JSON.stringify(created.error));
+    const code = created.data.document_code;
+    const [document] = await db.select().from(documents).where(eq(documents.code, code));
+    const measure = async () => {
+      const full = await measuredRead(db, library => library.getDocument(code, actor, { readOnly: true }));
+      const compact = await measuredRead(db, library => library.getDocument(code, actor, { history: 'metadata' }));
+      t.diagnostic(kind + ' SQL row JSON bytes at ' + full.data.current_revision + ' revisions: ' +
+        JSON.stringify({ full: full.bytes, metadata: compact.bytes, fullQueries: full.queries, metadataQueries: compact.queries }));
+      if (!native) {
+        const direct = await measuredRead(db, (_, docs) => docs.getDocument(code, actor, project.code));
+        const index = await measuredRead(db, (_, docs) => docs.getDocument(code, actor, project.code, undefined, 'metadata'));
+        t.diagnostic('requirement source SQL row JSON bytes at ' + direct.data.current_revision + ' revisions: ' +
+          JSON.stringify({ full: direct.bytes, metadata: index.bytes, fullQueries: direct.queries, metadataQueries: index.queries }));
+        assert.equal(index.data.content, compact.data.content);
+        assert.ok(index.data.revisions.every(row => !('content' in row)));
+        assert.ok(index.bytes < body.length * 1.5);
+      }
+      return { full, compact };
+    };
+    const one = await measure();
+    const updates = Array.from({ length: 49 }, (_, i) => ({
+      document_id: document.id, revision: i + 2, title: !native && i === 0 ? null : 'Guide',
+      summary: 'Summary', content: body + i, change_summary: 'Saved ' + i,
+      created_by: i % 2 ? users.author.id : users.owner.id, created_at: 't1',
+    }));
+    await db.insert(versions).values(updates);
+    await db.update(documents).set(native ? { revision: 50, content: updates.at(-1).content, updated_by: users.owner.id }
+      : { current_revision: 50 }).where(eq(documents.id, document.id));
+    const many = await measure();
+    assert.ok(many.full.bytes > one.full.bytes * 20);
+    assert.ok(many.compact.bytes < one.compact.bytes * 1.5);
+    assert.equal(many.compact.queries, one.compact.queries);
+    assert.doesNotMatch(many.compact.statements.join(' '), /password_hash|bind_token_hash/);
+    for (const { full, compact } of [one, many]) {
+      const revisions = full.data.revisions.map(({ content, ...metadata }) => metadata);
+      assert.deepEqual(compact.data, { ...full.data, revisions });
+      assert.equal(compact.data.content, full.data.revisions[0].content);
+    }
+    const single = await measuredRead(db, library => library.getRevision(code, users.reader.code, 2));
+    assert.deepEqual(single.data, { document_code: code, project_code: project.code, source_kind: kind,
+      ...many.full.data.revisions.at(-2) });
+    assert.ok(single.bytes < one.compact.bytes * 1.1);
+    assert.equal(single.data.created_by_user_code, users.owner.code);
+    if (!native) {
+      assert.equal(single.data.historical_title_unknown, true);
+      const current = await source.getDocument(code, actor, project.code, 2, 'metadata');
+      assert.equal(current.data.revisions.length, 1);
+      assert.equal(current.data.revisions[0].content, updates[0].content);
+      assert.equal(current.data.can_edit, false);
+    }
+  });
+}
+
+test('single library revisions reject foreign sources, invalid numbers and gaps before returning body data', async () => {
+  const { db, users, project, outsider, team } = await seededDb();
+  const library = createProjectDocumentUseCases(db);
+  const docs = createRequirementDocumentUseCases(db);
+  const input = { projectCode: project.code, principalCode: users.author.code, title: 'Title', content: 'Private' };
+  const ordinary = (await library.createDocument({ ...input, kind: 'doc' })).data;
+  const requirement = (await docs.createDocument({ ...input, moduleKey: 'AUTHMODULE' })).data;
+  const architecture = (await createArchitectureDocumentUseCases(db).createDocument({
+    ...input, contentKind: 'mermaid', sourceContent: 'flowchart LR\n A --> B', notesMarkdown: 'Private',
+  })).data;
+  await db.delete(schema.projectDocumentFolders);
+  for (const [source, kind] of [[ordinary, 'project'], [requirement, 'requirement']]) {
+    const get = (number, principal = users.reader.code) => library.getRevision(source.document_code, principal, number);
+    for (const number of [0, 1.1, Number.NaN, '1', Number.MAX_SAFE_INTEGER + 1]) {
+      assert.equal((await get(number)).error?.code, 'project_document_revision_invalid');
+    }
+    for (const number of [1, 2, 0]) assert.equal((await get(number, outsider.code)).error?.code, kind + '_document_forbidden');
+    assert.equal((await get(2)).error?.code, kind + '_document_revision_not_found');
+    assert.equal((await get(1)).data.source_kind, kind);
+    assert.equal((await get(1)).data.content, 'Private');
+    assert.equal((await library.getDocument(source.document_code, users.author.code, { history: 'metadata' })).data.content, 'Private');
+  }
+  const embedded = (await library.getDocument(architecture.document_code, users.reader.code, { history: 'metadata' })).data;
+  assert.equal(embedded.architecture_document.notes_markdown, 'Private');
+  assert.ok(!('content' in embedded.revisions[0]));
+  assert.ok(!('source_content' in embedded.architecture_document.revisions[0]));
+  assert.equal((await library.getRevision(architecture.document_code, users.author.code, 1)).error?.code, 'project_document_not_found');
+  assert.deepEqual(await db.select().from(schema.projectDocumentFolders), []);
+  const other = await insertProject(db, { teamId: team.id, name: 'Other' });
+  await db.insert(schema.projectDocuments).values({ project_id: other.id, code: requirement.document_code,
+    title: 'Private copy', content: 'Another project', created_by: users.owner.id, updated_by: users.owner.id,
+    created_at: 't0', updated_at: 't0' });
+  assert.equal((await library.getRevision(requirement.document_code, users.author.code, 1)).error?.code, 'project_document_forbidden');
+  assert.equal((await library.getDocument(requirement.document_code, users.author.code, { history: 'metadata' })).error?.code, 'project_document_forbidden');
+});
+
+test('native library metadata uses one snapshot for permission, head and immutable revision index', async () => {
+  const { db, project, users } = await seededDb();
+  const library = createProjectDocumentUseCases(db);
+  const original = (await library.createDocument({ projectCode: project.code, principalCode: users.author.code,
+    kind: 'doc', title: 'Original title', content: 'Original content' })).data;
+  const code = original.document_code;
+  const read = () => library.getDocument(code, users.author.code, { history: 'metadata' });
+  const saved = await read();
+  const result = await fixture.overlap(holder => holder.query('lock table project_document_revisions in access exclusive mode'),
+    read, async (holder, blocked) => {
+      assert.ok(blocked);
+      const tx = drizzle(holder, { schema });
+      await tx.update(schema.users).set({ status: 'disabled' }).where(eq(schema.users.id, users.author.id));
+      const [next] = await tx.update(schema.projectDocuments).set({ revision: 2, content: 'Later', updated_by: users.owner.id })
+        .where(eq(schema.projectDocuments.code, code)).returning();
+      await tx.insert(schema.projectDocumentRevisions).values({ document_id: next.id, revision: 2, title: next.title,
+        content: next.content, change_summary: 'Later', created_by: users.owner.id, created_at: 't2' });
+    });
+  assert.deepEqual(result, saved);
+  assert.equal((await read()).error?.code, 'user_not_found');
+  assert.equal((await library.getRevision(code, users.owner.code, 2)).data.content, 'Later');
 });

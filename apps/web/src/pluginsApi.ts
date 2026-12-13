@@ -116,13 +116,4 @@ export async function uploadPluginFile(code: string, revision: number, host: Plu
   });
 }
 
-export function safePluginExternalUrl(value: string | null | undefined) {
-  if (!value) return undefined;
-  try {
-    const url = new URL(value);
-    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url.toString();
-  } catch {
-    // Invalid and relative addresses cannot be opened as plugin sources.
-  }
-  return undefined;
-}
+export { webLink as safePluginExternalUrl } from './webLink';

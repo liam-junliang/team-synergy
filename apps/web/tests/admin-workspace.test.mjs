@@ -1,17 +1,16 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { createElement } from 'react';
+import { createElement, useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, routing, admin, navigation, settings, directory, users, api, webApi, errors, i18n;
 const originalFetch = globalThis.fetch;
 const originalWindow = globalThis.window;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   [routing, admin, navigation, settings, directory, users, api, webApi, errors, i18n] = await Promise.all(['workspaceRouting.ts', 'AdminWorkspace.tsx', 'AdminNavigation.tsx', 'SystemSettings.tsx', 'AdminTeamsProjects.tsx', 'AccountWorkbench.tsx', 'adminApi.ts', 'api.ts', 'apiError.ts', 'i18n.ts'].map(file => vite.ssrLoadModule(`/src/${file}`)));
 });
 after(async () => vite?.close());
@@ -56,6 +55,18 @@ test('admin navigation exposes configuration, team/project governance and users,
   assert.doesNotMatch(html, /需求|任务|技能库/);
   i18n.setLocale('en-US', false);
   assert.match(render(navigation.AdminNavigation, { tab: 'settings' }), /Settings/);
+});
+
+test('failed release refresh never presents the cached CLI version as currently published', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const queryKey = ['cli-release'];
+  try {
+    client.setQueryData(queryKey, release);
+    await assert.rejects(client.fetchQuery({ queryKey, queryFn: async () => { throw new Error('Offline'); } }), /Offline/);
+    const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(settings.CliReleaseStatus)));
+    assert.match(html, /Offline/);
+    assert.doesNotMatch(html, /release-one|>已发布</);
+  } finally { client.clear(); }
 });
 
 test('release status reports all six targets using actual artifacts rather than OS assumptions', () => {
@@ -115,10 +126,11 @@ test('users page uses normalized API deletion states without mislabeling users a
   const html = render(users.AccountWorkbench, {}, [[['users'], data], [['devices', 'U'], []]]);
   assert.match(html, /用户管理/); assert.match(html, /搜索账号、名称或编码/); assert.match(html, /登录会话/);
   const row = html.slice(html.indexOf('@deleted'), html.indexOf('@closing'));
-  assert.match(row, /已注销/); assert.match(row, /disabled=""[^>]*>启用<\/button>/); assert.doesNotMatch(row, /ADMIN/);
+  assert.match(row, /已注销/); assert.match(row, /disabled=""[^>]*>启用<\/button>/); assert.doesNotMatch(row, /系统管理员/);
   const pendingRow = html.slice(html.indexOf('@closing'), html.indexOf('@admin'));
-  assert.match(pendingRow, /注销中/); assert.match(pendingRow, /disabled=""[^>]*>禁用<\/button>/); assert.doesNotMatch(pendingRow, /ADMIN/);
-  assert.equal((html.match(/>ADMIN</g) ?? []).length, 1);
+  assert.match(pendingRow, /注销中/); assert.match(pendingRow, /disabled=""[^>]*>禁用<\/button>/); assert.doesNotMatch(pendingRow, /系统管理员/);
+  assert.equal((html.match(/>系统管理员</g) ?? []).length, 1);
+  assert.doesNotMatch(html, />ADMIN<|SYSTEM ADMINISTRATION/);
 });
 
 test('admin API preserves optimistic revision, reason and paginated query encoding', async () => {
@@ -149,5 +161,91 @@ test('admin copy is translated while names supplied by users stay unchanged', ()
   for (const file of ['AdminWorkspace.tsx', 'AdminNavigation.tsx', 'AdminTeamsProjects.tsx', 'SystemSettings.tsx']) {
     const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
     for (const match of source.matchAll(/'([^'\n]*[\u4e00-\u9fff][^'\n]*)'/g)) assert.ok(i18n.englishMessages[match[1]], `missing translation: ${match[1]}`);
+  }
+});
+
+test('a project access failure offers another login without showing private project data', async () => {
+  const { AuthenticatedWorkspace } = await vite.ssrLoadModule('/src/App.tsx');
+  const route = routing.parseWorkspacePath('/projects/HIDDEN/board?task=PRIVATE');
+  const session = { code: 'U', display_name: 'Display', account: 'test.reader', is_system_admin: false };
+  for (const [locale, label] of [['zh-CN', '切换账号'], ['en-US', 'Switch account']]) {
+    i18n.setLocale(locale, false);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false, staleTime: Infinity } } });
+    try {
+      await client.prefetchQuery({ queryKey: ['project', 'HIDDEN'], queryFn: async () => { throw new errors.ApiError('project_forbidden', 'SECRET', 403); } });
+      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(AuthenticatedWorkspace,
+        { route, session, onLogout() {}, onClosed() {}, onSwitchAccount() {} })));
+      assert.match(html, /test\.reader/);
+      assert.ok(html.includes(label), html);
+      assert.match(html, /href="\/teams"/);
+      assert.doesNotMatch(html, /HIDDEN|PRIVATE|SECRET/);
+    } finally { client.clear(); }
+  }
+});
+
+test('项目内正在填写的表单遇短暂断线时保留，明确撤权或首次读取失败时不使用旧权限', async () => {
+  const { AuthenticatedWorkspace } = await vite.ssrLoadModule('/src/App.tsx');
+  const session = { code: 'U', display_name: 'Display', account: 'test.reader', is_system_admin: false };
+  const elements = node => Array.isArray(node) ? node.flatMap(elements) : node?.props ? [node, ...elements(node.props.children)] : [];
+  for (const path of ['overview?repositories=1', 'defects', 'overview', 'board', 'plan', 'requirements', 'design', 'testing', 'documents']) {
+    const route = routing.parseWorkspacePath('/projects/P/' + path);
+    globalThis.window = { location: new URL('/projects/P/' + path, 'https://qa.test') };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false, staleTime: Infinity } } });
+    const key = ['project', 'P'];
+    const project = { code: 'P', name: 'Private', role: 'owner', status: 'active' };
+    client.setQueryData(key, project, { updatedAt: Date.now() + 60_000 });
+    const cache = client.getQueryCache().find({ queryKey: key, exact: true });
+    const offline = { status: 'error', error: new TypeError('Network error'), errorUpdateCount: 1 };
+    const denied = { status: 'error', error: new errors.ApiError('project_forbidden', 'Private', 403), errorUpdateCount: 2 };
+    const tree = () => AuthenticatedWorkspace({ route, session, onLogout() {}, onClosed() {}, onSwitchAccount() {} });
+    const hasHeader = view => elements(view).some(node => node.type === 'header');
+    const repository = view => elements(view).find(node => node.props.project?.code === 'P' && node.props.onClose);
+    let step = 0;
+    function Probe() {
+      const [, update] = useState(0);
+      const view = tree();
+      if (step === 0) {
+        assert.ok(hasHeader(view), path);
+        if (route.repositories) assert.ok(repository(view));
+        cache.setState(offline);
+        update(++step);
+      } else if (step === 1) {
+        assert.equal(hasHeader(view), true, path);
+        if (route.repositories) assert.equal(typeof repository(view)?.props.retry, 'function');
+        cache.setState(denied);
+        update(++step);
+      } else {
+        assert.ok(!hasHeader(view) && !repository(view));
+        step = 3;
+      }
+      return null;
+    }
+    function Initial() {
+      const view = tree();
+      assert.ok(!hasHeader(view) && !repository(view));
+      return null;
+    }
+    try {
+      const render = Component => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Component)));
+      render(Probe);
+      assert.equal(step, 3);
+      cache.setState(offline);
+      render(Initial);
+      cache.setState({ status: 'success', error: null, fetchStatus: 'fetching', dataUpdatedAt: 1 });
+      let attempted = false;
+      function FirstRefresh() {
+        const [, rerender] = useState(0);
+        const view = tree();
+        assert.equal(hasHeader(view), false, 'Unverified cache ' + path);
+        if (!attempted) {
+          attempted = true;
+          cache.setState({ ...offline, errorUpdateCount: 3, fetchStatus: 'idle' });
+          rerender(1);
+        }
+        return null;
+      }
+      render(FirstRefresh);
+      assert.equal(attempted, true);
+    } finally { client.clear(); }
   }
 });

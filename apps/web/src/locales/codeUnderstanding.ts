@@ -23,7 +23,6 @@ const codeUnderstanding: Record<string, string> = {
   '无法读取分析服务状态，请刷新后重试。': 'Could not read the analysis service status. Refresh to retry.',
   '分析服务已就绪': 'Analysis service ready',
   '服务器分析服务未配置': 'Hosted analysis service is not configured',
-  '排队中': 'Queued',
   '服务器分析中': 'Analyzing on server',
   '主线分析已发布': 'Mainline analysis published',
   '主线分析失败': 'Mainline analysis failed',

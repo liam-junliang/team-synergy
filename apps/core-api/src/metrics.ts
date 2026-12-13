@@ -18,13 +18,23 @@ export function registerMetrics(app: FastifyInstance, db: Db) {
     labelNames: ['method', 'route', 'status_code'], registers: [registry] });
   const latency = new Histogram({ name: 'tsp_http_request_duration_seconds', help: 'HTTP request duration in seconds.',
     labelNames: ['method', 'route', 'status_code'], buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10], registers: [registry] });
-  new Gauge({ name: 'tsp_db_pool_connections', help: 'Database pool connections and queued acquisitions.',
-    labelNames: ['state'], registers: [registry], collect() {
-      this.set({ state: 'total' }, db.$client.totalCount ?? 0);
-      this.set({ state: 'idle' }, db.$client.idleCount ?? 0);
-      this.set({ state: 'active' }, Math.max(0, (db.$client.totalCount ?? 0) - (db.$client.idleCount ?? 0)));
-      this.set({ state: 'waiting' }, db.$client.waitingCount ?? 0);
-    } });
+  const pool = db.$client;
+  // Injected database handles may not expose a pg pool. Omit unavailable series.
+  if (pool && [pool.totalCount, pool.idleCount, pool.waitingCount].every(Number.isSafeInteger)) {
+    new Gauge({ name: 'tsp_db_pool_connections', help: 'Database pool connections and queued acquisitions.',
+      labelNames: ['state'], registers: [registry], collect() {
+        const { totalCount, idleCount, waitingCount } = pool;
+        this.set({ state: 'total' }, totalCount);
+        this.set({ state: 'idle' }, idleCount);
+        this.set({ state: 'active' }, Math.max(0, totalCount - idleCount));
+        this.set({ state: 'waiting' }, waitingCount);
+      } });
+    const max = pool.options?.max;
+    if (Number.isSafeInteger(max) && max > 0) {
+      new Gauge({ name: 'tsp_db_pool_max_connections', help: 'Configured connection limit of this database pool.',
+        registers: [registry] }).set(max);
+    }
+  }
   const tasks = new Gauge({ name: 'tsp_tasks', help: 'Current persisted tasks by bounded status.', labelNames: ['status'], registers: [registry] });
   const jobs = new Gauge({ name: 'tsp_system_agent_jobs', help: 'Current persisted System Agent jobs by bounded status.', labelNames: ['status'], registers: [registry] });
   const success = new Gauge({ name: 'tsp_system_agent_generation_success_ratio',
@@ -36,8 +46,8 @@ export function registerMetrics(app: FastifyInstance, db: Db) {
       for (const reason of LOGIN_FAILURE_REASONS) this.inc({ reason }, rows.find(row => row.reason === reason)?.count ?? 0);
     } });
   const starts = new WeakMap<FastifyRequest, number>();
-  const removeObserver = observeSlowQueries(db, event => app.log.warn({ ...event }, 'Slow database query'));
-  app.addHook('onClose', async () => { removeObserver(); registry.clear(); });
+  const removeObserver = pool && observeSlowQueries(db, event => app.log.warn({ ...event }, 'Slow database query'));
+  app.addHook('onClose', async () => { removeObserver?.(); registry.clear(); });
   app.addHook('onRequest', (request, _reply, done) => {
     starts.set(request, performance.now());
     withDatabaseRequestContext({ route: routeOf(request), method: methodOf(request), request_id: request.id }, done);

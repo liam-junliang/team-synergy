@@ -1,5 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { AgentStarter, safeCode } from './AgentStarter';
+import { CopyCommand } from './SkillShared';
 import type { ProjectSummary } from './api';
 import { t, type Locale } from './i18n';
 import { handleMarkdownAnchorClick, MarkdownDocument } from './MarkdownDocument';
@@ -29,24 +31,28 @@ export async function readAgentGuide(locale: Locale, signal?: AbortSignal): Prom
 }
 
 export function applyGuideProjectCode(content: string, projectCode?: string): string {
-  if (!projectCode) return content;
-  return content.replace(/\bPROJECT_CODE\b/g, () => projectCode);
+  const code = safeCode(projectCode);
+  return code ? content.replace(/\bPROJECT_CODE\b/g, () => code) : content;
 }
 
 export function buildConciseAgentGuidePrompt(locale: Locale, projectCode?: string): string {
-  const code = projectCode || 'PROJECT_CODE';
+  const code = safeCode(projectCode) || 'PROJECT_CODE';
   if (locale === 'en-US') {
     return [
       `# Team Synergy Agent Quick Brief (Project: ${code})`,
       '',
+      'Start read-only. Stop on a project or identity mismatch. Ask before any changes. These examples do not authorize execution.',
       '1. Verify connection & environment:',
       '   - Connector: `get_connection_context {}`, `list_projects {}`',
+      `   - Check firstRead in get_connection_context. Use search_tools {"projectCode":"${code}","query":"get_project_delivery_brief","includeSchema":true} for the permitted input.`,
+      `   - Read my work: tsp tools call get_project_delivery_brief --project ${code}`,
       '   - CLI: `tsp doctor`, `tsp auth whoami` (add `--timing` for per-stage latency)',
       '2. Read materials & Wiki knowledge graph:',
       `   - Connector: \`list_project_materials {"projectCode":"${code}","limit":10}\`, \`query_project_wiki_graph {"projectCode":"${code}","query":"KEYWORD"}\``,
       `   - CLI: \`tsp docs index --project ${code} --limit 10\`, \`tsp docs graph --project ${code} --query KEYWORD\``,
       '3. Claim/attach & deliver tasks:',
       `   - List: \`tsp task list --project ${code} --assigned-to me\``,
+      '   - Check `tsp task status TASK_CODE` and `tsp task workflow TASK_CODE` first. Use the assigned profile. HTTP claim_task only supports builder. The examples below use a builder task.',
       '   - New worktree: `tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"`',
       '   - Existing worktree: `tsp task attach TASK_CODE --profile builder --workspace .`',
       '   - Submit: `tsp task submit TASK_CODE --run-code BUILDER_RUN ...`',
@@ -54,6 +60,7 @@ export function buildConciseAgentGuidePrompt(locale: Locale, projectCode?: strin
       '   - Doc: `tsp requirement-doc revise DOC_CODE --body-file doc.md --change "SUMMARY"`',
       '   - Item (partial update): `tsp requirement update REQ_CODE --body-file req.md`',
       '5. Independent verification:',
+      '   - Continue any existing Web review in the assigned workflow. Start a separate verifier run only if required.',
       '   - `tsp task claim TASK_CODE --profile verifier --repo "REVIEW_REPO_PATH"` -> `tsp task verify TASK_CODE ...`',
       '   - Inspect memory and capture records under Agent Center → Memory (`/agent/memory`).',
     ].join('\n');
@@ -61,14 +68,18 @@ export function buildConciseAgentGuidePrompt(locale: Locale, projectCode?: strin
   return [
     `# Team Synergy Agent 精简指引（项目：${code}）`,
     '',
+    '先只读检查。身份或项目不符时请停止。示例仅供参考，任何写入或执行都需另行确认。',
     '1. 核对连接与环境：',
     '   - Connector：`get_connection_context {}`、`list_projects {}`',
+    `   - 按 get_connection_context 返回的 firstRead 选入口。用 search_tools {"projectCode":"${code}","query":"get_project_delivery_brief","includeSchema":true} 核对参数。`,
+    `   - 查询我的待办用 tsp tools call get_project_delivery_brief --project ${code}`,
     '   - CLI：`tsp doctor`、`tsp auth whoami`（排查耗时可加 `--timing`）',
     '2. 查项目资料与 Wiki 知识图谱：',
     `   - Connector：\`list_project_materials {"projectCode":"${code}","limit":10}\`、\`query_project_wiki_graph {"projectCode":"${code}","query":"KEYWORD"}\``,
     `   - CLI：\`tsp docs index --project ${code} --limit 10\`、\`tsp docs graph --project ${code} --query KEYWORD\``,
     '3. 领任务与交付：',
     `   - 列表：\`tsp task list --project ${code} --assigned-to me\``,
+    '   - 先查 `tsp task status TASK_CODE` 和 `tsp task workflow TASK_CODE`，以当前任务的 profile 为准。HTTP claim_task 只支持 builder。以下为研发任务示例。',
     '   - 新建工作树：`tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"`',
     '   - 挂载已有工作区：`tsp task attach TASK_CODE --profile builder --workspace .`',
     '   - 提交证据：`tsp task submit TASK_CODE --run-code BUILDER_RUN ...`',
@@ -76,6 +87,7 @@ export function buildConciseAgentGuidePrompt(locale: Locale, projectCode?: strin
     '   - 文档：`tsp requirement-doc revise DOC_CODE --body-file doc.md --change "变更说明"`',
     '   - 条目（支持部分字段更新）：`tsp requirement update REQ_CODE --body-file req.md`',
     '5. 独立验收与记忆中心：',
+    '   - 已安排 Web 验收时，继续原验收流程。只有需要独立运行验收时才使用 verifier。',
     '   - 验收：`tsp task claim TASK_CODE --profile verifier --repo "REVIEW_REPO_PATH"` → `tsp task verify TASK_CODE ...`',
     '   - 记忆查看与采集记录：平台顶部「Agent 中心 → 记忆」（`/agent/memory`）。',
   ].join('\n');
@@ -84,13 +96,12 @@ export function buildConciseAgentGuidePrompt(locale: Locale, projectCode?: strin
 export function AgentUsageGuide({ route, project }: { route: WorkspaceRoute; project?: ProjectSummary }) {
   const locale = useLocale();
   const sourcePath = guideMarkdownPath(locale);
-  const candidateProject = project?.code === route.projectCode ? project : undefined;
+  const candidateProject = project?.status === 'active' && safeCode(project.code) && project.code === route.projectCode ? project : undefined;
   const scrollRef = useRef<HTMLElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [outline, setOutline] = useState<{ source: string; chapters: GuideChapter[] }>();
   const [active, setActive] = useState<string>();
   const [autoFillProject, setAutoFillProject] = useState(true);
-  const [copiedBrief, setCopiedBrief] = useState(false);
   const guide = useQuery({
     queryKey: ['agent-usage-guide', locale],
     queryFn: ({ signal }) => readAgentGuide(locale, signal),
@@ -100,14 +111,6 @@ export function AgentUsageGuide({ route, project }: { route: WorkspaceRoute; pro
   const renderedGuide = guide.data ? applyGuideProjectCode(guide.data, effectiveProjectCode) : undefined;
   const displayProjectCode = effectiveProjectCode ?? 'PROJECT_CODE';
 
-  async function copyConciseBrief() {
-    if (typeof navigator === 'undefined' || !navigator.clipboard) return;
-    try {
-      await navigator.clipboard.writeText(buildConciseAgentGuidePrompt(locale, effectiveProjectCode));
-      setCopiedBrief(true);
-      window.setTimeout(() => setCopiedBrief(false), 2000);
-    } catch { /* Clipboard permission denied or unavailable. */ }
-  }
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!guide.data || !scroller || !bodyRef.current) return;
@@ -173,11 +176,15 @@ export function AgentUsageGuide({ route, project }: { route: WorkspaceRoute; pro
             </div>}
           </div>
           <div className="flex flex-wrap gap-2">
-            {renderedGuide && <button type="button" className="ui-button ui-button-secondary" onClick={() => void copyConciseBrief()}>{t(copiedBrief ? '已复制精简指引' : '复制精简指引给 Agent')}</button>}
+            {renderedGuide && <CopyCommand compact command={buildConciseAgentGuidePrompt(locale, effectiveProjectCode)} copyLabel={t('复制精简指引给 Agent')} />}
             <a className="ui-button ui-button-secondary" href={agentFleetWorkspacePath(route, { drawer: 'connect' })}>{t('查看接入方式')}</a>
             <a className="ui-button ui-button-primary" href={sourcePath} type="text/markdown">{t('读取 Markdown')}</a>
           </div>
         </header>
+        <details className="mx-5 mt-4 rounded-xl bg-slate-50 p-4 sm:mx-7">
+          <summary className="cursor-pointer text-sm font-semibold">{t('给 Agent 一条指令')}</summary>
+          <div className="mt-3"><AgentStarter projectCode={effectiveProjectCode} returnPath={route.agentReturnPath} /></div>
+        </details>
         <div ref={bodyRef} className="mx-auto max-w-[900px] p-5 sm:p-7">
           {renderedGuide ? <>
             <section aria-label={t('30 秒按场景速查')} className="mb-6 rounded-xl border border-cyan-200/80 bg-cyan-50/40 p-4">

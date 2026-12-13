@@ -1,14 +1,15 @@
 import { DomainError } from '@team-synergy/domain';
 import { MemoryDocumentReadInput, MemoryEvidenceNeeds, MemoryReadTurnAction, MemoryReadTurnInput, MemoryReadTurnOptions, MemoryReadTurnToolOptions, memoryTurnGuidance, normalizeMemoryReadTurnToolInput, PublicCodeSchema, strictMemoryTurnGuidance,
-  type MemoryReadTurnActionType } from '@team-synergy/contracts';
+  ListLocalAgentProjectsInput, PersonalMemoryApplicableCursor, SearchLocalAgentToolsInput, searchAgentTools, type AgentToolModule, type MemoryReadTurnActionType } from '@team-synergy/contracts';
 import { z } from 'zod';
 import { personalMemoryContext, projectRetrievalPolicy, readMemoryBrief, readMemoryDocument, searchMemory, valueOf, type MemoryContext } from './memory.js';
-import { listPersonalMemory, readPersonalMemory } from './memory-personal.js';
-import { MemoryContextReceipts } from './memory-context.js';
+import { applicablePersonalMemory, missingMemoryRoute } from './memory-personal.js';
+import { MemoryContextReceipts, type MemorySourceScope } from './memory-context.js';
 import { createMemoryWorkingContextStore } from './memory-working-context.js';
 import { AgentToolInputError, agentCapabilityDefinitions, agentRequiresMemoryTurn, assertRequiredMemoryTurn, executeAgentCapability, hasAgentCapability,
   platformSkillDefinitions, hasPlatformSkillCapability, executePlatformSkillCapability, type AgentToolOptions } from './agent-capabilities.js';
 import { createAgentConnection } from './agent-connection.js';
+import { readAuthConfig, readInteractiveAuthConfig } from './auth-store.js';
 import { MemoryTaskTurn, type RunToolMemoryTurn } from './memory-task.js';
 import { createCollaborationSession } from './collaboration-session.js';
 
@@ -22,7 +23,7 @@ const resources = [
   },
   {
     uri: 'tsp-memory://personal/preferences', name: 'personal_preferences', title: '我的工作习惯和偏好',
-    description: '查看当前操作者适用于此项目的工作习惯和跨项目偏好。用 source 引用本人记录。涉及推送等操作时仍需依据本次授权。',
+    description: '查看适用于当前项目的本人偏好。简报请引用 source。未选项目或项目记忆暂停时返回有效偏好列表，请引用 revisionSource。需要下一页时将 nextCursor 传给 list_personal_memories 的 cursor。操作仍需本次授权。',
     mimeType: 'application/json',
   },
 ] as const;
@@ -112,16 +113,18 @@ const documentTool = {
   }, required: ['source'], additionalProperties: false },
   annotations: { readOnlyHint: true },
 };
+const personalListInput = z.object({ status: z.literal('active').optional(), cursor: PersonalMemoryApplicableCursor.optional() }).strict();
+const personalReadInput = z.object({ source: PublicCodeSchema }).strict();
 const personalListTool = {
   name: 'list_personal_memories',
-  description: '只读查看本人的有效偏好及同步状态。没有项目上下文时只返回账号通用偏好；指定项目时包含适用于该项目的偏好。不返回历史和已撤回正文。revisionSource已向平台核对当前有效性，可按该字段引用；source仅是管理ID。',
-  inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['active'] } }, additionalProperties: false },
+  description: '查看本人有效偏好及同步状态。未选项目时仅返回账号通用偏好。truncated 为 true 时，在同一项目将 nextCursor 原样传给 cursor 继续读取。不返回历史和已撤回正文。引用已核验的 revisionSource，source 仅用于管理。',
+  inputSchema: z.toJSONSchema(personalListInput, { io: 'input' }),
   annotations: { readOnlyHint: true },
 };
 const personalReadTool = {
   name: 'read_personal_memory',
   description: '只读查看本人偏好的当前有效修订、来源与同步状态。账号通用偏好无需选择项目，项目限定偏好必须有匹配项目上下文。不返回历史和已撤回正文。revisionSource已向平台核对当前有效性，可按该字段引用；source仅是稳定管理ID。',
-  inputSchema: { type: 'object', properties: { source: { type: 'string', minLength: 20, maxLength: 20 } }, required: ['source'], additionalProperties: false },
+  inputSchema: z.toJSONSchema(personalReadInput, { io: 'input' }),
   annotations: { readOnlyHint: true },
 };
 const strictModeHidden = new Set([documentTool.name, personalListTool.name, personalReadTool.name]);
@@ -157,15 +160,21 @@ function strictReadSchema(kind: MemoryReadTurnActionType['kind'], input: { prope
 }
 
 const connectionTools = [
+  { name: 'search_tools', description: '查看当前本机连接的工具。空参数列出模块，按 module、query 或 access 筛选。用完整工具名和 includeSchema 查输入定义。实际操作仍需账号及项目授权。',
+    inputSchema: z.toJSONSchema(SearchLocalAgentToolsInput, { io: 'input' }), annotations: { readOnlyHint: true } },
   { name: 'get_connection_context', description: '查看当前平台登录和默认项目；不需要工作区绑定。未登录时返回登录指引。项目未选时先 list_projects，再在项目工具参数中明确传 projectCode，不能自动选择第一个项目或在宿主安装目录写入绑定。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
-  { name: 'list_projects', description: '列出当前账号有权访问的项目，支持名称/编号 query 和 limit。结合操作者意图选择准确项目，把返回的 projectCode 传给资料、记忆和代码工具；不修改本机绑定，不自动选项目。',
-    inputSchema: { type: 'object', properties: { query: { type: 'string', minLength: 1, maxLength: 200 },
-      limit: { type: 'integer', minimum: 1, maximum: 100 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'list_projects', description: '按名称、编号或团队查找当前账号可访问的启用项目，传 offset 和 limit 翻页。结合操作者意图选择项目，把返回的 projectCode 传给资料、记忆和代码工具。不修改本机绑定，不自动选项目。',
+    inputSchema: z.toJSONSchema(ListLocalAgentProjectsInput, { io: 'input' }), annotations: { readOnlyHint: true } },
 ];
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const memoryScopes = ['project', 'personal'] as const;
+function scopedRow(value: unknown): value is Record<string, unknown> & { scope: MemorySourceScope } {
+  return record(value) && (value.scope === 'project' || value.scope === 'personal');
 }
 
 export function listAgentTools(options: AgentToolOptions = {}, managedTask = false) {
@@ -191,9 +200,21 @@ export function listAgentTools(options: AgentToolOptions = {}, managedTask = fal
   })];
 }
 
+function localToolModule(name: string): AgentToolModule {
+  if (name.includes('memory') || name.includes('memories') || name.includes('experience')) return 'memory';
+  if (name.includes('skill')) return 'skills';
+  if (name.includes('material') || name.includes('wiki_graph')) return 'materials';
+  if (name.split('_').includes('code')) return 'code';
+  return 'projects';
+}
+
+export function localAgentCatalog(options: AgentToolOptions = {}, managedTask = false) {
+  return listAgentTools(options, managedTask).map(tool => ({ ...tool, module: localToolModule(tool.name) }));
+}
+
 /** Both CLI and MCP call this session. Identity and working-context receipts are transport independent. */
-export function createAgentToolSession(options: AgentToolOptions = {}, task?: MemoryTaskTurn) {
-  const connection = createAgentConnection(options);
+export function createAgentToolSession(options: AgentToolOptions = {}, task?: MemoryTaskTurn, readProfile = readInteractiveAuthConfig) {
+  const connection = createAgentConnection(options, readProfile);
   const strict = agentRequiresMemoryTurn(options);
   const receipts = new MemoryContextReceipts();
   const workingStores = new Map<string, ReturnType<typeof createMemoryWorkingContextStore>>();
@@ -206,10 +227,10 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
     if (!store) { store = createMemoryWorkingContextStore(context.owner, session); workingStores.set(context.owner, store); }
     return store;
   }
-  async function readSources(context: MemoryContext, sources: string[], scope?: 'project' | 'personal') {
+  async function readSources(context: MemoryContext, sources: string[], scope?: MemorySourceScope) {
     if (!sources.length) return [];
     const rows = valueOf(await context.client.request<unknown[]>('POST', context.route + '/sources', { sources, ...(scope ? { scope } : {}) }));
-    if (!Array.isArray(rows) || rows.some(row => !record(row) || typeof row.source !== 'string' || !sources.includes(row.source) || (scope && row.scope !== scope))) {
+    if (!Array.isArray(rows) || rows.some(row => !scopedRow(row) || typeof row.source !== 'string' || !sources.includes(row.source) || (scope && row.scope !== scope))) {
       throw new DomainError('memory_invalid_sources', '平台来源回读失败。');
     }
     return rows as Record<string, unknown>[];
@@ -221,35 +242,38 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
       if (strict) throw new AgentToolInputError('严格轮次请通过记忆工具读取。');
       const resource = resources.find(entry => entry.uri === uri);
       if (!resource) throw new AgentToolInputError('Resource not found');
-      let context: MemoryContext;
-      try { context = connection.projectContext(); } catch (error) {
-        if (!(error instanceof DomainError) || error.code !== 'project_selection_required' || resource.name !== 'personal_preferences') throw error;
+      let context: MemoryContext | undefined;
+      try {
+        context = connection.projectContext();
+        const rows = await readMemoryBrief(context, resource.name === 'project_brief' ? 'project' : 'personal');
+        connection.projectContext();
+        return { contents: [{ uri, mimeType: resource.mimeType, text: JSON.stringify(rows) }] };
+      } catch (error) {
+        if (!(error instanceof DomainError) || resource.name !== 'personal_preferences' ||
+            (context ? !missingMemoryRoute(error) : error.code !== 'project_selection_required')) throw error;
+        if (context) connection.projectContext();
         const personal = await session.call(personalListTool.name, {});
         const item = personal.content[0];
         if (!item) throw new DomainError('memory_invalid_sources', '本人偏好读取未返回有效内容');
         return { contents: [{ uri, mimeType: resource.mimeType, text: item.text }] };
       }
-      const rows = await readMemoryBrief(context, resource.name === 'project_brief' ? 'project' : 'personal');
-      connection.projectContext();
-      return { contents: [{ uri, mimeType: resource.mimeType, text: JSON.stringify(rows) }] };
     },
     async call(name: string, args: unknown) {
       if (args === undefined) args = {};
+      if (name === 'search_tools') {
+        const input = SearchLocalAgentToolsInput.safeParse(args);
+        if (!input.success) throw new AgentToolInputError(input.error.message);
+        return content(searchAgentTools(localAgentCatalog(options, Boolean(task)), input.data));
+      }
       if (strict && strictModeHidden.has(name)) throw new AgentToolInputError('严格轮次请通过记忆简报、搜索或资料工具读取。');
       if (name === 'get_connection_context') {
         if (!record(args) || Object.keys(args).length) throw new AgentToolInputError('Expected empty connection context arguments');
         return content(await connection.getContext());
       }
-      if (name === 'list_projects') {
-        if (!record(args) || Object.keys(args).some(key => !['query', 'limit'].includes(key)) ||
-          (args.query !== undefined && (typeof args.query !== 'string' || !args.query.trim() || args.query.length > 200)) ||
-          (args.limit !== undefined && (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 100)))
-          throw new AgentToolInputError('Expected optional project query and limit 1..100');
-        return content(await connection.listProjects(args as { query?: string; limit?: number }));
-      }
+      if (name === 'list_projects') return content(await connection.listProjects(args));
       if (hasPlatformSkillCapability(name)) {
         connection.assertAccount();
-        const data = await executePlatformSkillCapability(personalMemoryContext(), name, args);
+        const data = await executePlatformSkillCapability(personalMemoryContext(12000, readProfile()), name, args);
         connection.assertAccount();
         return content(data);
       }
@@ -282,39 +306,29 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
       }
       if (name === personalListTool.name || name === personalReadTool.name) {
         const listing = name === personalListTool.name;
-        if (!record(args) || Object.keys(args).some(key => listing ? key !== 'status' : key !== 'source') ||
-            (listing ? args.status !== undefined && args.status !== 'active' : typeof args.source !== 'string')) {
-          throw new AgentToolInputError('Expected a personal memory read with its documented arguments');
-        }
+        const input = (listing ? personalListInput : personalReadInput).safeParse(args);
+        if (!input.success) throw new AgentToolInputError('Expected a personal memory read with its documented arguments');
         let context: MemoryContext | undefined;
         try { context = boundContext(); } catch (error) {
           if (!(error instanceof DomainError) || error.code !== 'project_selection_required') throw error;
         }
-        const account = personalMemoryContext();
+        const account = personalMemoryContext(12000, readProfile());
         connection.assertAccount();
         if (context && account.actor !== context.actor) throw new DomainError('memory_binding_changed', '登录身份已切换，请重启工具会话');
-        // Governance projectCode filters origin; applicability is evaluated here.
-        const data = listing ? await listPersonalMemory(account, { status: 'active' }) :
-          await readPersonalMemory(account, String(args.source));
-        const allRows = 'items' in data ? data.items : [data];
-        const rows = listing ? allRows.filter(row => row.applicability === 'account' || row.projectCode === context?.projectCode) : allRows;
-        if (rows.some(row => row.applicability === 'project' && row.projectCode !== context?.projectCode)) {
-          throw new DomainError('memory_scope_mismatch', '该偏好不适用于当前项目');
+        const { page, verifyProjectSources } = await applicablePersonalMemory(account, { projectCode: context?.projectCode,
+          ...('source' in input.data ? { source: input.data.source } : { cursor: input.data.cursor }) });
+        const rows = page.items;
+        // Personal management remains available even when project memory routes are off.
+        if (context && verifyProjectSources) {
+          const verified = await readSources(context, rows.map(row => row.revisionSource), 'personal');
+          if (rows.some(row => !verified.some(source => source.source === row.revisionSource &&
+              source.state === 'preference' && source.text === row.text))) {
+            throw new DomainError('memory_source_unavailable', '该偏好的引用已变化，请重新读取当前版本。');
+          }
         }
-        if (rows.some(row => row.status !== 'active')) throw new DomainError('memory_source_unavailable', '该偏好当前不可引用。');
-        const verified: Record<string, unknown>[] = [];
-        if (context) for (let start = 0; start < rows.length; start += 40) {
-          verified.push(...await readSources(context, rows.slice(start, start + 40).map(row => row.revisionSource)));
-        }
-        if (context && rows.some(row => !verified.some(source => source.source === row.revisionSource && source.scope === 'personal' &&
-            source.state === 'preference' && source.text === row.text))) {
-          throw new DomainError('memory_source_unavailable', '该偏好的引用已变化，请重新读取当前版本。');
-        }
-        const current = rows.map(({ history: _history, ...row }) => row);
-        const safeData = 'items' in data ? { items: current, truncated: data.truncated } : current[0];
         if (context) boundContext();
         connection.assertAccount();
-        return { content: [content(safeData).content[0], content({ managementOnly: true, citationSourceField: 'revisionSource', currentSourcesVerified: true }).content[0]] };
+        return { content: [content(listing ? page : rows[0]).content[0], content({ managementOnly: true, citationSourceField: 'revisionSource', currentSourcesVerified: true }).content[0]] };
       }
       if (name === documentTool.name) {
         const input = MemoryDocumentReadInput.safeParse(args);
@@ -324,7 +338,10 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
         return content([page]);
       }
       if (![brief.name, sourceTool.name, search.name].includes(name)) {
-        throw new AgentToolInputError('Unknown or disabled tool: ' + name);
+        const hint = name === 'get_project_delivery_brief'
+          ? '。本机知识 stdio 不提供交付简报。请改用 HTTP Connector，或在终端执行 tsp tools call get_project_delivery_brief --project CODE。'
+          : '。请用 search_tools 核对当前连接的可用工具。';
+        throw new AgentToolInputError('Unknown or disabled tool: ' + name + hint);
       }
       const isBrief = name === brief.name;
       const isSource = name === sourceTool.name;
@@ -349,35 +366,51 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
       const context = boundContext();
       const working = workingFor(context);
       const snapshot = await working?.read();
-      const activeEpoch = activeEpochs.get(context.owner);
-      const restoring = !!snapshot && activeEpoch !== snapshot.epoch;
-      const resetReason = snapshot && (activeEpoch === undefined && snapshot.sources.length ? 'process_restart' : snapshot.reason);
       const base = receipts.begin(context.owner, args.context_receipt as string | undefined, snapshot?.epoch);
-      if (restoring) base.sources = new Map(snapshot.sources.map(ref => [ref.source, { version: ref.version }]));
-      const sourceScope = isSource ? args.scope : undefined;
-      const data = isSource ? await readSources(context, [String(args.source)], sourceScope) :
+      const data = isSource ? await readSources(context, [String(args.source)], args.scope) :
         isBrief ? await readMemoryBrief(context, args.scope) : await searchMemory(context, String(args.query), args.scope, {
           alternates: args.alternates as string[] | undefined,
           dateFrom: args.dateFrom as string | undefined,
           dateTo: args.dateTo as string | undefined,
           budgetChars: args.budgetChars as number | undefined,
         });
-      const verified = await readSources(context, [...base.sources.keys()], sourceScope);
-      boundContext();
+      if (!Array.isArray(data) || !data.every(scopedRow)) throw new DomainError('memory_invalid_sources', '平台来源范围无效。');
       if (isSource && !data.length) throw new DomainError('memory_source_unavailable', '该来源当前不可读，请重新检索。');
-      const result = receipts.finish(base, restoring ? [...data, ...verified] : data, verified, {
-        full: returnFull || restoring, forceSource: isSource ? String(args.source) : undefined,
+      // Unscoped search spans both scopes. A single source establishes its own
+      // scope from the server's response, never from a previous receipt.
+      const scope = args.scope ?? (isSource ? data[0]?.scope : undefined);
+      if (scope && data.some(row => row.scope !== scope)) throw new DomainError('memory_invalid_sources', '平台返回了其他范围的来源。');
+      for (const [source, known] of base.sources) {
+        if (scope && known.scope !== scope) base.sources.delete(source);
+      }
+      const epochKey = (selected: MemorySourceScope) => context.owner + ':' + selected;
+      const pending = snapshot ? memoryScopes.filter(selected =>
+        (!scope || selected === scope) && activeEpochs.get(epochKey(selected)) !== snapshot.epoch) : [];
+      const restoring = pending.length > 0;
+      const restore = new Set<string>();
+      if (snapshot && restoring) {
+        for (const ref of snapshot.sources) {
+          if (ref.scope && !pending.includes(ref.scope)) continue;
+          base.sources.set(ref.source, { version: ref.version, scope: ref.scope });
+          restore.add(ref.source);
+        }
+      }
+      const resetReason = restore.size && pending.every(selected => !activeEpochs.has(epochKey(selected))) ? 'process_restart' : snapshot?.reason;
+      const verified = await readSources(context, [...base.sources.keys()], scope);
+      boundContext();
+      const result = receipts.finish(base, [...data, ...verified.filter(row => restore.has(String(row.source)))], verified, {
+        scope, full: returnFull || restoring, forceSource: isSource ? String(args.source) : undefined,
         ...(restoring ? { restoreBudget: { textChars: 8000, rows: 6 } } : {}),
       });
       if (snapshot && working) {
-        await working.commit(snapshot, receipts.references(result.metadata.context_receipt), result.metadata.unavailable_sources);
+        await working.commit(snapshot, receipts.references(result.metadata.context_receipt), result.metadata.unavailable_sources, scope);
         boundContext();
-        activeEpochs.set(context.owner, snapshot.epoch);
+        for (const selected of pending) activeEpochs.set(epochKey(selected), snapshot.epoch);
       }
       return { content: [content(result.rows).content[0], content({ ...result.metadata, ...(snapshot ? {
         context_epoch: snapshot.epoch, ...(restoring ? { context_reset: resetReason } : {}),
         ...(restoring ? { restored_sources: result.rows.filter(record).map(row => row.source)
-          .filter(source => snapshot.sources.some(ref => ref.source === source)) } : {}),
+          .filter(source => restore.has(String(source))) } : {}),
       } : {}) }).content[0]] };
     },
   };
@@ -387,6 +420,9 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
 // MCP stdio uses newline-delimited JSON-RPC. Stdout contains protocol frames only.
 export async function serveMemoryMcp(options: AgentToolOptions & { agent?: string; memoryTaskId?: string; memoryTaskNeeds?: string } = {}) {
   const handle = options.agent ?? (process.env.TSP_AGENT_SESSION_TOKEN ? process.env.TSP_AGENT_HANDLE : undefined);
+  if (!handle && (options.agent !== undefined || process.env.TSP_AGENT_SESSION_TOKEN)) {
+    throw new DomainError('invalid_agent_handle', '请提供当前分身的 --agent 名称或 TSP_AGENT_HANDLE。');
+  }
   const strict = !!handle || agentRequiresMemoryTurn(options);
   const taskId = options.memoryTaskId ?? process.env.TSP_MEMORY_TASK_ID;
   if (taskId !== undefined && (!strict || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/u.test(taskId))) {
@@ -399,7 +435,8 @@ export async function serveMemoryMcp(options: AgentToolOptions & { agent?: strin
   }
   const task = taskId === undefined ? undefined : new MemoryTaskTurn(needs.data);
   const collaboration = handle ? await createCollaborationSession(handle, options) : undefined;
-  const session = collaboration ?? createAgentToolSession(options, task);
+  // Host stdio stays pinned to its configured device profile, independent of shell overrides.
+  const session = collaboration ?? createAgentToolSession(options, task, readAuthConfig);
   let initialized = false;
   const reply = (id: unknown, fields: Record<string, unknown>) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...fields }) + '\n');
   const fail = (id: unknown, code: number, message: string) => reply(id, { error: { code, message } });
@@ -417,8 +454,9 @@ export async function serveMemoryMcp(options: AgentToolOptions & { agent?: strin
       initialized = true;
       reply(id, { result: { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
         capabilities: { tools: {}, ...(!strict ? { resources: {} } : {}) }, serverInfo: { name: collaboration ? 'tsp-agent' : 'tsp-memory', version: '0.3.1' },
-        instructions: collaboration ? '使用当前注册分身进行项目发现、委派、收件与回复。' : [
+        instructions: collaboration?.instructions ?? [
           ...(options.readOnly ? ['该 MCP 仅提供只读检索。'] : []),
+          '查找本连接的工具时可调用 search_tools，传完整工具名和 includeSchema=true 可获取单项输入定义。',
           options.lockProject && options.projectCode ? '此连接固定当前项目。用 get_connection_context 核实账号和项目，后续调用沿用此项目。'
             : '平台连接与项目选择相互独立。首次需要项目资料但默认项目不明时，用 get_connection_context 查看账号和默认项目，list_projects 按操作者意图查找准确项目；随后在工具参数中传 projectCode，或使用启动 --project。不要自动选第一个项目，不要在 DSH 等宿主的安装目录创建工作区绑定。已明确项目后不必每题重复发现；不同项目的回执不能混用。',
           ...(task ? projectRetrievalPolicy.filter(line => line !== memoryTurnGuidance) : projectRetrievalPolicy),

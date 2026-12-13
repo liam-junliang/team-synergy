@@ -149,7 +149,14 @@ for (`$i = 0; `$i -lt `$args.Count; `$i++) {
 `$tspPrev = `$env:TSP_ARGV_JSON
 try {
   `$env:TSP_ARGV_JSON = '[' + (`$tspParts -join ',') + ']'
-  & (Join-Path `$tspRoot "versions\`$tspCurrent\runtime\node.exe") (Join-Path `$tspRoot "versions\`$tspCurrent\apps\$application\dist\index.js")
+  `$tspNode = Join-Path `$tspRoot "versions\`$tspCurrent\runtime\node.exe"
+  `$tspEntry = Join-Path `$tspRoot "versions\`$tspCurrent\apps\$application\dist\index.js"
+  if (`$MyInvocation.ExpectingInput) {
+    `$OutputEncoding = [Text.UTF8Encoding]::new(`$false)
+    `$input | & `$tspNode `$tspEntry
+  } else {
+    & `$tspNode `$tspEntry
+  }
   exit `$LASTEXITCODE
 } finally {
   if (`$null -eq `$tspPrev) { Remove-Item Env:TSP_ARGV_JSON -ErrorAction SilentlyContinue }

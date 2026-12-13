@@ -150,6 +150,8 @@ export interface TaskLinkedRequirement {
   revision: number | null;
   current_revision: number;
   source_changed: boolean;
+  source_document_revision?: number | null;
+  document_source_changed?: boolean;
   acceptance_criteria: Array<{ id: string; text: string }>;
   open_questions: string[];
   document_code: string | null;
@@ -157,6 +159,7 @@ export interface TaskLinkedRequirement {
 
 export interface TaskDetail extends TaskSummary {
   source_requirement_revision: number | null;
+  source_document_revision?: number | null;
   project_code: string;
   project_document_code: string | null;
   requirement_codes: string[];
@@ -420,14 +423,9 @@ type RawRequirementDocumentDetail = RawRequirementDocumentSummary & {
   content: string;
   change_summary: string;
   outline: Array<{ level: number; title: string; anchor: string }>;
-  revisions: Array<{
-    revision: number;
-    summary: string;
-    content: string;
-    keywords: string[];
-    change_summary: string;
-    created_by: string;
-    created_at: string;
+  revisions: Array<Omit<RequirementDocumentDetail['revisions'][number], 'created_by'> & {
+    created_by?: string;
+    created_by_user_code?: string;
   }>;
   linked_requirements: Array<{
     requirement_code?: string;
@@ -507,6 +505,7 @@ type RawTaskArtifact = Partial<TaskArtifact> & {
 };
 type RawTaskStatus = RawTaskSummary & {
   source_requirement_revision?: number | null;
+  source_document_revision?: number | null;
   project_code?: string;
   project_id?: string;
   project_document_code?: string | null;
@@ -635,7 +634,7 @@ export interface ArchitectureDocumentDetail extends ArchitectureDocumentSummary 
   source_content: string;
   notes_markdown: string;
   preview_svg: string | null;
-  revisions: ArchitectureDocumentRevision[];
+  revisions: Array<Omit<ArchitectureDocumentRevision, 'source_content' | 'notes_markdown' | 'preview_svg'>>;
 }
 
 export interface ArchitectureDocumentInput {
@@ -685,11 +684,12 @@ export interface HandoffDocumentSummary {
 }
 
 export interface HandoffDocumentRevision {
+  historical_title_unknown?: boolean;
   revision_code: string;
   revision: number;
   title: string;
   summary: string | null;
-  content: string;
+  content?: string;
   change_summary: string;
   created_by_user_code: string;
   created_at: string;
@@ -731,6 +731,7 @@ export interface CreateProjectArtifactInput {
 }
 
 export interface DefectSummary {
+  round_code?: string | null;
   code: string;
   feature_code: string;
   title: string;
@@ -746,6 +747,7 @@ export interface DefectSummary {
   related_requirement_code: string | null;
   reported_at: string | null;
   fix_tasks: Array<{
+    current_round?: boolean;
     task_code: string;
     title: string;
     status: string;
@@ -957,7 +959,7 @@ export interface UpdateProjectPhaseInput {
 export interface CreateProjectMilestoneInput {
   name: string;
   summary?: string;
-  phase_code?: string | null;
+  phase_code: string;
   phase_name?: string | null;
   order?: number;
   status?: string;
@@ -988,6 +990,7 @@ export type RequirementDocumentStatus = 'active' | 'archived';
 export interface RequirementDocumentSummary {
   code: string;
   project_code: string;
+  module_code?: string | null;
   module_key: string;
   title: string;
   state: RequirementDocumentStatus;
@@ -1004,8 +1007,9 @@ export interface RequirementDocumentDetail extends RequirementDocumentSummary {
   outline: Array<{ level: number; title: string; anchor: string }>;
   revisions: Array<{
     revision: number;
+    title?: string;
     summary: string;
-    content: string;
+    content?: string;
     keywords: string[];
     change_summary: string;
     created_by: string;
@@ -1021,6 +1025,7 @@ export interface RequirementDocumentDetail extends RequirementDocumentSummary {
 }
 
 export interface RequirementDocumentInput {
+  base_revision?: number;
   module_code?: string;
   module_key: string;
   title: string;
@@ -1089,6 +1094,7 @@ export interface RequirementTopicEntry {
   created_at: string;
 }
 export interface RequirementTopicDetail extends RequirementTopicSummary {
+  project_code?: string;
   ideas: RequirementIdea[];
   documents: Array<{ document_code: string; title: string; current_revision: number; state: RequirementDocumentStatus }>;
   entries: RequirementTopicEntry[];
@@ -1160,6 +1166,7 @@ export interface DesignPrototypeDetail extends DesignPrototypeSummary {
 }
 
 export interface DesignPrototypeInput {
+  base_revision?: number;
   title: string;
   summary: string;
   html_content: string;
@@ -1175,6 +1182,7 @@ export interface DesignPrototypeInput {
 }
 
 export interface CreateTaskInput {
+  expected_round_code?: string | null;
   feature_code: string;
   requirement_code?: string;
   requirement_codes?: string[];
@@ -1218,56 +1226,120 @@ interface WebSessionResult {
   csrf_token: string;
 }
 
-const AUTH_USER_KEY = 'acp.auth_user';
-let webCsrfToken: string | null = null;
+// A tab only displays results for the cookie identity it last verified.
+let webSession: { user: AuthUser; csrf: string } | null = null;
+let sessionRevision = 0;
+let restoring: Promise<AuthUser> | undefined;
+let sessionUpdates: BroadcastChannel | undefined;
+
+function refreshTabIdentity() {
+  clearWebSession();
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('acp:auth-changed'));
+}
+
+/** Other tabs must verify their own cookie. Never broadcast user data, tokens or commands. */
+export function listenForSessionChanges() {
+  try {
+    const updates = new window.BroadcastChannel('tsp.session');
+    sessionUpdates = updates;
+    updates.onmessage = event => { if (event.data === 'changed') refreshTabIdentity(); };
+    return () => {
+      updates.close();
+      if (sessionUpdates === updates) sessionUpdates = undefined;
+    };
+  } catch {
+    // Requests still check the displayed identity when the channel is unavailable.
+    return undefined;
+  }
+}
 
 export function storedAuthUser(): AuthUser | null {
-  if (typeof window === 'undefined') return null;
-  const raw = window.localStorage.getItem(AUTH_USER_KEY);
-  if (!raw) return null;
+  return webSession?.user ?? null;
+}
+
+function clearLegacyCredentials() {
+  if (typeof window === 'undefined') return;
   try {
-    const user = JSON.parse(raw) as Partial<AuthUser>;
-    return typeof user.account === 'string' && typeof user.display_name === 'string'
-      && typeof user.is_system_admin === 'boolean' && typeof user.must_change_password === 'boolean' && user.status === 'active'
-      ? normalizeAuthUser(user)
-      : null;
-  } catch {
-    return null;
-  }
+    window.localStorage.removeItem('acp.device_token');
+    window.localStorage.removeItem('tsp:web:client-identity:v1');
+    window.localStorage.removeItem('acp.auth_user');
+  } catch { /* The current session never depends on browser storage. */ }
 }
 
 export function clearWebSession(): void {
-  webCsrfToken = null;
-  if (typeof window === 'undefined') return;
-  // Remove credentials left by earlier versions; never read or migrate them.
-  window.localStorage.removeItem('acp.device_token');
-  window.localStorage.removeItem('tsp:web:client-identity:v1');
-  window.localStorage.removeItem(AUTH_USER_KEY);
+  sessionRevision++;
+  restoring = undefined;
+  webSession = null;
+  clearLegacyCredentials();
 }
 
-async function fetchResponseEnvelope<T>(path: string, init?: RequestInit): Promise<{ data: T; has_more?: boolean }> {
-  const headers = new Headers(init?.headers);
-  const method = (init?.method ?? 'GET').toUpperCase();
-  if (webCsrfToken && !['GET', 'HEAD', 'OPTIONS'].includes(method)) headers.set('X-CSRF-Token', webCsrfToken);
-  if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-  const res = await fetch(`/api${path}`, { ...init, headers, credentials: 'same-origin' });
-  let body: unknown = null;
-  try {
-    body = await res.json();
-  } catch {
-    body = null;
+// Incorrect passwords, missing devices and expired task leases can also return 401.
+function sessionRejected(status: number, code?: string) {
+  return status === 401 && (!code || code === 'unauthorized' || code === 'auth_token_invalid' || code === 'auth_user_disabled');
+}
+
+function expireSession(revision: number) {
+  if (revision !== sessionRevision || !webSession) return;
+  clearWebSession();
+  sessionUpdates?.postMessage('changed');
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('acp:auth-expired'));
+}
+
+/** Read the entire response in one tab session, including binary data and non-envelope protocol cards. */
+export async function fetchWebResource<T>(path: string, init: RequestInit, read: (res: Response) => Promise<T>): Promise<T> {
+  const revision = sessionRevision;
+  const headers = new Headers(init.headers);
+  if (webSession) {
+    headers.delete('X-Principal-Code');
+    headers.set('X-TSP-Expected-User', webSession.user.code);
+    if (!['GET', 'HEAD', 'OPTIONS'].includes((init.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', webSession.csrf);
   }
-  const envelope = body as { ok: boolean; data: T; has_more?: boolean; error?: { code: string; message: string } } | null;
-  if (res.status === 401 && envelope?.ok !== true && !path.startsWith('/auth/')) {
-    // 未认证/凭据失效：清会话并广播，由 App 回到登录页。
-    // /auth/* 路径豁免（password-login 失败返回 401 是正常业务结果，
-    // 不应清掉可能仍有效的会话或触发全局登出）。
-    clearWebSession();
-    if (typeof window !== 'undefined') window.dispatchEvent(new Event('acp:auth-expired'));
+  if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const res = await fetch(`/api${path}`, { ...init, headers, credentials: 'same-origin', redirect: 'error' });
+  const check = () => {
+    if (revision === sessionRevision) return;
+    // The browser may already have applied a late Set-Cookie, even though its body is stale.
+    if (res.ok && (path === '/auth/web/login' || path === '/auth/web/logout')) {
+      refreshTabIdentity();
+      sessionUpdates?.postMessage('changed');
+    }
+    throw new DOMException('Session changed', 'AbortError');
+  };
+  check();
+  if (!res.ok) {
+    const body = await res.json().catch(() => null) as { error?: { code: string; message: string; details?: unknown } } | null;
+    check();
+    const detail = body?.error;
+    if (webSession && (detail?.code === 'web_session_changed' || detail?.code === 'csrf_invalid')) {
+      refreshTabIdentity();
+      throw new DOMException('Session changed', 'AbortError');
+    }
+    if (sessionRejected(res.status, detail?.code)) expireSession(revision);
+    if (detail) throw new ApiError(detail.code, detail.message, res.status, detail.details);
+    const code = res.status === 401 ? 'unauthorized' : res.status === 429 ? 'slow_down' : 'http_error';
+    // Identify the resource without including a project, document, or query value.
+    const resource = /^\/[a-z][a-z0-9-]*(?=[/?#]|$)/.exec(path)?.[0];
+    throw new ApiError(code, resource ? `HTTP ${res.status} (${resource})` : `HTTP ${res.status}`, res.status);
   }
-  if (!res.ok || !envelope?.ok) {
-    const detail = envelope?.error;
-    throw detail ? new ApiError(detail.code, detail.message, res.status) : new Error(`HTTP ${res.status}: ${path}`);
+  const data = await read(res);
+  check();
+  return data;
+}
+
+interface ResponseEnvelope<T> {
+  ok: boolean;
+  data: T;
+  total?: number;
+  has_more?: boolean;
+  requirement_code?: string;
+  error?: { code: string; message: string };
+}
+
+async function fetchResponseEnvelope<T>(path: string, init?: RequestInit): Promise<ResponseEnvelope<T>> {
+  const envelope = await fetchWebResource(path, init ?? {}, res => res.json().catch(() => null)) as ResponseEnvelope<T> | null;
+  if (!envelope?.ok) {
+    if (envelope?.error) throw new ApiError(envelope.error.code, envelope.error.message, 200);
+    throw new ApiError('api_bad_response', 'Invalid response', 502);
   }
   return envelope;
 }
@@ -1291,107 +1363,34 @@ function optionalCode(...values: Array<string | null | undefined>): string | nul
   return values.find((value) => typeof value === 'string' && value.length > 0) ?? null;
 }
 
-interface ProjectStructureStore {
-  modules: RawProjectModule[];
-  phases: RawProjectPhase[];
-  milestones: RawProjectMilestone[];
-  features: RawFeature[];
-}
-
-const EMPTY_PROJECT_STRUCTURE_STORE: ProjectStructureStore = {
-  modules: [],
-  phases: [],
-  milestones: [],
-  features: [],
-};
-
-function canUseBrowserStorage(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.localStorage);
-}
-
-function projectStructureStorageKey(projectCode: string): string {
-  return `acp:project-structure:v1:${projectCode}`;
-}
-
-function readJson<T>(raw: string | null, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function readProjectStructureStore(projectCode: string): ProjectStructureStore {
-  if (!canUseBrowserStorage()) return { ...EMPTY_PROJECT_STRUCTURE_STORE };
-  const raw = readJson<Partial<ProjectStructureStore>>(window.localStorage.getItem(projectStructureStorageKey(projectCode)), {});
-  return {
-    modules: Array.isArray(raw.modules) ? raw.modules : [],
-    phases: Array.isArray(raw.phases) ? raw.phases : [],
-    milestones: Array.isArray(raw.milestones) ? raw.milestones : [],
-    features: Array.isArray(raw.features) ? raw.features : [],
-  };
-}
-
-function writeProjectStructureStore(projectCode: string, updater: (store: ProjectStructureStore) => ProjectStructureStore): ProjectStructureStore {
-  const nextStore = updater(readProjectStructureStore(projectCode));
-  if (canUseBrowserStorage()) {
-    window.localStorage.setItem(projectStructureStorageKey(projectCode), JSON.stringify(nextStore));
-  }
-  return nextStore;
-}
-
-function isFallbackRouteError(error: unknown): boolean {
-  return error instanceof Error && /^HTTP (404|405|501)\b/.test(error.message);
-}
-
-function nextLocalCode(prefix: string, existingCodes: Array<string | null | undefined>): string {
-  const highest = existingCodes.reduce((max, code) => {
-    const value = code ?? '';
-    const match = new RegExp(`^${prefix}-(\\d+)$`).exec(value);
-    if (!match) return max;
-    return Math.max(max, Number(match[1]));
-  }, 0);
-  return `${prefix}-${String(highest + 1).padStart(3, '0')}`;
-}
-
-function mergeFeatureLists(primary: RawFeature[], secondary: RawFeature[]): RawFeature[] {
+function normalizeFeatures(features: RawFeature[]): Feature[] {
   const merged = new Map<string, RawFeature>();
-  [...primary, ...secondary].forEach((feature) => {
+  features.forEach((feature) => {
     const code = codeFrom(feature.code, feature.feature_code, feature.feature_id);
     if (!code) return;
     merged.set(code, { ...merged.get(code), ...feature, code });
   });
-  return [...merged.values()];
+  return [...merged.values()].map(normalizeFeature).sort((left, right) =>
+    left.order - right.order || left.title.localeCompare(right.title, getLocale()) || left.code.localeCompare(right.code));
 }
 
-function normalizeAndMergeFeatures(primary: RawFeature[], secondary: RawFeature[]): Feature[] {
-  return mergeFeatureLists(secondary, primary).map((feature) => normalizeFeature(feature)).sort((left, right) => left.order - right.order || left.title.localeCompare(right.title, getLocale()) || left.code.localeCompare(right.code));
-}
-
-function normalizeAndMergeModules(modules: RawProjectModule[], features: Feature[]): ProjectModule[] {
-  const derived = new Map<string, ProjectModule>();
-  features.forEach((feature) => {
-    if (!feature.module_code && !feature.module_name) return;
-    const code = feature.module_code ?? feature.module_name ?? '';
-    if (!code) return;
-    if (!derived.has(code)) {
-      derived.set(code, {
-        code,
-        project_code: feature.project_code,
-        name: feature.module_name ?? feature.module_code ?? code,
-        summary: null,
-        status: 'active',
-        order: feature.order,
-      });
-    }
-  });
+function normalizeAndMergeModules(projectCode: string, modules: RawProjectModule[], features: Feature[]): ProjectModule[] {
+  // Older server records can carry a module name only on the Feature.
   const merged = new Map<string, ProjectModule>();
-  [...derived.values(), ...modules.map((item) => normalizeProjectModule(item))].forEach((module) => {
-    if (!module.code) return;
-    merged.set(module.code, module);
-  });
-  return [...merged.values()].sort((left, right) => left.order - right.order || left.name.localeCompare(right.name, getLocale()) || left.code.localeCompare(right.code));
+  for (const feature of features) {
+    if (feature.project_code && feature.project_code !== projectCode) continue;
+    const code = feature.module_code ?? feature.module_name ?? '';
+    if (!code || merged.has(code)) continue;
+    merged.set(code, {
+      code, project_code: feature.project_code, name: feature.module_name ?? code,
+      summary: null, status: 'active', order: feature.order,
+    });
+  }
+  for (const item of modules) {
+    const module = normalizeProjectModule(item);
+    if (module.code && (!module.project_code || module.project_code === projectCode)) merged.set(module.code, module);
+  }
+  return [...merged.values()].sort(sortByOrderThenName);
 }
 
 function normalizeProjectModule(module: RawProjectModule): ProjectModule {
@@ -1436,30 +1435,14 @@ function normalizeProjectMilestone(milestone: RawProjectMilestone): ProjectMiles
   };
 }
 
-function updateStoredFeature(projectCode: string, feature: RawFeature): Feature {
-  let storedFeature: Feature | null = null;
-  writeProjectStructureStore(projectCode, (store) => {
-    const code = codeFrom(feature.code, feature.feature_code, feature.feature_id);
-    const nextFeatures = [...store.features.filter((item) => codeFrom(item.code, item.feature_code, item.feature_id) !== code), { ...feature, code }];
-    storedFeature = normalizeFeature({ ...feature, code });
-    return { ...store, features: nextFeatures };
-  });
-  return storedFeature ?? normalizeFeature(feature);
-}
-
-function updateLocalEntity<T extends { code?: string }>(projectCode: string, collection: keyof ProjectStructureStore, entity: T): T {
-  let storedEntity = entity;
-  writeProjectStructureStore(projectCode, (store) => {
-    const code = codeFrom(entity.code);
-    const nextCollection = [...store[collection].filter((item) => codeFrom((item as { code?: string }).code) !== code), { ...entity, code }];
-    storedEntity = { ...entity, code } as T;
-    return { ...store, [collection]: nextCollection } as ProjectStructureStore;
-  });
-  return storedEntity;
-}
-
 function sortByOrderThenName<T extends { order?: number; name: string; code: string }>(left: T, right: T): number {
   return (left.order ?? 0) - (right.order ?? 0) || left.name.localeCompare(right.name, getLocale()) || left.code.localeCompare(right.code);
+}
+
+function orderedPlanItems<T extends ProjectPhase | ProjectMilestone>(items: T[]): T[] {
+  const unique = new Map<string, T>();
+  for (const item of items) if (!unique.has(item.code)) unique.set(item.code, item);
+  return [...unique.values()].sort(sortByOrderThenName);
 }
 
 function normalizeAuthUser(user: RawAuthUser): AuthUser {
@@ -1570,6 +1553,7 @@ function normalizeRequirementDocument(document: RawRequirementDocumentSummary): 
   return {
     code,
     project_code: codeFrom(document.project_code, document.project_id),
+    module_code: document.module_code ?? null,
     module_key: document.module_key ?? '',
     title: document.title ?? '',
     state: document.state ?? 'active',
@@ -1600,7 +1584,9 @@ function normalizeRequirementDocumentDetail(document: RawRequirementDocumentDeta
     content: document.content,
     change_summary: document.change_summary,
     outline: document.outline,
-    revisions: document.revisions,
+    revisions: document.revisions.map(revision => ({
+      ...revision, created_by: codeFrom(revision.created_by_user_code, revision.created_by),
+    })),
     linked_requirements: document.linked_requirements.map((item) => ({
       requirement_code: codeFrom(item.requirement_code, item.requirement_id),
       title: item.title,
@@ -1611,7 +1597,7 @@ function normalizeRequirementDocumentDetail(document: RawRequirementDocumentDeta
   };
 }
 
-function normalizeDesignPrototype(prototype: RawDesignPrototypeSummary): DesignPrototypeSummary {
+export function normalizeDesignPrototype(prototype: RawDesignPrototypeSummary): DesignPrototypeSummary {
   return {
     ...normalizeDesignPrototypeContent(prototype),
     code: codeFrom(prototype.code, prototype.prototype_code, prototype.prototype_id),
@@ -1747,6 +1733,7 @@ function normalizeTaskStatus(task: RawTaskStatus): TaskDetail {
         acceptance_criteria: task.requirement_acceptance_criteria ?? [],
         open_questions: task.requirement_open_questions ?? [],
         document_code: optionalCode(task.requirement_document_code),
+        source_document_revision: task.source_document_revision ?? null,
       }]
       : [];
   const requirementCodes = Array.isArray(task.requirement_codes)
@@ -1755,6 +1742,7 @@ function normalizeTaskStatus(task: RawTaskStatus): TaskDetail {
   return {
     ...summary,
     source_requirement_revision: task.source_requirement_revision ?? null,
+    source_document_revision: task.source_document_revision ?? null,
     project_code: codeFrom(task.project_code, task.project_id),
     project_document_code: optionalCode(task.project_document_code),
     requirement_codes: requirementCodes,
@@ -1805,6 +1793,7 @@ function normalizeDefect(defect: RawDefectSummary): DefectSummary {
     found_in: defect.found_in ?? null,
     related_requirement_code: optionalCode(defect.related_requirement_code, defect.related_requirement),
     reported_at: defect.reported_at ?? null,
+    round_code: defect.round_code,
     fix_tasks: defect.fix_tasks ?? [],
   };
 }
@@ -1868,6 +1857,25 @@ function normalizeProjectArtifact(artifact: RawProjectArtifact): ProjectArtifact
     content_hash: artifact.content_hash ?? '',
     published: Boolean(artifact.published),
     published_at: artifact.published_at ?? null,
+  };
+}
+
+export const REQUIREMENT_TASK_PAGE_SIZE = 8;
+
+export async function listRequirementTasks(projectCode: string, requirementCode: string, page: number, signal?: AbortSignal) {
+  const params = new URLSearchParams({
+    project_code: projectCode, requirement_code: requirementCode,
+    limit: String(REQUIREMENT_TASK_PAGE_SIZE), offset: String((page - 1) * REQUIREMENT_TASK_PAGE_SIZE),
+  });
+  type Row = { project_code: string; task_code: string; title: string; status: string };
+  const result = await fetchResponseEnvelope<Row[]>(`/tasks?${params}`, { signal });
+  // Older servers ignore unknown filters. Never label a project-wide page as linked to this requirement.
+  if (result.requirement_code !== requirementCode || result.data.some(row => row.project_code !== projectCode)) {
+    throw new ApiError('task_filter_not_supported', '无法确认任务所属的需求。', 502);
+  }
+  return {
+    items: result.data.map(row => ({ code: row.task_code, title: row.title, status: row.status })),
+    total: result.total ?? result.data.length,
   };
 }
 
@@ -2055,7 +2063,7 @@ export function createProjectRepository(projectCode: string, input: SaveProjectR
   }).then((item) => ({ ...item, code: item.repository_code }));
 }
 
-export function updateProjectRepository(repositoryCode: string, input: Partial<SaveProjectRepositoryInput>): Promise<ProjectRepository> {
+export function updateProjectRepository(repositoryCode: string, input: Partial<SaveProjectRepositoryInput> & { expected_updated_at?: string }): Promise<ProjectRepository> {
   return fetchEnvelope<Omit<ProjectRepository, 'code'> & { repository_code: string }>(`/repositories/${encodeURIComponent(repositoryCode)}`, {
     method: 'PATCH',
     headers: { 'X-Principal-Code': accountPrincipalCode() },
@@ -2067,16 +2075,8 @@ export async function listProjectMembers(projectCode: string, useLegacyRoster = 
   if (useLegacyRoster) {
     return listMembers(projectCode);
   }
-  try {
-    const members = await fetchEnvelope<RawMember[]>(`/projects/${encodeURIComponent(projectCode)}/members`);
-    return members.map((member) => normalizeMember(member));
-  } catch (error) {
-    // Compatibility reads remain scoped to the current project.
-    if (projectCode === 'PROJECT-A' && error instanceof Error && error.message.startsWith('HTTP 404')) {
-      return listMembers(projectCode);
-    }
-    throw error;
-  }
+  const members = await fetchEnvelope<RawMember[]>(`/projects/${encodeURIComponent(projectCode)}/members`);
+  return members.map((member) => normalizeMember(member));
 }
 
 export function addProjectMember(projectCode: string, input: AddProjectMemberInput): Promise<Pick<Member, 'code' | 'role'>> {
@@ -2165,6 +2165,7 @@ export function cancelAccountClosure(): Promise<ClosureStatus> { return changeAc
 export async function completeAccountClosure(): Promise<ClosureStatus> {
   const result = await changeAccountClosure('complete');
   clearWebSession();
+  sessionUpdates?.postMessage('changed');
   return result;
 }
 
@@ -2180,7 +2181,7 @@ export function createDefect(input: CreateDefectInput): Promise<{ code: string; 
   }).then((defect) => ({ code: codeFrom(defect.code, defect.defect_code), status: defect.status }));
 }
 
-export function transitionDefect(defectCode: string, input: { to: string; fix_task_code?: string }): Promise<{ code: string; status: string }> {
+export function transitionDefect(defectCode: string, input: { to: string; fix_task_code?: string; expected_round_code?: string | null }): Promise<{ code: string; status: string }> {
   return fetchEnvelope<{ defect_code?: string; code?: string; status: string }>(`/defects/${encodeURIComponent(defectCode)}/transition`, {
     method: 'POST',
     headers: { 'X-Principal-Code': currentPrincipalCode() },
@@ -2188,371 +2189,104 @@ export function transitionDefect(defectCode: string, input: { to: string; fix_ta
   }).then((defect) => ({ code: codeFrom(defect.code, defect.defect_code), status: defect.status }));
 }
 
-export function listFeatures(projectCode?: string): Promise<Feature[]> {
+export async function listFeatures(projectCode?: string): Promise<Feature[]> {
   const path = `/features${appendQueryParam('', 'project_code', projectCode)}`;
-  const localFeatures = projectCode ? readProjectStructureStore(projectCode).features : [];
-  return fetchEnvelope<RawFeature[]>(path)
-    .then((items) => normalizeAndMergeFeatures(items, localFeatures))
-    .catch((error) => {
-      if (!projectCode || !isFallbackRouteError(error)) throw error;
-      return normalizeAndMergeFeatures([], localFeatures);
-    });
+  return normalizeFeatures(await fetchEnvelope<RawFeature[]>(path));
 }
 
-export async function listProjectModules(projectCode: string): Promise<ProjectModule[]> {
-  const localStore = readProjectStructureStore(projectCode);
-  try {
-    const remote = await fetchEnvelope<RawProjectModule[]>(`/projects/${encodeURIComponent(projectCode)}/modules`);
-    const features = await listFeatures(projectCode);
-    return normalizeAndMergeModules(remote, features);
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    return normalizeAndMergeModules(localStore.modules, await listFeatures(projectCode));
-  }
+export async function listProjectModules(projectCode: string, sharedFeatures?: Promise<Feature[]>): Promise<ProjectModule[]> {
+  const request = fetchEnvelope<RawProjectModule[]>(`/projects/${encodeURIComponent(projectCode)}/modules`);
+  const [modules, features] = sharedFeatures
+    ? await Promise.all([request, sharedFeatures])
+    : [await request, await listFeatures(projectCode)];
+  return normalizeAndMergeModules(projectCode, modules, features);
+}
+
+function structureRequest(method: 'POST' | 'PATCH' | 'PUT', payload: object): RequestInit {
+  return {
+    method,
+    headers: { 'X-Principal-Code': currentPrincipalCode() },
+    body: JSON.stringify(payload),
+  };
 }
 
 export async function createProjectModule(projectCode: string, input: CreateProjectModuleInput): Promise<ProjectModule> {
-  const payload = { name: input.name, description: input.summary ?? null, sort_order: input.order };
-  try {
-    const module = await fetchEnvelope<RawProjectModule>(`/projects/${encodeURIComponent(projectCode)}/modules`, {
-      method: 'POST',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify(payload),
-    });
-    const normalized = normalizeProjectModule(module);
-    updateLocalEntity(projectCode, 'modules', normalized);
-    return normalized;
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    const normalized = normalizeProjectModule({
-      code: nextLocalCode('MODULE', readProjectStructureStore(projectCode).modules.map((module) => module.code)),
-      project_code: projectCode,
-      name: input.name,
-      summary: input.summary ?? null,
-      status: 'active',
-      order: input.order ?? readProjectStructureStore(projectCode).modules.length,
-    });
-    return updateLocalEntity(projectCode, 'modules', normalized);
-  }
+  const module = await fetchEnvelope<RawProjectModule>(`/projects/${encodeURIComponent(projectCode)}/modules`, structureRequest('POST', {
+    name: input.name, description: input.summary ?? null, sort_order: input.order,
+  }));
+  return normalizeProjectModule(module);
 }
 
-export async function updateProjectModule(projectCode: string, moduleCode: string, input: UpdateProjectModuleInput): Promise<ProjectModule> {
-  try {
-    const module = await fetchEnvelope<RawProjectModule>(`/modules/${encodeURIComponent(moduleCode)}`, {
-      method: 'PATCH',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify({
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.summary !== undefined ? { description: input.summary } : {}),
-        ...(input.status !== undefined ? { status: input.status } : {}),
-        ...(input.order !== undefined ? { sort_order: input.order } : {}),
-      }),
-    });
-    const normalized = normalizeProjectModule(module);
-    updateLocalEntity(projectCode, 'modules', normalized);
-    return normalized;
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    const current = readProjectStructureStore(projectCode).modules.find((module) => codeFrom(module.code, module.module_code, module.module_id) === moduleCode);
-    const normalized = normalizeProjectModule({
-      ...(current ?? {}),
-      code: moduleCode,
-      project_code: projectCode,
-      name: input.name ?? current?.name ?? '',
-      summary: input.summary ?? current?.summary ?? null,
-      status: input.status ?? current?.status ?? 'active',
-      order: input.order ?? current?.order ?? 0,
-    });
-    return updateLocalEntity(projectCode, 'modules', normalized);
-  }
+export async function updateProjectModule(_projectCode: string, moduleCode: string, input: UpdateProjectModuleInput): Promise<ProjectModule> {
+  const module = await fetchEnvelope<RawProjectModule>(`/modules/${encodeURIComponent(moduleCode)}`, structureRequest('PATCH', {
+    name: input.name, description: input.summary, status: input.status, sort_order: input.order,
+  }));
+  return normalizeProjectModule(module);
 }
 
 export async function reorderProjectModules(projectCode: string, moduleCodes: string[]): Promise<void> {
-  try {
-    await fetchEnvelope<{ module_codes: string[] }>(`/projects/${encodeURIComponent(projectCode)}/modules/order`, {
-      method: 'PUT',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify({ module_codes: moduleCodes }),
-    });
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-  }
-  const orderByCode = new Map(moduleCodes.map((code, order) => [code, order]));
-  writeProjectStructureStore(projectCode, (store) => ({
-    ...store,
-    modules: store.modules.map((module) => ({ ...module, sort_order: orderByCode.get(codeFrom(module.code, module.module_code, module.module_id)) ?? module.sort_order ?? module.order ?? 0 })),
-  }));
+  await fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/modules/order`, structureRequest('PUT', { module_codes: moduleCodes }));
 }
 
 export async function listProjectPhases(projectCode: string): Promise<ProjectPhase[]> {
-  const localStore = readProjectStructureStore(projectCode);
-  try {
-    const remote = await fetchEnvelope<RawProjectPhase[]>(`/projects/${encodeURIComponent(projectCode)}/phases`);
-    return [...remote.map(normalizeProjectPhase), ...localStore.phases.map(normalizeProjectPhase)]
-      .reduce<ProjectPhase[]>((accumulator, phase) => {
-        if (accumulator.some((item) => item.code === phase.code)) return accumulator;
-        accumulator.push(phase);
-        return accumulator;
-      }, [])
-      .sort(sortByOrderThenName);
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    return localStore.phases.map(normalizeProjectPhase).sort(sortByOrderThenName);
-  }
+  const remote = await fetchEnvelope<RawProjectPhase[]>(`/projects/${encodeURIComponent(projectCode)}/phases`);
+  return orderedPlanItems(remote.map(normalizeProjectPhase));
 }
 
 export async function createProjectPhase(projectCode: string, input: CreateProjectPhaseInput): Promise<ProjectPhase> {
-  try {
-    const phase = await fetchEnvelope<RawProjectPhase>(`/projects/${encodeURIComponent(projectCode)}/phases`, {
-      method: 'POST',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify({
-        project_code: projectCode,
-        name: input.name,
-        goal: input.summary,
-        sort_order: input.order,
-        status: input.status,
-        start_date: input.start_at ?? null,
-        end_date: input.end_at ?? null,
-      }),
-    });
-    const normalized = normalizeProjectPhase(phase);
-    updateLocalEntity(projectCode, 'phases', normalized);
-    return normalized;
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    const normalized = normalizeProjectPhase({
-      code: nextLocalCode('PHASE', readProjectStructureStore(projectCode).phases.map((phase) => phase.code)),
-      project_code: projectCode,
-      name: input.name,
-      summary: input.summary ?? null,
-      status: 'planned',
-      order: input.order ?? readProjectStructureStore(projectCode).phases.length + 1,
-      start_at: input.start_at ?? null,
-      end_at: input.end_at ?? null,
-    });
-    return updateLocalEntity(projectCode, 'phases', normalized);
-  }
+  const phase = await fetchEnvelope<RawProjectPhase>(`/projects/${encodeURIComponent(projectCode)}/phases`, structureRequest('POST', {
+    project_code: projectCode, name: input.name, goal: input.summary, sort_order: input.order, status: input.status,
+    start_date: input.start_at ?? null, end_date: input.end_at ?? null,
+  }));
+  return normalizeProjectPhase(phase);
 }
 
-export async function updateProjectPhase(projectCode: string, phaseCode: string, input: UpdateProjectPhaseInput): Promise<ProjectPhase> {
-  try {
-    const phase = await fetchEnvelope<RawProjectPhase>(`/phases/${encodeURIComponent(phaseCode)}`, {
-      method: 'PATCH',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify({
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.summary !== undefined ? { goal: input.summary } : {}),
-        ...(input.status !== undefined ? { status: input.status } : {}),
-        ...(input.order !== undefined ? { sort_order: input.order } : {}),
-        ...(input.start_at !== undefined ? { start_date: input.start_at } : {}),
-        ...(input.end_at !== undefined ? { end_date: input.end_at } : {}),
-      }),
-    });
-    const normalized = normalizeProjectPhase(phase);
-    updateLocalEntity(projectCode, 'phases', normalized);
-    return normalized;
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    const current = readProjectStructureStore(projectCode).phases.find((phase) => codeFrom(phase.code, phase.phase_code, phase.phase_id) === phaseCode);
-    const normalized = normalizeProjectPhase({
-      ...(current ?? {}),
-      code: phaseCode,
-      project_code: projectCode,
-      name: input.name ?? current?.name ?? '',
-      summary: input.summary ?? current?.summary ?? null,
-      status: input.status ?? current?.status ?? 'planned',
-      order: input.order ?? current?.order ?? 0,
-      start_at: input.start_at ?? current?.start_at ?? null,
-      end_at: input.end_at ?? current?.end_at ?? null,
-    });
-    return updateLocalEntity(projectCode, 'phases', normalized);
-  }
+export async function updateProjectPhase(_projectCode: string, phaseCode: string, input: UpdateProjectPhaseInput): Promise<ProjectPhase> {
+  const phase = await fetchEnvelope<RawProjectPhase>(`/phases/${encodeURIComponent(phaseCode)}`, structureRequest('PATCH', {
+    name: input.name, goal: input.summary, status: input.status, sort_order: input.order,
+    start_date: input.start_at, end_date: input.end_at,
+  }));
+  return normalizeProjectPhase(phase);
 }
 
 export async function listProjectMilestones(projectCode: string): Promise<ProjectMilestone[]> {
-  const localStore = readProjectStructureStore(projectCode);
-  try {
-    const remote = await fetchEnvelope<RawProjectMilestone[]>(`/projects/${encodeURIComponent(projectCode)}/milestones`);
-    return [...remote.map(normalizeProjectMilestone), ...localStore.milestones.map(normalizeProjectMilestone)]
-      .reduce<ProjectMilestone[]>((accumulator, milestone) => {
-        if (accumulator.some((item) => item.code === milestone.code)) return accumulator;
-        accumulator.push(milestone);
-        return accumulator;
-      }, [])
-      .sort(sortByOrderThenName);
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    return localStore.milestones.map(normalizeProjectMilestone).sort(sortByOrderThenName);
-  }
+  const remote = await fetchEnvelope<RawProjectMilestone[]>(`/projects/${encodeURIComponent(projectCode)}/milestones`);
+  return orderedPlanItems(remote.map(normalizeProjectMilestone));
 }
 
 export async function createProjectMilestone(projectCode: string, input: CreateProjectMilestoneInput): Promise<ProjectMilestone> {
-  try {
-    const milestone = await fetchEnvelope<RawProjectMilestone>(`/projects/${encodeURIComponent(projectCode)}/milestones`, {
-      method: 'POST',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify({
-        project_code: projectCode,
-        name: input.name,
-        goal: input.summary,
-        phase_code: input.phase_code ?? null,
-        phase_name: input.phase_name ?? null,
-        sort_order: input.order,
-        status: input.status,
-        start_date: input.start_at ?? null,
-        target_date: input.target_at ?? null,
-      }),
-    });
-    const normalized = normalizeProjectMilestone(milestone);
-    updateLocalEntity(projectCode, 'milestones', normalized);
-    return normalized;
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    const normalized = normalizeProjectMilestone({
-      code: nextLocalCode('MILESTONE', readProjectStructureStore(projectCode).milestones.map((milestone) => milestone.code)),
-      project_code: projectCode,
-      phase_code: input.phase_code ?? null,
-      phase_name: input.phase_name ?? null,
-      name: input.name,
-      summary: input.summary ?? null,
-      status: 'planned',
-      order: input.order ?? readProjectStructureStore(projectCode).milestones.length + 1,
-      start_at: input.start_at ?? null,
-      target_at: input.target_at ?? null,
-    });
-    return updateLocalEntity(projectCode, 'milestones', normalized);
-  }
+  const milestone = await fetchEnvelope<RawProjectMilestone>(`/projects/${encodeURIComponent(projectCode)}/milestones`, structureRequest('POST', {
+    project_code: projectCode, name: input.name, goal: input.summary, sort_order: input.order, status: input.status,
+    phase_code: input.phase_code, phase_name: input.phase_name ?? null,
+    start_date: input.start_at ?? null, target_date: input.target_at ?? null,
+  }));
+  return normalizeProjectMilestone(milestone);
 }
 
-export async function updateProjectMilestone(projectCode: string, milestoneCode: string, input: UpdateProjectMilestoneInput): Promise<ProjectMilestone> {
-  try {
-    const milestone = await fetchEnvelope<RawProjectMilestone>(`/milestones/${encodeURIComponent(milestoneCode)}`, {
-      method: 'PATCH',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify({
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.summary !== undefined ? { goal: input.summary } : {}),
-        ...(input.phase_code !== undefined ? { phase_code: input.phase_code } : {}),
-        ...(input.phase_name !== undefined ? { phase_name: input.phase_name } : {}),
-        ...(input.status !== undefined ? { status: input.status } : {}),
-        ...(input.order !== undefined ? { sort_order: input.order } : {}),
-        ...(input.start_at !== undefined ? { start_date: input.start_at } : {}),
-        ...(input.target_at !== undefined ? { target_date: input.target_at } : {}),
-      }),
-    });
-    const normalized = normalizeProjectMilestone(milestone);
-    updateLocalEntity(projectCode, 'milestones', normalized);
-    return normalized;
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    const current = readProjectStructureStore(projectCode).milestones.find((milestone) => codeFrom(milestone.code, milestone.milestone_code, milestone.milestone_id) === milestoneCode);
-    const normalized = normalizeProjectMilestone({
-      ...(current ?? {}),
-      code: milestoneCode,
-      project_code: projectCode,
-      phase_code: input.phase_code ?? current?.phase_code ?? null,
-      phase_name: input.phase_name ?? current?.phase_name ?? null,
-      name: input.name ?? current?.name ?? '',
-      summary: input.summary ?? current?.summary ?? null,
-      status: input.status ?? current?.status ?? 'planned',
-      order: input.order ?? current?.order ?? 0,
-      start_at: input.start_at ?? current?.start_at ?? null,
-      target_at: input.target_at ?? current?.target_at ?? null,
-    });
-    return updateLocalEntity(projectCode, 'milestones', normalized);
-  }
+export async function updateProjectMilestone(_projectCode: string, milestoneCode: string, input: UpdateProjectMilestoneInput): Promise<ProjectMilestone> {
+  const milestone = await fetchEnvelope<RawProjectMilestone>(`/milestones/${encodeURIComponent(milestoneCode)}`, structureRequest('PATCH', {
+    name: input.name, goal: input.summary, phase_code: input.phase_code, phase_name: input.phase_name,
+    status: input.status, sort_order: input.order, start_date: input.start_at, target_date: input.target_at,
+  }));
+  return normalizeProjectMilestone(milestone);
+}
+
+function featurePayload({ order, ...fields }: CreateFeatureInput | UpdateFeatureInput) {
+  return order === undefined ? fields : { ...fields, sort_order: order };
 }
 
 export async function createFeature(input: CreateFeatureInput): Promise<Feature> {
-  try {
-    const feature = await fetchEnvelope<RawFeature>('/features', {
-      method: 'POST',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify({
-        ...input,
-        ...(input.order !== undefined ? { sort_order: input.order } : {}),
-        order: undefined,
-      }),
-    });
-    const normalized = normalizeFeature(feature);
-    updateStoredFeature(input.project_code, { ...normalized });
-    return normalized;
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-    const normalized = normalizeFeature({
-      code: nextLocalCode('FEATURE', readProjectStructureStore(input.project_code).features.map((feature) => feature.code)),
-      project_code: input.project_code,
-      title: input.title,
-      goal: input.goal ?? null,
-      status: input.status ?? 'active',
-      sort_order: input.order ?? readProjectStructureStore(input.project_code).features.length,
-      module_code: input.module_code ?? null,
-      module_name: input.module_name ?? null,
-      milestone_code: input.milestone_code ?? null,
-      milestone_name: input.milestone_name ?? null,
-      start_date: input.start_date ?? null,
-      end_date: input.end_date ?? null,
-    });
-    updateStoredFeature(input.project_code, { ...normalized });
-    return normalized;
-  }
+  const feature = await fetchEnvelope<RawFeature>('/features', structureRequest('POST', featurePayload(input)));
+  return normalizeFeature(feature);
 }
 
-export async function updateFeature(featureCode: string, input: UpdateFeatureInput, projectCode?: string): Promise<Feature> {
-  const code = featureCode;
-  const projectStore = projectCode ? readProjectStructureStore(projectCode) : null;
-  const currentFeature = projectStore?.features.find((feature) => codeFrom(feature.code, feature.feature_code, feature.feature_id) === code);
-  try {
-    const feature = await fetchEnvelope<RawFeature>(`/features/${encodeURIComponent(featureCode)}`, {
-      method: 'PATCH',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify({
-        ...input,
-        ...(input.order !== undefined ? { sort_order: input.order } : {}),
-        order: undefined,
-      }),
-    });
-    const normalized = normalizeFeature(feature);
-    if (projectCode) updateStoredFeature(projectCode, { ...normalized });
-    return normalized;
-  } catch (error) {
-    if (!isFallbackRouteError(error) || !projectCode) throw error;
-    const normalized = normalizeFeature({
-      ...(currentFeature ?? {}),
-      code,
-      project_code: projectCode,
-      title: input.title ?? currentFeature?.title ?? '',
-      goal: input.goal ?? currentFeature?.goal ?? null,
-      status: input.status ?? currentFeature?.status ?? 'active',
-      sort_order: input.order ?? currentFeature?.order ?? 0,
-      module_code: input.module_code ?? currentFeature?.module_code ?? null,
-      module_name: input.module_name ?? currentFeature?.module_name ?? null,
-      milestone_code: input.milestone_code ?? currentFeature?.milestone_code ?? null,
-      milestone_name: input.milestone_name ?? currentFeature?.milestone_name ?? null,
-      start_date: input.start_date === undefined ? (currentFeature?.start_date ?? currentFeature?.start_at ?? null) : input.start_date,
-      end_date: input.end_date === undefined ? (currentFeature?.end_date ?? currentFeature?.end_at ?? null) : input.end_date,
-    });
-    updateStoredFeature(projectCode, { ...normalized });
-    return normalized;
-  }
+export async function updateFeature(featureCode: string, input: UpdateFeatureInput, _projectCode?: string): Promise<Feature> {
+  const feature = await fetchEnvelope<RawFeature>(`/features/${encodeURIComponent(featureCode)}`, structureRequest('PATCH', featurePayload(input)));
+  return normalizeFeature(feature);
 }
 
 export async function reorderFeatures(projectCode: string, featureCodes: string[]): Promise<void> {
-  try {
-    await fetchEnvelope<{ feature_codes: string[] }>(`/projects/${encodeURIComponent(projectCode)}/features/order`, {
-      method: 'PUT',
-      headers: { 'X-Principal-Code': currentPrincipalCode() },
-      body: JSON.stringify({ feature_codes: featureCodes }),
-    });
-  } catch (error) {
-    if (!isFallbackRouteError(error)) throw error;
-  }
-  const orderByCode = new Map(featureCodes.map((code, order) => [code, order]));
-  writeProjectStructureStore(projectCode, (store) => ({
-    ...store,
-    features: store.features.map((feature) => ({ ...feature, sort_order: orderByCode.get(codeFrom(feature.code, feature.feature_code, feature.feature_id)) ?? feature.sort_order ?? feature.order ?? 0 })),
-  }));
+  await fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/features/order`, structureRequest('PUT', { feature_codes: featureCodes }));
 }
 
 export function listRequirements(projectCode?: string): Promise<Requirement[]> {
@@ -2571,7 +2305,10 @@ export function createRequirement(input: CreateRequirementInput): Promise<Requir
   }).then((requirement) => normalizeRequirement(requirement));
 }
 
-export function updateRequirement(requirementCode: string, input: UpdateRequirementInput): Promise<Requirement> {
+export function updateRequirement(
+  requirementCode: string,
+  input: UpdateRequirementInput | { feature_code: string; module_code?: string | null },
+): Promise<Requirement> {
   return fetchEnvelope<RawRequirement>(`/requirements/${encodeURIComponent(requirementCode)}`, {
     method: 'PATCH',
     headers: { 'X-Principal-Code': currentPrincipalCode() },
@@ -2596,8 +2333,13 @@ export function listRequirementDocuments(projectCode: string, query?: string): P
   }).then((items) => items.map((item) => normalizeRequirementDocument(item)));
 }
 
-export function getRequirementDocument(documentCode: string): Promise<RequirementDocumentDetail> {
-  return fetchEnvelope<RawRequirementDocumentDetail>(`/requirement-documents/${encodeURIComponent(documentCode)}`, {
+export function getRequirementDocument(documentCode: string, projectCode?: string, revision?: number, history?: 'metadata'): Promise<RequirementDocumentDetail> {
+  const params = new URLSearchParams();
+  if (projectCode) params.set('project', projectCode);
+  if (revision !== undefined) params.set('revision', String(revision));
+  else if (history) params.set('history', history);
+  const suffix = params.size ? '?' + params : '';
+  return fetchEnvelope<RawRequirementDocumentDetail>(`/requirement-documents/${encodeURIComponent(documentCode)}${suffix}`, {
     headers: { 'X-Principal-Code': currentPrincipalCode() },
   }).then((document) => normalizeRequirementDocumentDetail(document));
 }
@@ -2644,8 +2386,9 @@ export function createRequirementTopic(projectCode: string, input: { title: stri
   return fetchEnvelope<RequirementTopicSummary>(`/projects/${encodeURIComponent(projectCode)}/requirement-topics`, { method: 'POST', headers: { 'X-Principal-Code': currentPrincipalCode() }, body: JSON.stringify(input) });
 }
 
-export function getRequirementTopic(topicCode: string): Promise<RequirementTopicDetail> {
-  return fetchEnvelope<RequirementTopicDetail>(`/requirement-topics/${encodeURIComponent(topicCode)}`, { headers: { 'X-Principal-Code': currentPrincipalCode() } });
+export function getRequirementTopic(topicCode: string, projectCode?: string): Promise<RequirementTopicDetail> {
+  const query = projectCode ? '?' + new URLSearchParams({ project: projectCode }) : '';
+  return fetchEnvelope<RequirementTopicDetail>(`/requirement-topics/${encodeURIComponent(topicCode)}${query}`, { headers: { 'X-Principal-Code': currentPrincipalCode() } });
 }
 
 export function addRequirementTopicEntry(topicCode: string, input: { entry_type: RequirementTopicEntryType; content: string; rationale?: string; supersedes_entry_code?: string; source_entity_type?: string; source_entity_code?: string; images?: RequirementTopicEntryImageInput[] }): Promise<RequirementTopicEntry> {
@@ -2720,20 +2463,8 @@ export function getDefectEvidenceFile(defectCode: string, index: number): Promis
   return fetchLocalFile(`/defects/${encodeURIComponent(defectCode)}/evidence/${index}/file`);
 }
 
-async function fetchLocalFile(path: string): Promise<Blob> {
-  const headers = new Headers({ 'X-Principal-Code': currentPrincipalCode() });
-  // Fixed same-origin paths keep the HttpOnly session away from external URLs.
-  const response = await fetch(`/api${path}`, { headers, credentials: 'same-origin', redirect: 'error' });
-  if (!response.ok) {
-    if (response.status === 401) {
-      clearWebSession();
-      if (typeof window !== 'undefined') window.dispatchEvent(new Event('acp:auth-expired'));
-    }
-    const body = await response.json().catch(() => null) as { error?: { code?: string; message?: string } } | null;
-    if (body?.error?.code && body.error.message) throw new ApiError(body.error.code, body.error.message, response.status);
-    throw new Error(body?.error?.message || t('文件下载失败（HTTP {status}）', { status: response.status }));
-  }
-  return response.blob();
+function fetchLocalFile(path: string): Promise<Blob> {
+  return fetchWebResource(path, { headers: { 'X-Principal-Code': currentPrincipalCode() } }, res => res.blob());
 }
 
 export function getTaskGraph(projectCode?: string): Promise<TaskGraph> {
@@ -2817,22 +2548,28 @@ export function currentPrincipalCode(): string {
 
 const accountPrincipalCode = currentPrincipalCode;
 
-function persistWebSession(session: WebSessionResult): AuthUser {
-  webCsrfToken = session.csrf_token;
-  const user = normalizeAuthUser(session.user);
-  window.localStorage.removeItem('acp.device_token');
-  window.localStorage.removeItem('tsp:web:client-identity:v1');
-  window.localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+function persistWebSession(session: WebSessionResult, revision: number): AuthUser {
+  if (revision !== sessionRevision) throw new DOMException('Session changed', 'AbortError');
+  const user = session?.user && normalizeAuthUser(session.user);
+  if (!user?.code || !user.account || typeof session.csrf_token !== 'string' || !session.csrf_token) {
+    throw new ApiError('api_bad_response', 'Invalid browser session', 502);
+  }
+  sessionRevision++;
+  webSession = { user, csrf: session.csrf_token };
+  clearLegacyCredentials();
   return user;
 }
 
 export async function loginWebSession(input: { account: string; password: string; device_name: string }): Promise<AuthUser> {
   clearWebSession();
+  const revision = sessionRevision;
   const login = await fetchEnvelope<WebSessionResult>('/auth/web/login', {
     method: 'POST',
     body: JSON.stringify({ ...input, device_identity: webClientIdentity() }),
   });
-  return persistWebSession(login);
+  const user = persistWebSession(login, revision);
+  sessionUpdates?.postMessage('changed');
+  return user;
 }
 
 export async function changeWebPassword(newPassword: string, currentPassword?: string): Promise<AuthUser> {
@@ -2840,21 +2577,34 @@ export async function changeWebPassword(newPassword: string, currentPassword?: s
     method: 'POST',
     body: JSON.stringify({ new_password: newPassword, ...(currentPassword ? { current_password: currentPassword } : {}) }),
   });
-  return restoreWebSession();
+  const user = await restoreWebSession();
+  sessionUpdates?.postMessage('changed');
+  return user;
 }
 
-export async function restoreWebSession(): Promise<AuthUser> {
-  try {
-    return persistWebSession(await fetchEnvelope<WebSessionResult>('/auth/web/session'));
-  } catch (error) {
-    clearWebSession();
-    throw error;
-  }
+export function restoreWebSession(): Promise<AuthUser> {
+  if (restoring) return restoring;
+  const revision = sessionRevision;
+  const request = fetchEnvelope<WebSessionResult>('/auth/web/session', { cache: 'no-store' })
+    .then(result => persistWebSession(result, revision))
+    .catch((error: unknown) => {
+      if (revision === sessionRevision && error instanceof ApiError && sessionRejected(error.status, error.code)) clearWebSession();
+      throw error;
+    })
+    .finally(() => { if (restoring === request) restoring = undefined; });
+  restoring = request;
+  return request;
 }
 
 export async function logoutWebSession(): Promise<void> {
-  await fetchEnvelope('/auth/web/logout', { method: 'POST', body: JSON.stringify({}) });
+  try {
+    await fetchEnvelope('/auth/web/logout', { method: 'POST', body: JSON.stringify({}) });
+  } catch (error) {
+    if (error instanceof ApiError && sessionRejected(error.status, error.code)) return;
+    throw error;
+  }
   clearWebSession();
+  sessionUpdates?.postMessage('changed');
 }
 
 export function listTeams(): Promise<TeamSummary[]> {
@@ -2983,22 +2733,62 @@ export function listArchitectureDocuments(projectCode: string, query = ''): Prom
   return fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/architecture-documents${suffix}`);
 }
 
-export function getArchitectureDocument(documentCode: string): Promise<ArchitectureDocumentDetail> {
-  return fetchEnvelope(`/architecture-documents/${encodeURIComponent(documentCode)}`);
+function historyQuery(history?: 'metadata') {
+  return history ? '?history=metadata' : '';
 }
 
-export function createArchitectureDocument(projectCode: string, input: ArchitectureDocumentInput): Promise<ArchitectureDocumentDetail> {
-  return fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/architecture-documents`, { method: 'POST', body: JSON.stringify(input) });
+export function getArchitectureDocument(documentCode: string, history?: 'metadata'): Promise<ArchitectureDocumentDetail> {
+  return fetchEnvelope(`/architecture-documents/${encodeURIComponent(documentCode)}${historyQuery(history)}`);
 }
 
-export function reviseArchitectureDocument(documentCode: string, input: ArchitectureDocumentRevisionInput): Promise<ArchitectureDocumentDetail> {
-  return fetchEnvelope(`/architecture-documents/${encodeURIComponent(documentCode)}`, { method: 'PATCH', body: JSON.stringify(input) });
+export function createArchitectureDocument(projectCode: string, input: ArchitectureDocumentInput, history?: 'metadata'): Promise<ArchitectureDocumentDetail> {
+  return fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/architecture-documents${historyQuery(history)}`, { method: 'POST', body: JSON.stringify(input) });
 }
 
-export function getHandoffDocument(documentCode: string): Promise<HandoffDocumentDetail> {
-  return fetchEnvelope<HandoffDocumentDetail>(`/handoff-documents/${encodeURIComponent(documentCode)}`, {
+export function reviseArchitectureDocument(documentCode: string, input: ArchitectureDocumentRevisionInput, history?: 'metadata'): Promise<ArchitectureDocumentDetail> {
+  return fetchEnvelope(`/architecture-documents/${encodeURIComponent(documentCode)}${historyQuery(history)}`, { method: 'PATCH', body: JSON.stringify(input) });
+}
+
+export function getHandoffDocument(documentCode: string, history?: 'metadata'): Promise<HandoffDocumentDetail> {
+  return fetchEnvelope<HandoffDocumentDetail>(`/handoff-documents/${encodeURIComponent(documentCode)}${historyQuery(history)}`, {
     headers: { 'X-Principal-Code': currentPrincipalCode() },
   });
+}
+
+export type DocumentRevisionIndex = {
+  project_code: string;
+  document_code: string;
+  source_kind?: HandoffDocumentSummary['source_kind'];
+  current_revision: number;
+  revisions: Array<{ revision: number; revision_code: string }>;
+};
+
+export type DocumentRevisionBodies = {
+  architecture: ArchitectureDocumentRevision;
+  library: HandoffDocumentRevision & { content: string };
+};
+
+export async function readDocumentRevision<K extends keyof DocumentRevisionBodies>(
+  kind: K, document: DocumentRevisionIndex, revision: number,
+): Promise<DocumentRevisionBodies[K]> {
+  const entry = document.revisions.find(item => item.revision === revision);
+  if (!Number.isSafeInteger(revision) || revision < 1 || revision > document.current_revision || !entry?.revision_code) {
+    throw new ApiError('project_document_revision_not_found', 'Unknown document revision', 404);
+  }
+  const resource = kind === 'architecture' ? 'architecture-documents' : 'handoff-documents';
+  const row = await fetchEnvelope<DocumentRevisionBodies[K] & Pick<DocumentRevisionIndex, 'document_code' | 'project_code' | 'source_kind'>>(
+    `/${resource}/${encodeURIComponent(document.document_code)}/revisions/${revision}`,
+  );
+  const bodyMatches = row && (kind === 'architecture'
+    ? 'source_content' in row && typeof row.source_content === 'string' && typeof row.notes_markdown === 'string'
+      && ['mermaid', 'drawio', 'image'].includes(row.content_kind)
+      && (row.preview_svg === null || typeof row.preview_svg === 'string')
+    : row.source_kind === (document.source_kind ?? 'project') && 'content' in row && typeof row.content === 'string');
+  if (!bodyMatches || row.project_code !== document.project_code || row.document_code !== document.document_code ||
+    row.revision !== revision || row.revision_code !== entry.revision_code) {
+    throw new ApiError('document_revision_mismatch', 'Mismatched document revision', 502);
+  }
+  return row;
 }
 
 export function reviseHandoffDocument(documentCode: string, input: HandoffDocumentInput): Promise<HandoffDocumentDetail> {
@@ -3098,6 +2888,15 @@ export function revokeSession(sessionCode: string): Promise<unknown> {
   return fetchEnvelope(`/sessions/${encodeURIComponent(sessionCode)}/revoke`, { method: 'POST', body: '{}' });
 }
 
+export interface DeviceRevocation { code: string; current: boolean; session: boolean }
+
+export async function revokeDeviceAccess(target: DeviceRevocation): Promise<void> {
+  const revision = sessionRevision;
+  if (target.session) await revokeSession(target.code);
+  else await revokeDevice(target.code);
+  if (target.current) expireSession(revision);
+}
+
 export function getDeviceAuthorizationRequest(userCode: string): Promise<DeviceAuthorizationRequest> {
   return fetchEnvelope(`/auth/device/request?${new URLSearchParams({ user_code: userCode })}`);
 }
@@ -3133,7 +2932,7 @@ export function listTeamProjectGovernance(teamCode: string): Promise<TeamProject
 }
 
 // Testing shares wire contracts with the API and CLI; content and execution snapshots are versioned.
-import type { TestCaseDetail, TestCaseSummary, TestCaseInput, TestCaseRevisionInput, TestAssetDetail, TestAssetSummary, TestAssetInput, TestAssetRevisionInput, TestExecutionDetail, TestExecutionSummary, TestExecutionInput, TestResultDefectInput } from '../../../packages/contracts/src/testing';
+import type { DefectTestResults, TestCaseDetail, TestCaseSummary, TestCaseInput, TestCaseRevisionInput, TestAssetDetail, TestAssetSummary, TestAssetInput, TestAssetRevisionInput, TestExecutionDetail, TestExecutionSummary, TestExecutionInput, TestResultDefectInput } from '../../../packages/contracts/src/testing';
 export type * from '../../../packages/contracts/src/testing';
 export function listTestCases(projectCode: string, filters: Record<string, string> = {}): Promise<TestCaseSummary[]> {
   return fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/test-cases?${new URLSearchParams(filters)}`);
@@ -3149,6 +2948,9 @@ function testAssetRequestBody(input: TestAssetInput | TestAssetRevisionInput): s
 export function createTestAsset(projectCode: string, input: TestAssetInput): Promise<TestAssetDetail> { return fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/test-assets`, { method: 'POST', body: testAssetRequestBody(input) }); }
 export function reviseTestAsset(code: string, input: TestAssetRevisionInput): Promise<TestAssetDetail> { return fetchEnvelope(`/test-assets/${encodeURIComponent(code)}`, { method: 'PATCH', body: testAssetRequestBody(input) }); }
 export function listTestExecutions(projectCode: string, q = ''): Promise<TestExecutionSummary[]> { return fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/test-executions?${new URLSearchParams({ q })}`); }
+export function getDefectTestResults(projectCode: string, defectCode: string): Promise<DefectTestResults> {
+  return fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/defects/${encodeURIComponent(defectCode)}/test-results`);
+}
 export function getTestExecution(code: string): Promise<TestExecutionDetail> { return fetchEnvelope(`/test-executions/${encodeURIComponent(code)}`); }
 export function createTestExecution(projectCode: string, input: TestExecutionInput): Promise<TestExecutionDetail> { return fetchEnvelope(`/projects/${encodeURIComponent(projectCode)}/test-executions`, { method: 'POST', body: JSON.stringify(input) }); }
 export function linkTestResultDefect(executionCode: string, resultCode: string, input: TestResultDefectInput): Promise<TestExecutionDetail> { return fetchEnvelope(`/test-executions/${encodeURIComponent(executionCode)}/results/${encodeURIComponent(resultCode)}/defect`, { method: 'POST', body: JSON.stringify(input) }); }

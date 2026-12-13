@@ -1,13 +1,12 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
-before(async () => { vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', server: { middlewareMode: true, hmr: false } }); });
+before(async () => { vite = await createSsrServer(); });
 after(async () => { await vite?.close(); });
 
 const projectCode = 'PROJECT-STANDARDS';
@@ -113,4 +112,16 @@ test('创建与移动文档API保存目标目录，归档仍由原文档修订�
     { path: `/api/projects/${projectCode}/handoff/documents`, method: 'POST', body: draft },
     { path: '/api/handoff-documents/DOC-STANDARD', method: 'PATCH', body: { ...draft, folder_code: null, status: 'archived', change_summary: '归档过期约定' } },
   ]);
+});
+
+test('folder editing prevents cycles and only sends fields changed since opening', async () => {
+  const { handoffFolderParents, folderUpdateInput } = await vite.ssrLoadModule('/src/ProjectDocumentsWorkbench.tsx');
+  const folder = (folder_code, parent_folder_code = null) => ({ folder_code, name: folder_code, parent_folder_code, status: 'active' });
+  const current = folder('Work', 'Parent');
+  const all = [current, folder('Child', 'Work'), folder('Grandchild', 'Child'), folder('Parent'), folder('Peer'),
+    { ...folder('Archived'), status: 'archived' }];
+  assert.deepEqual(handoffFolderParents(all, current).map(row => row.folder_code), ['Parent', 'Peer']);
+  assert.deepEqual(folderUpdateInput(current, '  Retitled  ', 'Parent'), { name: 'Retitled' });
+  assert.deepEqual(folderUpdateInput(current, 'Work', null), { parent_folder_code: null });
+  assert.deepEqual(folderUpdateInput(current, 'Work', 'Parent'), {});
 });

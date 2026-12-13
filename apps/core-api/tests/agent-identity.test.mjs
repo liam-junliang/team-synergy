@@ -6,7 +6,8 @@ import { hashToken } from '@team-synergy/application';
 import { schema } from '@team-synergy/persistence';
 import { registerAuthMiddleware } from '../dist/auth.js';
 import { registerAgentRoutes } from '../dist/routes/agents.js';
-import { agentProjectAccess } from '../dist/agent-identity.js';
+import { agentProjectAccess, heartbeatAgent, listOwnedAgents } from '../dist/agent-identity.js';
+import { collaborationCapabilities } from '../dist/remote-mcp-tools.js';
 import { resolveRemoteMcpGrant } from '../dist/remote-mcp-authorization.js';
 import { closeTestDb, openTestDb, insertUser, insertTeam, insertProject, insertProjectMember } from './test-db.mjs';
 
@@ -65,6 +66,29 @@ test('AC-S1-03 derived sessions isolate agents, renew only their own heartbeat a
   assert.equal(await resolveRemoteMcpGrant(f.db, b.session_token), null);
 });
 
+test('a heartbeat rechecks its owner and rolls back for an unavailable account, identity or session', async t => {
+  const f = await fixture(t);
+  const derived = await f.derive('Build');
+  const grant = await resolveRemoteMcpGrant(f.db, derived.session_token);
+  const code = derived.agent.agent_code;
+  const agent = schema.registeredAgents;
+  const target = eq(agent.code, code);
+  const original = new Date('2026-01-01T00:00:00Z');
+  await f.db.update(agent).set({ last_heartbeat_at: original }).where(target);
+  const beat = (identity = grant, token = derived.session_token) => f.db.transaction(tx =>
+    heartbeatAgent(tx, identity, code, token));
+  await assert.rejects(beat({ ...grant, principalCode: f.other.code }), { code: 'unauthorized' });
+  await assert.rejects(beat(grant, 'different-session'), { code: 'unauthorized' });
+  const owner = eq(schema.users.id, f.user.id);
+  await f.db.update(schema.users).set({ must_change_password: true }).where(owner);
+  await assert.rejects(beat(), { code: 'access_denied' });
+  await f.db.update(schema.users).set({ must_change_password: false }).where(owner);
+  await f.db.update(agent).set({ revoked_at: new Date() }).where(target);
+  await assert.rejects(beat(), { code: 'unauthorized' });
+  const [saved] = await f.db.select({ at: agent.last_heartbeat_at }).from(agent).where(target);
+  assert.deepEqual(saved.at, original);
+});
+
 test('AC-S1-04 project discovery intersects current parent roles, grant scope, project sharing and agent revocation', async t => {
   const f = await fixture(t);
   const { agent, inbound_token } = (await f.call('POST', '/agents', 'alice-token', { handle: 'people', display_name: 'Shared', skills: ['code'] })).json().data;
@@ -87,7 +111,11 @@ test('AC-S1-04 project discovery intersects current parent roles, grant scope, p
   await f.db.insert(schema.a2aTasks).values({ a2a_task_id: 'public-inbox', thread_id: thread.id, requester_principal_id: f.other.id,
     target_principal_id: f.user.id, target_agent_id: identity.id, task_kind: 'readonly_consult' });
   assert.equal((await f.call('GET', '/agents', 'alice-token')).json().data[0].unread_inbox_count, 1);
+  await f.db.insert(schema.a2aTasks).values({ a2a_task_id: 'approved-write', thread_id: thread.id, requester_principal_id: f.other.id,
+    target_principal_id: f.user.id, target_agent_id: identity.id, task_kind: 'write_delegation', gate_status: 'approved' });
+  assert.equal((await f.call('GET', '/agents', 'alice-token')).json().data[0].unread_inbox_count, 2);
   await f.db.update(schema.members).set({ role: 'viewer' }).where(member);
+  assert.equal((await f.call('GET', '/agents', 'alice-token')).json().data[0].unread_inbox_count, 1);
   await assert.rejects(agentProjectAccess(f.db, credential, f.project.code, true), { code: 'project_forbidden' });
   assert.equal((await f.call('GET', base, inbound_token)).statusCode, 200);
   await f.db.delete(schema.members).where(member);
@@ -96,4 +124,117 @@ test('AC-S1-04 project discovery intersects current parent roles, grant scope, p
   assert.equal((await f.call('GET', base, inbound_token)).statusCode, 403);
   assert.equal((await f.call('PATCH', '/agents/' + agent.agent_code, 'alice-token', { revoked: true })).statusCode, 200);
   assert.equal(await resolveRemoteMcpGrant(f.db, inbound_token), null);
+});
+
+test('the fleet resolves project visibility and write access once, retaining each agent’s own bindings', async t => {
+  const f = await fixture(t);
+  for (const handle of ['author', 'reviewer', 'observer']) {
+    const { agent } = (await f.call('POST', '/agents', 'alice-token', { handle, display_name: handle })).json().data;
+    if (handle === 'observer') continue;
+    const url = '/projects/' + f.project.code + '/agents/' + agent.agent_code + '/binding';
+    assert.equal((await f.call('PUT', url, 'alice-token', { enabled: true })).statusCode, 200);
+  }
+  let reads = 0;
+  const count = () => { reads++; };
+  f.db.$client.on('acquire', count);
+  try {
+    const fleet = await listOwnedAgents(f.db, f.user.code, f.project.code);
+    assert.deepEqual(fleet.map(item => item.shared_project_codes), [[f.project.code], [], [f.project.code]]);
+    assert.deepEqual(fleet.map(item => item.shared_in_current_project), [true, false, true]);
+    assert.ok(reads <= 4, 'expected fleet + scope + bindings + unread, got ' + reads);
+  } finally {
+    f.db.$client.off('acquire', count);
+  }
+});
+
+test('project directory applies current roster and binding permissions before paging, including tied handles', async t => {
+  const { db, call, user, other, project } = await fixture(t);
+  const url = '/projects/' + project.code + '/agents';
+  const created_at = new Date().toISOString();
+  const teammate = await insertUser(db, { account: 'teammate', display_name: 'Teammate', created_at });
+  await db.insert(schema.teamMembers).values([teammate, user].map(person => ({
+    team_id: project.team_id, principal_id: person.id, role: 'member', display_name: person.display_name, created_at,
+  })));
+  const inactive = await insertUser(db, { account: 'inactive', display_name: 'Inactive', status: 'disabled', created_at });
+  await insertProjectMember(db, { project_id: project.id, principal_id: inactive.id, role: 'member', display_name: 'Inactive', created_at });
+  const rows = await db.insert(schema.registeredAgents).values([
+    [other, 'build'], [user, 'build'], [teammate, 'assist'], [inactive, 'arrival'], [other, 'away'], [other, 'before'],
+  ].map(([person, handle]) => ({ principal_id: person.id, handle: '@' + handle, handle_key: handle, display_name: handle,
+    revoked_at: handle === 'away' ? new Date() : null }))).returning();
+  const [owner, member, team] = rows;
+  await db.insert(schema.projectAgentBindings).values(rows.map(agent => ({
+    project_id: project.id, agent_id: agent.id, enabled: agent.handle_key !== 'before', created_by: agent.principal_id,
+  })));
+  const list = async suffix => {
+    const result = await call('GET', url + suffix, 'bob-token');
+    assert.equal(result.statusCode, 200, result.body);
+    return result.json().data;
+  };
+  const codes = agents => agents.map(item => item.agent_code);
+  assert.deepEqual(codes(await list('')), [owner.code, member.code]);
+  const first = await list('?limit=1');
+  assert.deepEqual(codes(first.agents), [owner.code]);
+  assert.equal(first.has_more, true);
+  assert.equal(first.next_cursor, owner.code);
+  const last = await list('?cursor=' + first.next_cursor);
+  assert.deepEqual(codes(last.agents), [member.code]);
+  assert.equal(last.has_more, false);
+  assert.equal(last.next_cursor, undefined);
+  for (const query of ['?limit=51', '?limit=0', '?limit=2.5', '?cursor=bad', '?cursor=' + team.code]) {
+    assert.equal((await call('GET', url + query, 'bob-token')).statusCode, 400);
+  }
+  await db.update(schema.projects).set({ member_policy: 'team_read' }).where(eq(schema.projects.id, project.id));
+  assert.deepEqual(codes(await list('')), [team.code, owner.code, member.code]);
+  const beforeRemoval = await list('?limit=2');
+  assert.deepEqual(codes(beforeRemoval.agents), [team.code, owner.code]);
+  await db.delete(schema.teamMembers).where(eq(schema.teamMembers.principal_id, teammate.id));
+  assert.deepEqual(codes((await list('?cursor=' + beforeRemoval.next_cursor)).agents), [member.code]);
+  await db.delete(schema.members).where(eq(schema.members.principal_id, user.id));
+  await db.update(schema.projects).set({ member_policy: 'private' }).where(eq(schema.projects.id, project.id));
+  assert.deepEqual(codes((await list('?limit=2')).agents), [owner.code]);
+  assert.equal((await call('GET', url + '?cursor=' + member.code, 'bob-token')).statusCode, 400);
+  assert.equal((await call('GET', url + '?limit=1', 'alice-token')).statusCode, 403);
+});
+
+test('project directory lookup uses constant SQL calls for one or fifty shared agents', async t => {
+  const { db, user, project } = await fixture(t);
+  async function add(start, count) {
+    const agents = await db.insert(schema.registeredAgents).values(Array.from({ length: count }, (_, i) => {
+      const handle = 'shared-' + (start + i);
+      return { principal_id: user.id, handle: '@' + handle, handle_key: handle, display_name: handle };
+    })).returning();
+    await db.insert(schema.projectAgentBindings).values(agents.map(agent => ({
+      project_id: project.id, agent_id: agent.id, created_by: user.id,
+    })));
+    return agents[0].code;
+  }
+  const agentCode = await add(0, 1);
+  const tool = collaborationCapabilities(db, { principalCode: user.code, agentCode, projectCode: project.code })
+    .find(entry => entry.name === 'list_project_agents');
+  async function measure(total) {
+    const original = new Map();
+    let calls = 0;
+    const count = client => {
+      if (original.has(client)) return;
+      const query = client.query;
+      original.set(client, query);
+      client.query = function (...args) { calls++; return query.apply(this, args); };
+    };
+    db.$client.on('acquire', count);
+    try {
+      const page = await tool.execute({});
+      assert.equal(page.agents.length, total);
+      assert.equal(page.has_more, false);
+      return calls;
+    } finally {
+      db.$client.off('acquire', count);
+      for (const [client, query] of original) client.query = query;
+    }
+  }
+  const one = await measure(1);
+  await add(1, 49);
+  const fifty = await measure(50);
+  t.diagnostic('Directory SQL including transactions, 1/50 agents: ' + one + '/' + fifty);
+  assert.equal(fifty, one);
+  assert.ok(fifty <= 7);
 });

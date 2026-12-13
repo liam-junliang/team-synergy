@@ -104,3 +104,32 @@ test('prototype HTTP accepts file uploads above the global JSON body limit on cr
   assert.equal(revised.statusCode, 200, revised.body);
   assert.equal(revised.json().data.file_sha256, createHash('sha256').update(bytes).digest('hex'));
 });
+
+test('prototype edits compare the submitted base_revision, preserve newer work and still accept older clients', async () => {
+  const { app, root, owner, member } = await fixture();
+  const body = { title: 'Original', content_kind: 'url', external_url: 'https://example.test/v1' };
+  const first = await app.inject({ method: 'POST', url: root, headers: owner.headers, payload: body });
+  assert.equal(first.statusCode, 200, first.body);
+  const url = '/design-prototypes/' + first.json().data.prototype_code;
+  const revise = (changes, actor = owner) => app.inject({ method: 'PATCH', url, headers: actor.headers,
+    payload: { ...body, change_summary: 'New design', ...changes } });
+  const next = await revise({ title: 'Revision two', base_revision: 1 });
+  assert.equal(next.statusCode, 200, next.body);
+  for (const base_revision of [0, null, 1.2, -1, '1', false, Number.MAX_SAFE_INTEGER + 1]) {
+    const response = await revise({ base_revision });
+    assert.equal(response.statusCode, 422, response.body);
+    assert.equal(response.json().error.code, 'design_prototype_revision_invalid');
+  }
+  for (const base_revision of [1, 3]) {
+    const stale = await revise({ base_revision });
+    assert.equal(stale.statusCode, 409, stale.body);
+    assert.equal(stale.json().error.code, 'design_prototype_revision_conflict');
+  }
+  const denied = await revise({ base_revision: 1 }, member);
+  assert.equal(denied.statusCode, 403, denied.body);
+  const stored = (await app.inject({ url, headers: owner.headers })).json().data;
+  assert.equal(stored.current_revision, 2);
+  assert.equal(stored.title, 'Revision two');
+  assert.equal(stored.revisions.length, 2);
+  assert.equal((await revise({ title: 'Old client' })).json().data.current_revision, 3);
+});

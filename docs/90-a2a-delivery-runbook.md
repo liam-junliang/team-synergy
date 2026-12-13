@@ -1,5 +1,7 @@
 # 90 · A2A 多 Agent 协作交付指挥手册
 
+后续补证、断线恢复和采纳流程参见[协作与接续验证](evidence/platform-a2a.md)，连接与查询开销参见[并发验证](evidence/platform-verification.md)。下文保留原版本的发布记录。
+
 ## Phase 0 · 平台回执
 
 2026-12-11 创建并回读平台记录。项目为 Team Synergy（`19Q4K7PDARXQ9JHW6R6F`），Phase 0 工作分支为 `multi_agent_communication_network`，基线为 `ab3e50c`。需求和任务的实时状态以平台为准。

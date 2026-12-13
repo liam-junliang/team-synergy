@@ -27,11 +27,18 @@ async function fixture(t) {
   const feature = await insertFeature(db, { project_id: project.id, title: 'Connector workflow' });
   const outside = await insertFeature(db, { project_id: other.id, title: 'Other workflow' });
   const request = async () => { throw new Error('unexpected bridge use'); };
-  const grant = (person = owner, overrides = {}) => ({ connectionCode: createPublicCode(), principalCode: person.code,
+  const grant = (person, overrides = {}) => ({ connectionCode: createPublicCode(), principalCode: person.code,
     projectCode: project.code, allowPersonalMemory: false, allowTaskWrite: person !== viewer, ...overrides });
-  function session(person, overrides, bridge = request) {
+  function session(person = owner, overrides, bridge = request) {
     const identity = grant(person, overrides);
-    const tools = remoteMcpTools(db, identity, bridge, origin);
+    // Transport credentials are covered by the HTTP suite. Here verify the tool supplies the locked identity and project.
+    const tools = remoteMcpTools(db, identity, bridge, origin, undefined, false, undefined, false, async (tx, actor, scope) => {
+      assert.notEqual(tx, db);
+      assert.equal(actor.principalCode, person.code);
+      assert.equal(scope.principalId, person.id);
+      assert.equal(scope.projectCode, actor.projectCode);
+      assert.equal(scope.projectId, actor.projectCode === project.code ? project.id : other.id);
+    });
     const call = (name, args) => {
       const tool = tools.find(item => item.name === name);
       assert.ok(tool, 'advertises ' + name);
@@ -42,6 +49,15 @@ async function fixture(t) {
   const draft = { feature_code: feature.code, title: 'Verify team workflow', acceptance: [{ id: 'AC1', text: 'A reviewer can open the test report' }], idempotency_key: 'test-1' };
   return { db, owner, member, viewer, project, other, feature, outside, session, draft };
 }
+
+test('Connector tools cannot write with only a catalog snapshot and no transaction authorization', async t => {
+  const { db, session, draft } = await fixture(t);
+  const { identity } = session();
+  const unbound = remoteMcpTools(db, identity, () => { throw new Error('unexpected bridge'); }, origin);
+  await assert.rejects(unbound.find(tool => tool.name === 'create_task_draft').execute(draft),
+    { code: 'connector_task_write_forbidden' });
+  assert.equal((await db.select().from(schema.tasks)).length, 0);
+});
 
 test('Connector creation deduplicates concurrent requests and rejects reuse of a key with changed input', async t => {
   const { db, session, draft } = await fixture(t);
@@ -71,6 +87,14 @@ test('Previously issued project grants preserve their exact scope', async t => {
   assert.deepEqual((await call('list_projects', {})).items.map(item => item.projectCode), [project.code]);
   assert.deepEqual((await call('list_tasks', { projectCode: project.code })).data, []);
   assert.deepEqual((await call('list_tasks')).data, []);
+  // A project may become unavailable between the HTTP credential check and the tool's live project lookup.
+  await db.update(schema.projects).set({ status: 'archived' }).where(eq(schema.projects.id, project.id));
+  const stale = await call('list_projects', { query: other.code });
+  assert.equal(stale.total, 0);
+  assert.deepEqual(stale.items, []);
+  assert.match(stale.nextStep, /原授权.*不可用.*重新授权/);
+  assert.doesNotMatch(stale.nextStep, /创建团队|query/);
+  assert.ok(!JSON.stringify(stale).includes(other.code));
 });
 
 test('Account grants select projects per call and support concurrent writes across authorized projects', async t => {
@@ -80,11 +104,23 @@ test('Account grants select projects per call and support concurrent writes acro
   assert.equal(initial.connectionScope, 'account');
   assert.equal(initial.projectSelection, 'required');
   assert.equal(initial.projectCode, null);
+  assert.deepEqual(initial.firstRead, { name: 'list_projects', arguments: {} });
   const advertised = tools.find(item => item.name === 'create_task_draft').schema.toJSONSchema();
   assert.ok(advertised.required.includes('projectCode'));
   assert.deepEqual(new Set((await call('list_projects', {})).items.map(item => item.projectCode)), new Set([project.code, other.code]));
+  const firstPage = await call('list_projects', { limit: 1 });
+  assert.equal(firstPage.nextOffset, 1);
+  const finalPage = await call('list_projects', { limit: 1, offset: firstPage.nextOffset });
+  assert.equal(finalPage.nextOffset, null);
+  assert.equal(finalPage.truncated, false);
+  assert.equal(finalPage.items.length, 1);
+  assert.notEqual(finalPage.items[0].projectCode, firstPage.items[0].projectCode);
   assert.deepEqual((await call('list_projects', { query: 'other' })).items.map(item => item.projectCode), [other.code]);
-  assert.equal((await call('get_connection_context', { projectCode: other.code })).projectSelection, 'explicit');
+  const selected = await call('get_connection_context', { projectCode: other.code });
+  assert.equal(selected.projectSelection, 'explicit');
+  // This fixture does not install the workspace executor, so the first call must work without it.
+  assert.deepEqual(selected.firstRead, { name: 'list_tasks', arguments: { projectCode: other.code, mine: true, limit: 5 } });
+  assert.deepEqual((await call(selected.firstRead.name, selected.firstRead.arguments)).data, []);
   await assert.rejects(call('list_tasks', {}), { code: 'validation_failed' });
 
   const [first, second] = await Promise.all([
@@ -125,12 +161,35 @@ test('Per-project access and write capability of account grants are reevaluated 
   assert.deepEqual((await call('list_projects')).items.map(item => item.projectCode), [project.code]);
 });
 
+test('list_tasks filters secondary requirement links only in the requested project', async t => {
+  const { db, owner, session, project, other, feature, draft } = await fixture(t);
+  const { call } = session(owner, { projectCode: null });
+  const [req] = await db.insert(schema.requirements).values({ feature_id: feature.id, owner_principal_id: owner.id,
+    current_revision: 1, title: 'Secondary scope' }).returning();
+  const task = await call('create_task_draft', { ...draft, projectCode: project.code });
+  await call('create_task_draft', { ...draft, projectCode: project.code, title: 'Other', idempotency_key: 'other-task' });
+  const [row] = await db.select().from(schema.tasks).where(eq(schema.tasks.code, task.task_code));
+  await db.insert(schema.taskRequirements).values({ task_id: row.id, requirement_id: req.id });
+  const args = { projectCode: project.code, requirementCode: req.code };
+  const page = await call('list_tasks', args);
+  assert.equal(page.total, 1);
+  assert.deepEqual(page.data.map(item => item.task_code), [task.task_code]);
+  assert.equal((await call('list_tasks', { ...args, projectCode: other.code })).total, 0);
+  await assert.rejects(call('list_tasks', { ...args, requirementCode: 'invalid' }), { code: 'validation_failed' });
+});
+
 test('The tool catalog filters operations by the target project and current role', async t => {
   const { db, owner, member, project, other, session } = await fixture(t);
   const { call } = session(member, { projectCode: null });
   const lookup = projectCode => call('search_tools', { module: 'tasks', projectCode, limit: 20 });
   const available = await lookup(project.code);
   assert.ok(available.tools.some(item => item.name === 'create_task_draft'));
+  const guide = async projectCode => (await call('read_connector_skill', { projectCode, module: 'tasks' })).markdown;
+  const draftSchema = () => call('search_tools', { projectCode: project.code, query: 'create_task_draft', includeSchema: true });
+  assert.match(await guide(project.code), /^## `create_task_draft`$/m);
+  assert.doesNotMatch(await guide(project.code), /^## `assign_task`$/m);
+  assert.ok((await draftSchema()).tools[0].inputSchema.required.includes('projectCode'));
+  await assert.rejects(guide(other.code), { code: 'project_forbidden' });
   const managerOnly = ['assign_task', 'cancel_task', 'close_task'];
   assert.ok(available.tools.every(item => !managerOnly.includes(item.name)));
   assert.ok(available.tools.some(item => item.name === 'finish_task_review'));
@@ -141,6 +200,8 @@ test('The tool catalog filters operations by the target project and current role
   await db.update(schema.members).set({ role: 'viewer' }).where(membership);
   const readonly = await lookup(project.code);
   assert.ok(readonly.tools.every(item => item.readOnly));
+  assert.doesNotMatch(await guide(project.code), /^## `create_task_draft`$/m);
+  assert.deepEqual((await draftSchema()).tools, []);
   assert.ok(readonly.tools.some(item => item.name === 'list_tasks'));
   assert.ok(readonly.tools.some(item => item.name === 'get_task_workflow'));
 });

@@ -5,6 +5,7 @@
  * 输出与本地模式相同 envelope：{ ok, data } / { ok: false, error }。
  */
 
+import { DomainError } from '@team-synergy/domain';
 import { authDirectory, matchesLocalDeviceFingerprint, readAuthConfig, type AuthConfig } from './auth-store.js';
 import { DeviceSessionError, localDeviceSession } from '@team-synergy/contracts/device-session';
 import type { CliLoginResult } from './browser-auth.js';
@@ -36,6 +37,19 @@ export interface ApiError {
 
 export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: ApiError };
 
+export function unwrapApiResult<T>(result: ApiResult<T>): T {
+  if (!result.ok) {
+    throw new DomainError(
+      result.error.code,
+      result.error.message,
+      typeof result.error.details === 'object' && result.error.details !== null
+        ? result.error.details as Record<string, unknown>
+        : undefined,
+    );
+  }
+  return result.data;
+}
+
 function isApiEnvelope<T>(value: unknown): value is ApiResult<T> {
   return typeof value === 'object' && value !== null && 'ok' in value && typeof value.ok === 'boolean';
 }
@@ -56,7 +70,13 @@ export function createApiClient(opts: ApiClientOptions) {
     return session ? session.token() : overrideToken;
   }
 
-  async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown, extraHeaders: Record<string, string> = {}): Promise<ApiResult<T>> {
+  async function request<T>(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    path: string,
+    body?: unknown,
+    extraHeaders: Record<string, string> = {},
+    options: { strictReceipt?: boolean } = {},
+  ): Promise<ApiResult<T>> {
     const reqStart = performance.now();
     let phase: 'auth' | 'http' = 'auth';
     let authMs = 0;
@@ -79,7 +99,7 @@ export function createApiClient(opts: ApiClientOptions) {
       res = await fetch(`${baseUrl}${path}`, {
         method,
         headers,
-        redirect: opts.redirect,
+        redirect: options.strictReceipt ? 'error' : opts.redirect,
         body: body === undefined ? undefined : JSON.stringify(body),
         ...(opts.requestTimeoutMs ? { signal: AbortSignal.timeout(opts.requestTimeoutMs) } : {}),
       });
@@ -139,7 +159,9 @@ export function createApiClient(opts: ApiClientOptions) {
       parse_ms: parseMs,
       total_ms: Math.round((performance.now() - reqStart) * 10) / 10,
     });
-    if (isApiEnvelope<T>(parsed)) {
+    // A proxy may return an API-shaped error after an upstream commit. Let the caller confirm
+    // a claim by its identifiers instead of treating gateway responses as a definite rejection.
+    if (isApiEnvelope<T>(parsed) && (!options.strictReceipt || res.ok || (res.status < 500 && !parsed.ok))) {
       return parsed;
     }
     return {
@@ -314,8 +336,9 @@ export function createApiClient(opts: ApiClientOptions) {
       const suffix = query ? `?q=${encodeURIComponent(query)}` : '';
       return request('GET', `/projects/${encodeURIComponent(projectCode)}/requirement-documents${suffix}`);
     },
-    async getRequirementDocument(documentCode: string): Promise<ApiResult<Record<string, unknown>>> {
-      return request('GET', `/requirement-documents/${encodeURIComponent(documentCode)}`);
+    async getRequirementDocument(documentCode: string, pin?: { project: string; revision: number }): Promise<ApiResult<Record<string, unknown>>> {
+      const suffix = pin ? `?project=${encodeURIComponent(pin.project)}&revision=${pin.revision}` : '';
+      return request('GET', `/requirement-documents/${encodeURIComponent(documentCode)}${suffix}`);
     },
     async createRequirementDocument(projectCode: string, body: Record<string, unknown>): Promise<ApiResult<Record<string, unknown>>> {
       return request('POST', `/projects/${encodeURIComponent(projectCode)}/requirement-documents`, body);
@@ -405,7 +428,7 @@ export function createApiClient(opts: ApiClientOptions) {
     async reviseDesignPrototype(prototypeCode: string, body: Record<string, unknown>): Promise<ApiResult<Record<string, unknown>>> {
       return request('PATCH', `/design-prototypes/${encodeURIComponent(prototypeCode)}`, body);
     },
-    async listTasks(query = '', options: { singlePage?: boolean } = {}): Promise<ApiResult<Array<Record<string, unknown>>>> {
+    async listTasks(query = '', options: { singlePage?: boolean } = {}): Promise<ApiResult<Array<Record<string, unknown>>> & { page?: number; has_more?: boolean; total?: number }> {
       const params = new URLSearchParams(query.replace(/^\?/, ''));
       const tasks: Array<Record<string, unknown>> = [];
       let offset = Number(params.get('offset') ?? 0);
@@ -413,10 +436,16 @@ export function createApiClient(opts: ApiClientOptions) {
       for (;;) {
         params.set('limit', limit);
         params.set('offset', String(offset));
-        const result = await request<Array<Record<string, unknown>>>('GET', `/tasks?${params}`) as ApiResult<Array<Record<string, unknown>>> & { has_more?: boolean };
+        const result = await request<Array<Record<string, unknown>>>('GET', `/tasks?${params}`) as ApiResult<Array<Record<string, unknown>>>
+          & { page?: number; has_more?: boolean; total?: number; requirement_code?: string };
         if (!result.ok) return result;
+        if (params.has('requirement_code') && (result.requirement_code !== params.get('requirement_code')
+          || result.data.some(row => row.project_code !== params.get('project_code')))) {
+          return { ok: false, error: { code: 'task_filter_not_supported', message: '服务端未能确认需求筛选，请核对项目并更新平台服务。' } };
+        }
+        if (options.singlePage) return result;
         tasks.push(...result.data);
-        if (options.singlePage || !result.has_more) return { ok: true, data: tasks };
+        if (!result.has_more) return { ok: true, data: tasks };
         if (!result.data.length) return { ok: false, error: { code: 'api_bad_response', message: '任务分页未前进，请重试' } };
         offset += result.data.length;
       }
@@ -437,7 +466,7 @@ export function createApiClient(opts: ApiClientOptions) {
       return request('POST', `/tasks/${encodeURIComponent(taskCode)}/assign`, body);
     },
     async claimTask(taskCode: string, body: Record<string, unknown>): Promise<ApiResult<Record<string, unknown>>> {
-      return request('POST', `/tasks/${encodeURIComponent(taskCode)}/claim`, body);
+      return request('POST', `/tasks/${encodeURIComponent(taskCode)}/claim`, body, {}, { strictReceipt: true });
     },
     async submitTask(taskCode: string, body: Record<string, unknown>): Promise<ApiResult<Record<string, unknown>>> {
       return executionRequest(`/tasks/${encodeURIComponent(taskCode)}/submit`, body);

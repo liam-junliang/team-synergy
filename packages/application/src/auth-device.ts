@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { and, eq, isNull, or } from 'drizzle-orm';
+import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { schema, type Db } from '@team-synergy/persistence';
 import { DomainError } from '@team-synergy/domain';
 import { createPublicCode } from './public-code.js';
@@ -68,24 +68,43 @@ export async function createDeviceLogin(tx: Tx, user: typeof schema.users.$infer
 export async function resolveSessionToken(db: AuthDb, token: string) {
   if (!token) return undefined;
   const tokenHash = hashToken(token);
-  const { deviceSessions } = schema;
-  let session = (await db.select().from(deviceSessions).where(or(eq(deviceSessions.token_hash, tokenHash),
-    eq(deviceSessions.previous_access_token_hash, tokenHash))).limit(1))[0];
-  if (!session) {
+  const { deviceSessions, devices, users } = schema;
+  // Resolve a single live snapshot per request. Login and refresh secrets stay out of the result.
+  const lookup = (includePrevious: boolean) => db.select({
+    session: {
+      id: deviceSessions.id, code: deviceSessions.code, revoked_at: deviceSessions.revoked_at,
+      expires_at: deviceSessions.expires_at,
+      access_expires_at: sql<string | null>`case when ${deviceSessions.token_hash} = ${tokenHash}
+        then ${deviceSessions.access_expires_at} else coalesce(${deviceSessions.previous_access_expires_at}, '') end`,
+    },
+    device: {
+      id: devices.id, code: devices.code, principal_id: devices.principal_id,
+      client_type: devices.client_type, revoked_at: devices.revoked_at,
+    },
+    user: {
+      id: users.id, code: users.code, status: users.status, must_change_password: users.must_change_password,
+      deleted_at: users.deleted_at, pending_deletion: users.pending_deletion,
+    },
+  }).from(deviceSessions)
+    .innerJoin(devices, eq(devices.id, deviceSessions.device_id))
+    .leftJoin(users, eq(users.id, devices.principal_id))
+    .where(or(eq(deviceSessions.token_hash, tokenHash),
+      includePrevious ? eq(deviceSessions.previous_access_token_hash, tokenHash) : undefined)).limit(1);
+  let [resolved] = await lookup(true);
+  if (!resolved) {
     await db.transaction(async tx => {
       const [legacy] = await tx.select().from(schema.devices).where(eq(schema.devices.credential_hash, tokenHash)).for('update').limit(1);
       if (!legacy || legacy.legacy_session_initialized || legacy.revoked_at) return;
       await tx.insert(schema.deviceSessions).values({ code: createPublicCode(), device_id: legacy.id, token_hash: tokenHash, created_at: legacy.created_at }).onConflictDoNothing();
       await tx.update(schema.devices).set({ legacy_session_initialized: true, last_login_at: legacy.last_login_at ?? legacy.created_at }).where(eq(schema.devices.id, legacy.id));
     });
-    session = (await db.select().from(schema.deviceSessions).where(eq(schema.deviceSessions.token_hash, tokenHash)).limit(1))[0];
+    [resolved] = await lookup(false);
   }
-  if (!session || session.revoked_at || session.expires_at && Date.parse(session.expires_at) <= Date.now()) return undefined;
-  const accessExpiry = session.token_hash === tokenHash ? session.access_expires_at : session.previous_access_expires_at;
-  if (accessExpiry && Date.parse(accessExpiry) <= Date.now()) return undefined;
-  const [device] = await db.select().from(schema.devices).where(eq(schema.devices.id, session.device_id)).limit(1);
-  if (!device || device.revoked_at) return undefined;
-  const [user] = await db.select().from(schema.users).where(eq(schema.users.id, device.principal_id)).limit(1);
+  if (!resolved) return undefined;
+  const { session, device, user } = resolved;
+  const now = Date.now();
+  const expired = (value: string | null) => value !== null && !(Date.parse(value) > now);
+  if (device.revoked_at || session.revoked_at || expired(session.expires_at) || expired(session.access_expires_at)) return undefined;
   if (!user || user.status !== 'active') throw new DomainError('auth_user_disabled', '用户不存在或已禁用');
   return { device, session, user };
 }

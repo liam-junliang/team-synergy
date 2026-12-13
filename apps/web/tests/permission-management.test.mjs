@@ -1,14 +1,13 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, api, permissions, i18n, ProjectMemberManagement, TeamsWorkspace, OwnershipTransferPanel;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   api = await vite.ssrLoadModule('/src/api.ts');
   permissions = await vite.ssrLoadModule('/src/projectManagement.ts');
   i18n = await vite.ssrLoadModule('/src/i18n.ts');
@@ -37,7 +36,7 @@ function elements(node) { return Array.isArray(node) ? node.flatMap(elements) : 
 function teamPanel(role, ownership_pending = false) {
   let step = 0;
   function Probe() {
-    const tree = TeamsWorkspace();
+    const tree = TeamsWorkspace({ account: 'owner' });
     const nodes = elements(tree);
     if (step === 0) { step++; nodes.find(node => node.props['aria-label'] === '查看团队项目：用户团队').props.onClick(); }
     else if (step === 1) { step++; nodes.find(node => node.type === 'button' && elements(node.props.children).length === 1 && node.props.children?.some?.(child => child === '团队管理'))?.props.onClick(); }
@@ -75,6 +74,21 @@ test('负责人可以编辑管理员，管理员只能编辑成员和观看者�
   const viewer = render(ProjectMemberManagement, { project: { ...project, role: 'viewer' }, onClose() {} });
   assert.doesNotMatch(viewer, /role="combobox"|添加项目成员|恢复团队默认权限|发起所有权转移/);
   assert.match(viewer, /团队规则|指定只读成员/);
+});
+
+test('独立验收提示沿用项目的有效权限，提供可行的添加或调整成员路径', () => {
+  const show = (members, overrides = {}) => render(ProjectMemberManagement, { project: { ...project, ...overrides }, onClose() {} }, [[['project-members', 'P'], members]]);
+  assert.match(show([people[0]]), /独立验收需要另一位可写成员/);
+  assert.match(show([people[0]]), /没有可添加的账号.*系统管理员/);
+  const directory = render(ProjectMemberManagement, { project, onClose() {} }, [[['project-members', 'P'], [people[0]]], [['user-directory'], people]]);
+  assert.doesNotMatch(directory, /没有可添加的账号/);
+  assert.match(directory, /搜索并选择用户/);
+  assert.match(show([people[0], people[3]]), /观看者.*成员.*独立验收/);
+  assert.doesNotMatch(show([people[0], people[2]]), /独立验收/);
+  assert.doesNotMatch(show([people[0]], { capabilities: { read: true, write: true, manage_members: false } }), /独立验收|添加项目成员/);
+  i18n.setLocale('en-US', false);
+  assert.match(show([people[0]]), /independent review/i);
+  assert.doesNotMatch(show([people[0], people[3]]), /独立验收/);
 });
 
 test('角色英文短标签和权限面板翻译不改变用户内容', () => {
@@ -187,6 +201,15 @@ test('头像默认收起，独立设置页按当前用户显示资料、设备�
   i18n.setLocale('en-US', false);
   const english = render(AccountSettings, { user: { ...user, is_system_admin: true }, onClosed() {} }, entries);
   for (const value of ['Personal settings', 'Account details', 'Alex', 'alex.account', 'SELF', 'Ownership transfers', 'Account closure']) assert.ok(english.includes(value));
+});
+
+test('项目成员读取失败不会自动改走旧名单接口', async t => {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async url => { calls.push(url); return new Response('Unavailable', { status: 404 }); });
+  for (const code of ['PROJECT-A', 'PROJECT-B']) {
+    await assert.rejects(api.listProjectMembers(code), { code: 'http_error', status: 404 });
+  }
+  assert.deepEqual(calls, ['/api/projects/PROJECT-A/members', '/api/projects/PROJECT-B/members']);
 });
 
 test('成员兼容查询保持项目范围，缺少项目不会查询全局名单', async () => {

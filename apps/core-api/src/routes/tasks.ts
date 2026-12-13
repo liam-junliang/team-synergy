@@ -17,6 +17,7 @@ import {
   TaskSourceSchema,
   TaskStatusSchema,
   PublicCodeSchema,
+  isPublicCode,
 } from '@team-synergy/contracts';
 import { hasAuthenticatedSession, unauthorized } from '../auth.js';
 import { executionIdentity } from './handovers.js';
@@ -55,6 +56,14 @@ function stringArrayOf(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
+function evidenceRefs(evidence?: { acceptance_refs?: unknown; acceptanceRefs?: unknown }) {
+  const refs = evidence?.acceptance_refs ?? evidence?.acceptanceRefs ?? [];
+  if (!Array.isArray(refs) || !refs.every((id): id is string => typeof id === 'string')) {
+    return { ok: false as const, error: { code: 'validation_failed', message: '验收项编号必须是字符串数组。' } };
+  }
+  return { ok: true as const, refs };
+}
+
 function validTaskSnapshot(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
@@ -84,7 +93,7 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
       baseSnapshot: body.base_snapshot, principalCode: (request.principal ?? '') });
   });
 
-  app.get<{ Querystring: { status?: string; assignee_principal_code?: string; project_code?: string; limit?: string; offset?: string } }>('/tasks', async (request) => {
+  app.get<{ Querystring: { status?: string; assignee_principal_code?: string; project_code?: string; requirement_code?: string; limit?: string; offset?: string } }>('/tasks', async (request) => {
     const statusRaw = request.query.status;
     const status = statusRaw === undefined ? undefined : parseEnum(TaskStatusSchema, statusRaw);
     if (statusRaw !== undefined && !status) {
@@ -95,12 +104,14 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
       : request.query.assignee_principal_code;
     try {
       const integer = (raw: string | undefined, fallback: number) => raw === undefined ? fallback : /^\d+$/.test(raw) ? Number(raw) : NaN;
+      const requirementCode = request.query.requirement_code;
       const result = await taskService.listTaskPage({
         status: status ?? undefined, assignedTo: assignedTo || undefined,
-        projectCode: request.query.project_code, principalCode: request.principal ?? '',
+        projectCode: request.query.project_code, principalCode: request.principal ?? '', requirementCode,
         limit: integer(request.query.limit, 50), offset: integer(request.query.offset, 0),
       });
-      return { ok: true as const, ...result };
+      // Older servers ignored this filter. Clients can verify that the returned page is scoped.
+      return { ok: true as const, ...result, ...(requirementCode ? { requirement_code: requirementCode } : {}) };
     } catch (error) { return fail(error); }
   });
 
@@ -131,6 +142,9 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
 
   app.post<{ Body: Record<string, unknown> }>('/tasks', async (request, reply) => {
     const body = request.body ?? {};
+    if (body.idempotency_key !== undefined && typeof body.idempotency_key !== 'string') return {
+      ok: false as const, error: { code: 'validation_failed', message: '请求键必须是字符串。' },
+    };
     if (body.baseline_code !== undefined) {
       if (!hasAuthenticatedSession(request)) return unauthorized(reply);
       if (!PublicCodeSchema.safeParse(body.baseline_code).success) return {
@@ -141,13 +155,18 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
     if (!profile) return invalidEnumResult('invalid_profile', 'Profile', body.profile, ProfileSchema.options);
     const source = parseEnum(TaskSourceSchema, body.source);
     if (!source) return invalidEnumResult('invalid_source', '任务来源', body.source, TaskSourceSchema.options);
+    const expectedRoundCode = body.expected_round_code;
+    if (expectedRoundCode !== undefined && expectedRoundCode !== null && !isPublicCode(expectedRoundCode)) {
+      return { ok: false as const, error: { code: 'validation_failed', message: '请提供有效的修复轮次编码，首次修复请传 null。' } };
+    }
     if (body.requirement_codes !== undefined && (!Array.isArray(body.requirement_codes) || body.requirement_codes.some((item) => typeof item !== 'string') || body.requirement_codes.length > 50)) {
       return { ok: false as const, error: { code: 'validation_failed', message: 'requirement_codes 必须为不超过 50 条的需求编码字符串数组' } };
     }
 
     return await projectUc.createTask({
       featureCode: codeOf(body, 'feature_code'),
-      title: String(body.title ?? ''),
+      title: typeof body.title === 'string' ? body.title : '',
+      idempotencyKey: body.idempotency_key,
       brief: typeof body.brief === 'string' ? body.brief : undefined,
       profile,
       source,
@@ -155,6 +174,7 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
       requirementCodes: body.requirement_codes === undefined ? undefined : stringArrayOf(body.requirement_codes),
       requirementBaselineCode: codeOf(body, 'baseline_code') || undefined,
       defectCode: codeOf(body, 'defect_code') || undefined,
+      expectedRoundCode,
       acceptance: Array.isArray(body.acceptance) ? body.acceptance as Array<{ id: string; text: string }> : [],
       dependsOnCodes: stringArrayOf(body.depends_on_codes ?? body.depends_on),
       validationSeams: body.validation_seams === undefined ? undefined : stringArrayOf(body.validation_seams),
@@ -262,6 +282,8 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
     const evidenceResult = parseEnum(EvidenceResultSchema, evidence?.result);
     if (!evidenceResult) return invalidEnumResult('invalid_evidence_result', 'Evidence 结果', evidence?.result, EvidenceResultSchema.options);
 
+    const input = evidenceRefs(evidence);
+    if (!input.ok) return input;
     return await taskService.submitTask({
       ...await executionIdentity(request, db),
       taskCode: request.params.task_code,
@@ -276,7 +298,7 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
       evidence: {
         type: evidenceType,
         result: evidenceResult,
-        acceptanceRefs: stringArrayOf(evidence?.acceptance_refs ?? evidence?.acceptanceRefs),
+        acceptanceRefs: input.refs,
         command: typeof evidence?.command === 'string' ? evidence.command : undefined,
         summary: typeof evidence?.summary === 'string' ? evidence.summary : undefined,
       },
@@ -291,6 +313,8 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
     const evidenceResult = parseEnum(EvidenceResultSchema, evidence?.result);
     if (!evidenceResult) return invalidEnumResult('invalid_evidence_result', 'Evidence 结果', evidence?.result, EvidenceResultSchema.options);
 
+    const input = evidenceRefs(evidence);
+    if (!input.ok) return input;
     return await verifyUc.verifyTask({
       ...await executionIdentity(request, db),
       taskCode: request.params.task_code,
@@ -300,7 +324,7 @@ export function registerTaskRoutes(app: FastifyInstance, db: Db): void {
       evidence: {
         type: 'verifier_review',
         result: evidenceResult,
-        acceptanceRefs: stringArrayOf(evidence?.acceptance_refs ?? evidence?.acceptanceRefs),
+        acceptanceRefs: input.refs,
         command: typeof evidence?.command === 'string' ? evidence.command : undefined,
         summary: typeof evidence?.summary === 'string' ? evidence.summary : undefined,
       },

@@ -1,19 +1,13 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, routing, switching, PluginWorkbench, pluginApi;
 before(async () => {
-  vite = await createServer({
-    root: fileURLToPath(new URL('..', import.meta.url)),
-    appType: 'custom',
-    optimizeDeps: { noDiscovery: true, include: [] },
-    server: { middlewareMode: true, hmr: false },
-  });
+  vite = await createSsrServer();
   [routing, switching, { PluginWorkbench }, pluginApi] = await Promise.all([
     'workspaceRouting.ts', 'projectSwitching.ts', 'PluginWorkbench.tsx', 'pluginsApi.ts',
   ].map(name => vite.ssrLoadModule('/src/' + name)));

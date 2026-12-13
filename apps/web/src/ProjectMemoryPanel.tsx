@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { t } from './i18n';
 import { useLocale } from './useLocale';
-import { projectDocumentWorkspacePath, projectHomeWorkspacePath, requirementWorkspacePath, testingWorkspacePath } from './workspaceRouting';
+import { projectDocumentWorkspacePath, projectHomeWorkspacePath, projectWorkspacePath, requirementWorkspacePath, testingWorkspacePath } from './workspaceRouting';
 import { getProjectMemoryManagement, projectMemoryMatches, projectMemoryQueryKey,
   type ProjectMemoryAction, type ProjectMemoryManagementView, type ProjectMemoryProjectionStatus } from './memoryManagementApi';
 
@@ -40,7 +40,7 @@ export function ProjectMemoryPanel({ projectCode, onSelectDocument }: { projectC
   if (!value) return <section aria-label={t('资料检索索引')} className="mb-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5">
     <div className="flex items-center justify-between gap-2"><h2 className="text-sm font-semibold text-slate-800">{t('资料检索索引')}</h2>
       <span role="status" className="text-xs text-slate-500">{t(query.isPending ? '正在读取状态…' : '状态暂不可用')}</span>
-      {!query.isPending && <button type="button" disabled={query.isFetching} onClick={() => void query.refetch()} className="ui-context-action">{t('刷新状态')}</button>}</div>
+      {!query.isPending && <button type="button" disabled={query.isFetching} onClick={() => void query.refetch()} className="ui-button ui-button-secondary">{t('刷新状态')}</button>}</div>
     {!query.isPending && <p role="alert" className="mt-1 text-xs text-slate-500">{t('资料索引状态暂时无法读取，原文仍保留在项目资料中。')}</p>}
   </section>;
   return <ProjectMemorySummary value={value} expanded={expanded} pending={query.isFetching} onToggle={() => setExpanded(open => !open)}
@@ -74,7 +74,10 @@ export function ProjectMemorySummary({ value, expanded, pending, onToggle, onRef
               if (material.sourceKind && material.sourceKind !== 'project' || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
               if (onSelectDocument?.(material.documentCode)) event.preventDefault();
             }} className="ui-context-action">{t('查看资料')}</a></div>
-        </li>)}</ul> : <p className="px-4 pb-3 text-xs text-slate-500">{t('项目资料会自动建立目录索引。')}</p>}
+        </li>)}</ul> : <div className="flex flex-wrap items-center gap-3 px-4 pb-3 text-xs text-slate-600">
+        <p>{t(value.enabled && value.serviceConfigured && value.retrievalEnabled ? '项目资料会自动建立目录索引。' : '暂无资料索引')}</p>
+        {!onSelectDocument && <a className="ui-button ui-button-secondary" href={projectWorkspacePath(value.projectCode, 'documents')}>{t('查看项目资料')}</a>}
+      </div>}
       {Boolean(value.legacyCleanupPending) && <p role="status" className="px-4 py-2 text-xs text-amber-800">{t('历史索引副本仍在清理，旧引用不能作为当前版本使用。')}</p>}
       <p className="px-4 py-2.5 text-[11px] leading-5 text-slate-400">{value.documentsTruncated && <>{t('这里只显示部分资料。')} </>}
         {t('索引只保存目录、引用与有界摘要；原文和版本由项目资料维护。索引就绪不代表方案已确认或工作已完成。')}</p>

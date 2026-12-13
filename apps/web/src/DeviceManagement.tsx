@@ -1,14 +1,9 @@
 import { useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { clearWebSession, listDeviceSessions, listDevices, renameDevice, revokeDevice, revokeSession, type DeviceSummary } from './api';
+import { listDeviceSessions, listDevices, renameDevice, revokeDeviceAccess, type DeviceRevocation, type DeviceSummary } from './api';
 import { formatDateTime, t } from './i18n';
 import { SkillError } from './SkillShared';
 import { WorkspaceDialog } from './WorkspaceDialog';
-
-function expireCurrentClient() {
-  clearWebSession();
-  window.dispatchEvent(new Event('acp:auth-expired'));
-}
 
 export function DeviceManagement({ userCode }: { userCode: string }) {
   const devices = useQuery({ queryKey: ['devices', userCode], queryFn: () => listDevices(userCode) });
@@ -27,18 +22,17 @@ export function DeviceRow({ device, userCode }: { device: DeviceSummary; userCod
   const [expanded, setExpanded] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState(device.device_name ?? '');
-  const [revokeTarget, setRevokeTarget] = useState<{ code: string; current: boolean; session: boolean } | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<DeviceRevocation | null>(null);
   const sessions = useQuery({ queryKey: ['device-sessions', userCode, device.code], queryFn: () => listDeviceSessions(device.code), enabled: expanded });
   async function refresh() {
     await Promise.all([client.invalidateQueries({ queryKey: ['devices', userCode] }), client.invalidateQueries({ queryKey: ['device-sessions', userCode, device.code] })]);
   }
   const rename = useMutation({ mutationFn: (value: string) => renameDevice(device.code, value), onSuccess: async () => { setRenaming(false); await refresh(); } });
   const revoke = useMutation({
-    mutationFn: (target: NonNullable<typeof revokeTarget>) => target.session ? revokeSession(target.code) : revokeDevice(target.code),
+    mutationFn: revokeDeviceAccess,
     onSuccess: (_, target) => {
       setRevokeTarget(null);
-      if (target.current) expireCurrentClient();
-      else void refresh();
+      if (!target.current) void refresh();
     },
   });
   function saveName(event: FormEvent) { event.preventDefault(); if (name.trim()) rename.mutate(name.trim()); }

@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { createElement, useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, ui, api;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom',
-    optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   [ui, api] = await Promise.all(['ExperienceWorkbench.tsx', 'experienceApi.ts'].map(file => vite.ssrLoadModule('/src/' + file)));
 });
 after(async () => { await vite?.close(); });
@@ -23,6 +21,171 @@ const experience = {
   independentCount: 1, canManage: true, reviewAt: '2026-12-07T09:00:00Z', reason: '新增反证',
 };
 const elements = node => Array.isArray(node) ? node.flatMap(elements) : node?.props ? [node, ...elements(node.props.children)] : [];
+
+test('readable project test evidence links to the exact execution and result, with separate experience and revision IDs in both languages', async () => {
+  const { setLocale } = await vite.ssrLoadModule('/src/i18n.ts');
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  const project = { ...location, projectCode: 'P'.repeat(20) };
+  const first = { ...experience.evidence[0], executionCode: 'A'.repeat(20), source: 'B'.repeat(20) };
+  const second = { ...first, executionCode: 'C'.repeat(20), source: 'D'.repeat(20), outcome: 'contradict' };
+  const row = { ...experience, experience: 'E'.repeat(20), revision: 4, source: 'F'.repeat(20), evidence: [first, second] };
+  client.setQueryData(api.experienceListKey(project), [row]);
+  client.setQueryData(api.experienceDetailKey(project, row.experience), row);
+  const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(ui.ExperienceWorkbench, { ...project, experienceCode: row.experience, writeEnabled: false })));
+  try {
+    for (const [locale, labels] of [['zh-CN', ['修订 r4', '查看编号', '经验编号', '修订编号', '查看测试结果']],
+      ['en-US', ['Revision r4', 'View IDs', 'Experience ID', 'Revision ID', 'View test result']]]) {
+      setLocale(locale, false);
+      const html = render();
+      for (const label of labels) assert.ok(html.includes(label), label);
+      const ids = html.match(/<details[^>]*>[\s\S]*?<\/details>/)?.[0];
+      assert.ok(ids?.includes(row.experience) && ids.includes(row.source));
+      assert.doesNotMatch(ids, /<details[^>]*\sopen(?:=|\s|>)/);
+      assert.deepEqual(Array.from(html.matchAll(/href="([^"]+)"/g), match => match[1]), [first, second].map(item =>
+        '/projects/' + project.projectCode + '/testing?tab=executions&amp;item=' + item.executionCode + '&amp;result=' + item.source));
+      assert.match(html, /超时延迟 300 ms/);
+    }
+  } finally { setLocale('zh-CN', false); client.clear(); }
+});
+
+test('old, private, unreadable and malformed evidence never invents a project test link', () => {
+  const projectCode = 'P'.repeat(20);
+  const proof = { ...experience.evidence[0], executionCode: 'A'.repeat(20), source: 'B'.repeat(20) };
+  for (const [scope, project, patch] of [
+    ['project', projectCode, { executionCode: undefined }], ['project', projectCode, { executionCode: 'bad/code' }],
+    ['project', projectCode, { source: 'I'.repeat(20) }], ['project', projectCode, { kind: 'memory' }],
+    ['project', projectCode, { readable: false }], ['personal', projectCode, {}], ['project', undefined, {}], ['project', '../other', {}],
+  ]) {
+    const evidence = { ...proof, ...patch };
+    const html = renderToStaticMarkup(createElement(ui.ExperienceDetails, { projectCode: project, value: { ...experience, scope, evidence: [evidence] } }));
+    assert.ok(html.includes(evidence.source));
+    assert.doesNotMatch(html, /href=|查看测试结果|tab=executions/);
+  }
+});
+
+test('empty experience prompts point to the right source, keeping the active task and no personal data', () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  const props = { ...location, teamCode: 'TEAM-A', agentReturnPath: '/projects/PROJECT-A/board?task=TASK-A' };
+  const render = (writeEnabled = true) => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(ui.ExperienceWorkbench, { ...props, writeEnabled })));
+  try {
+    client.setQueryData(api.experienceListKey(location), []);
+    const enabled = render();
+    assert.match(enabled, /\/agent\/collab\?project=PROJECT-A&amp;team=TEAM-A&amp;return=[^"]*TASK-A/);
+    assert.match(enabled, /适用条件和原始证据/);
+    assert.match(enabled, /href="\/projects\/PROJECT-A\/testing\?tab=executions"/);
+    assert.doesNotMatch(enabled, /ALICE|propose_experience/);
+    assert.doesNotMatch(render(false), /适用条件和原始证据|propose_experience|tab=executions/);
+  } finally { client.clear(); }
+});
+
+test('personal scope hides project settings and only links to connection permissions', () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  client.setQueryData(api.experienceListKey({ ...location, scope: 'personal' }), []);
+  function Probe() {
+    const view = ui.ExperienceWorkbench({ ...location, writeEnabled: true, projectPolicy: createElement('button', {}, 'project policy') });
+    const select = elements(view).find(node => node.type === 'select');
+    if (select.props.value === 'project') {
+      assert.ok(elements(view).some(node => node.props.children === 'project policy'));
+      select.props.onChange({ target: { value: 'personal' } });
+    }
+    return view;
+  }
+  try {
+    const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe)));
+    assert.match(html, /propose_experience/);
+    assert.match(html, /\/agent\/fleet\?project=PROJECT-A&amp;drawer=connect/);
+    assert.doesNotMatch(html, /project policy|\/agent\/collab|tab=executions/);
+  } finally { client.clear(); }
+});
+
+test('a linked root outside the first 100 never falls back to another record while pending, denied or missing', () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  const rows = Array.from({ length: 100 }, (_, index) => ({ ...experience, experience: String(index).padStart(20, '0'), recommendation: 'FIRST-DETAIL' }));
+  const target = { ...experience, experience: 'A'.repeat(20), recommendation: 'LINKED-DETAIL', source: 'LINKED-REVISION' };
+  const key = api.experienceDetailKey(location, target.experience);
+  const render = (experienceCode = target.experience) => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(ui.ExperienceWorkbench, { ...location, experienceCode, writeEnabled: true, onExperienceChange() {} })));
+  try {
+    client.setQueryData(api.experienceListKey(location), rows);
+    client.setQueryData(api.experienceDetailKey(location, rows[0].experience), rows[0]);
+    client.setQueryData(api.experienceDetailKey({ ...location, scope: 'personal' }, target.experience), { ...target, scope: 'personal' });
+    const pending = render();
+    assert.equal(client.getQueryState(key)?.status, 'pending');
+    assert.match(pending, /正在读取经验/);
+    assert.doesNotMatch(pending, /FIRST-DETAIL|LINKED-DETAIL|aria-pressed="true"|纠正经验/);
+    client.setQueryData(key, target);
+    const loaded = render();
+    assert.match(loaded, /LINKED-DETAIL/);
+    assert.match(loaded, /LINKED-REVISION/);
+    assert.match(loaded, /返回经验列表/);
+    assert.doesNotMatch(loaded, /FIRST-DETAIL|aria-pressed="true"/);
+    assert.match(render(rows[0].experience), /FIRST-DETAIL/);
+    assert.doesNotMatch(render(rows[0].experience), /LINKED-DETAIL/);
+    client.setQueryData(api.experienceListKey(location), []);
+    assert.match(render(), /LINKED-DETAIL/);
+    client.getQueryCache().find({ queryKey: key }).setState({ status: 'error', error: new Error('raw failure') });
+    const denied = render();
+    assert.match(denied, /所选经验暂时不可读取/);
+    assert.match(denied, /重试/);
+    assert.doesNotMatch(denied, /raw failure|FIRST-DETAIL|LINKED-DETAIL|纠正经验|此范围暂无经验/);
+    client.setQueryData(api.experienceListKey(location), rows);
+    const invalid = render(null);
+    assert.match(invalid, /经验链接无效/);
+    assert.doesNotMatch(invalid, /FIRST-DETAIL|LINKED-DETAIL|纠正经验/);
+  } finally { client.clear(); }
+});
+
+test('project selections, return and scope changes honor refused navigation without changing the active detail', () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  const current = { ...experience, experience: 'A'.repeat(20), recommendation: 'STAY-HERE' };
+  const other = { ...experience, experience: 'B'.repeat(20) };
+  const routes = [];
+  client.setQueryData(api.experienceListKey(location), [current, other]);
+  client.setQueryData(api.experienceDetailKey(location, current.experience), current);
+  function Probe() {
+    const tree = ui.ExperienceWorkbench({ ...location, writeEnabled: true, experienceCode: current.experience,
+      onExperienceChange: code => { routes.push(code); return false; } });
+    const scope = elements(tree).find(node => node.props.location);
+    const inner = scope.type(scope.props);
+    const nodes = elements(inner);
+    nodes.find(node => node.props['aria-pressed'] === false).props.onClick();
+    nodes.find(node => node.type === 'button' && node.props.children === '返回经验列表').props.onClick();
+    elements(tree).find(node => node.type === 'select').props.onChange({ target: { value: 'personal' } });
+    return inner;
+  }
+  try {
+    assert.match(renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe))), /STAY-HERE/);
+    assert.deepEqual(routes, [other.experience, undefined, undefined]);
+  } finally { client.clear(); }
+});
+
+test('a new same-project link after personal browsing returns to the project list and keeps personal selections local', () => {
+  const routes = [];
+  function Probe() {
+    const [step, move] = useState(0);
+    const code = ['A'.repeat(20), undefined, 'B'.repeat(20), undefined][step];
+    const tree = ui.ExperienceWorkbench({ ...location, writeEnabled: true, experienceCode: code,
+      onExperienceChange: selected => { routes.push(selected); move(step + 1); return true; } });
+    const selector = elements(tree).find(node => node.type === 'select');
+    const inner = elements(tree).find(node => node.props.location);
+    assert.equal(selector.props.value, step === 1 ? 'personal' : 'project');
+    if (!step) selector.props.onChange({ target: { value: 'personal' } });
+    if (step === 1) {
+      assert.equal(inner.props.onExperienceChange, undefined);
+      assert.equal(inner.props.experienceCode, undefined);
+      move(2);
+    }
+    if (step === 2) {
+      assert.equal(inner.props.experienceCode, code);
+      inner.props.onExperienceChange();
+    }
+    return selector;
+  }
+  renderToStaticMarkup(createElement(Probe));
+  assert.deepEqual(routes, [undefined, undefined]);
+});
 
 test('the experience list and detail stay scoped to the signed-in principal and selected project', () => {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
@@ -108,14 +271,16 @@ test('the workbench pages older management records and keeps stale ordinary deta
 
 test('the history drawer labels the provenance of each audited revision', () => {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  const project = { ...location, projectCode: 'P'.repeat(20) };
+  const previous = { ...experience.evidence[0], executionCode: 'X'.repeat(20), source: 'Y'.repeat(20) };
   const causes = ['propose', 'record', 'correct', 'withdraw', 'restore', 'reconcile'];
   const redacted = { ...experience, evidence: [], conditions: { system: '', version: '', symptom: '' }, recommendation: '', observation: '' };
-  client.setQueryData(api.experienceListKey(location), [redacted]);
-  client.setQueryData(api.experienceHistoryKey(location, experience.experience), causes.map((cause, index) =>
-    ({ ...redacted, cause, source: `HISTORY-${index}`, revision: index + 1 })));
+  client.setQueryData(api.experienceListKey(project), [redacted]);
+  client.setQueryData(api.experienceHistoryKey(project, experience.experience), causes.map((cause, index) =>
+    ({ ...redacted, cause, source: `HISTORY-${index}`, revision: index + 1, evidence: index === 1 ? [previous] : [] })));
   let opened = false;
   function Probe() {
-    const scope = elements(ui.ExperienceWorkbench({ ...location, writeEnabled: true })).find(node => node.props.location);
+    const scope = elements(ui.ExperienceWorkbench({ ...project, writeEnabled: true })).find(node => node.props.location);
     const record = elements(scope.type(scope.props)).find(node => node.props.value?.experience === experience.experience);
     const tree = record.type(record.props);
     if (!opened) {
@@ -127,7 +292,30 @@ test('the history drawer labels the provenance of each audited revision', () => 
   try {
     const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe)));
     for (const label of ['自动提出', '追加实测', '人工纠正', '撤回经验', '恢复经验', '重新核验']) assert.ok(html.includes(label), label);
+    assert.ok(html.includes('/projects/' + project.projectCode + '/testing?tab=executions&amp;item=' + previous.executionCode + '&amp;result=' + previous.source));
+    assert.equal((html.match(/href=/g) ?? []).length, 1);
   } finally { client.clear(); }
+});
+
+test('declining discard keeps an edited experience and its unsaved reason open', t => {
+  const previous = globalThis.window;
+  const prompts = [];
+  globalThis.window = { confirm: message => { prompts.push(message); return false; } };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  let edited = false, closed = false;
+  function Probe() {
+    const editor = ui.ExperienceEditor({ value: experience, operation: 'withdraw', onCancel() { closed = true; } });
+    if (!edited) {
+      edited = true;
+      elements(editor).find(node => node.type === 'textarea').props.onChange({ target: { value: '保留这段原因' } });
+    } else {
+      elements(editor).find(node => node.type === 'button' && node.props.children === '取消').props.onClick();
+    }
+    return editor;
+  }
+  assert.match(renderToStaticMarkup(createElement(Probe)), /保留这段原因/);
+  assert.deepEqual(prompts, ['当前经验草稿尚未保存，确定要离开吗？']);
+  assert.equal(closed, false);
 });
 
 test('a stale editor cannot submit to a newer revision or permission set', () => {
@@ -175,7 +363,7 @@ test('corrections retain the source witness and recovery can replace expired evi
   renderToStaticMarkup(createElement(Correction));
   assert.equal(saved.length, 1);
   const [{ eventId, ...input }] = saved;
-  assert.match(eventId, /^[A-Za-z0-9-]+$/);
+  assert.match(eventId, /^web\.[0-9A-HJKMNP-TV-Z]{20}$/);
   assert.deepEqual(input, { scope: 'project', experience: experience.experience, expectedRevision: 1,
     operation: 'correct', reason: '对比最新重复执行记录', recommendation: '按日志时间重新计算间隔' });
   const recovered = renderToStaticMarkup(createElement(ui.ExperienceEditor, { operation: 'restore',

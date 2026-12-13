@@ -1,22 +1,34 @@
 import path from 'node:path';
 import { DomainError } from '@team-synergy/domain';
 import type { ProjectSkillManifest, RunSkillManifest } from '@team-synergy/contracts';
-import type { createApiClient } from './api-client.js';
+import { unwrapApiResult, type createApiClient } from './api-client.js';
 import { syncSkillManifest } from './skill-sync.js';
 
 export interface RunSkillContext { manifest: RunSkillManifest; directory: string }
 
-/** A separate managed directory per Run prevents ordinary project sync from changing active execution inputs. */
-export async function prepareRunSkillContext(api: ReturnType<typeof createApiClient>, workspaceRoot: string, runCode: string): Promise<RunSkillContext> {
+export async function readRunSkillManifest(api: ReturnType<typeof createApiClient>, runCode: string, projectCode?: string) {
   if (!/^[0-9A-HJKMNP-TV-Z]{20}$/.test(runCode)) throw new DomainError('skill_run_invalid', 'Run 编码不正确');
-  const response = await api.request<ProjectSkillManifest>('GET', `/runs/${encodeURIComponent(runCode)}/skills`);
-  if (!response.ok) throw new DomainError(response.error.code, response.error.message,
-    response.error.details && typeof response.error.details === 'object' && !Array.isArray(response.error.details)
-      ? response.error.details as Record<string, unknown> : undefined);
-  const manifest = response.data;
-  const synced = syncSkillManifest(path.join(workspaceRoot, '.agent', 'runs', runCode), manifest, { createRoot: true });
+  const manifest = unwrapApiResult(await api.request<ProjectSkillManifest>('GET', `/runs/${encodeURIComponent(runCode)}/skills`));
+  if (projectCode && manifest?.project_code !== projectCode) {
+    throw new DomainError('skill_manifest_invalid', '运行技能清单与已领取任务的项目不一致');
+  }
+  return manifest;
+}
+
+export function writeRunSkillContext(runDirectory: string, manifest: ProjectSkillManifest): RunSkillContext {
+  const synced = syncSkillManifest(runDirectory, manifest, { createRoot: true });
   return { directory: synced.directory, manifest: { project_code: manifest.project_code, generation: manifest.generation,
     skills: manifest.skills.map(({ files: _files, ...metadata }) => metadata) } };
+}
+
+/** A separate managed directory per Run prevents ordinary project sync from changing active execution inputs. */
+export async function prepareRunSkillContext(
+  api: ReturnType<typeof createApiClient>, workspaceRoot: string, runCode: string,
+  attachment?: { projectCode: string; checkWorkspace: () => void },
+): Promise<RunSkillContext> {
+  const manifest = await readRunSkillManifest(api, runCode, attachment?.projectCode);
+  attachment?.checkWorkspace();
+  return writeRunSkillContext(path.join(workspaceRoot, '.agent', 'runs', runCode), manifest);
 }
 
 export function renderRunSkillIndex(context?: RunSkillContext): string {

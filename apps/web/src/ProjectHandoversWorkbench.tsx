@@ -57,8 +57,8 @@ export function ProjectHandoversWorkbench({ projectCode, handoverCode }: { proje
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-slate-50">
     <header className="shrink-0 space-y-4 border-b border-slate-200 bg-white px-4 py-5 sm:px-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div><h1 className="text-2xl font-bold text-slate-950">{projectName || t('项目')} {t("· 交接")}</h1>
-          <p className="mt-1 text-sm text-slate-500">{t("查看任务交接与共享上下文，让接手人在自己的电脑和 Agent 中继续工作。")}</p></div>
+        <div><h1 className="ui-page-title">{projectName || t('项目')} {t("· 交接")}</h1>
+          <p className="ui-page-description">{t("查看任务交接与共享上下文，让接手人在自己的电脑和 Agent 中继续工作。")}</p></div>
         <button type="button" className="ui-button ui-button-secondary" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? t('刷新中…') : t('刷新')}</button>
       </div>
       <nav aria-label={t("交接队列")} className="flex flex-wrap gap-2">

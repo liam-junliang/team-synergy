@@ -62,6 +62,7 @@ test('team manager may create a project with a visible team_read default and bec
   const rejected = await ctx.projects.createProject({ teamCode: ctx.team.code, name: 'Not allowed', principalCode: ctx.users.inherited.code });
   assert.equal(rejected.ok, false);
   assert.equal(rejected.error.code, 'project_create_forbidden');
+  assert.match(rejected.error.message, /团队负责人或管理员/);
 });
 
 test('sorting inherited projects stores personal order without creating permission overrides', async () => {

@@ -1,15 +1,14 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, identity, api, routing, authorization, installer, devices, i18n;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   [identity, api, routing, authorization, installer, devices, i18n] = await Promise.all(['clientIdentity.ts', 'api.ts', 'workspaceRouting.ts', 'DeviceAuthorization.tsx', 'CliInstaller.tsx', 'DeviceManagement.tsx', 'i18n.ts'].map(file => vite.ssrLoadModule(`/src/${file}`)));
 });
 after(async () => vite?.close());
@@ -31,7 +30,9 @@ test('authorization URL survives sign-in and initial password change without an 
   assert.equal(routing.workspacePathAfterLogin(href, true), '/agent/authorize?code=abcd-efgh');
   assert.ok(routing.isWorkspacePath('/agent/authorize'));
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /PasswordChangePage[\s\S]*?onChanged=[\s\S]*?workspacePathAfterLogin\(window.location.href/);
+  assert.match(app, /function continueSession\([\s\S]*?workspacePathAfterLogin\(window.location.href, user.is_system_admin\)/);
+  assert.match(app, /<LoginPage[^>]*onLogin=\{continueSession\}/);
+  assert.match(app, /<PasswordChangePage[^>]*onChanged=\{continueSession\}/);
   let calls = 0;
   const html = render(authorization.DeviceAuthorizationCard, { request, user, busy: false, onDecision() { calls++; } });
   assert.equal(calls, 0);
@@ -53,6 +54,31 @@ test('expired, approved and denied requests cannot render an enabled grant form'
   }
 });
 
+test('release failures keep translatable messages and malformed manifests cannot advertise a download', async () => {
+  const original = globalThis.fetch;
+  try {
+    i18n.setLocale('en-US', false);
+    for (const [response, text] of [
+      [() => Promise.reject(new TypeError('network error')), /Unable to reach the platform/],
+      [async () => new Response('', { status: 503 }), /Unable to load CLI packages/],
+      [async () => new Response('<html>'), /release manifest is invalid/],
+      [async () => Response.json({ ...release, artifacts: [null] }), /release manifest is invalid/],
+      [async () => Response.json({ ...release, artifacts: [{ platform: 'win32', arch: {} }] }), /release manifest is invalid/],
+    ]) {
+      globalThis.fetch = response;
+      await assert.rejects(installer.fetchCliReleaseManifest(), error => {
+        assert.match(i18n.t(error.message), text);
+        i18n.setLocale('zh-CN', false);
+        assert.match(i18n.t(error.message), /[\u4e00-\u9fff]/);
+        i18n.setLocale('en-US', false);
+        return true;
+      });
+    }
+    globalThis.fetch = async () => Response.json(release);
+    assert.deepEqual(await installer.fetchCliReleaseManifest(), release);
+  } finally { globalThis.fetch = original; }
+});
+
 test('CLI installer only offers available release artifacts and never source-build commands', () => {
   const html = render(installer.CliInstaller, { apiUrl: 'https://platform.example/api' }, [[['cli-release'], release]]);
   assert.match(html, /Windows/); assert.match(html, /macOS/); assert.match(html, /Linux/);
@@ -63,7 +89,7 @@ test('CLI installer only offers available release artifacts and never source-bui
   assert.match(html, /tsp\.ps1/);
   assert.doesNotMatch(html, /pnpm install|npm link|git clone|--token/);
   const missing = render(installer.CliInstaller, { apiUrl: 'https://platform.example/api' }, [[['cli-release'], { ...release, artifacts: [] }]]);
-  assert.match(missing, /此平台尚未发布安装包/); assert.doesNotMatch(missing, /Invoke-WebRequest|curl|install.ps1/);
+  assert.match(missing, /暂未提供 Windows 安装包/); assert.doesNotMatch(missing, /从当前平台下载安装包|Invoke-WebRequest|curl|install.ps1/);
   const pending = render(installer.CliInstaller, { apiUrl: 'https://platform.example/api' });
   assert.match(pending, /正在检查平台发布版本/); assert.doesNotMatch(pending, /Invoke-WebRequest|curl/);
   for (const platform of ['linux', 'darwin']) {
@@ -133,4 +159,43 @@ test('all new connection copy is translated and user-owned labels remain verbati
   i18n.setLocale('en-US', false);
   const html = render(authorization.DeviceAuthorizationCard, { request: { ...request, device_name: '我的电脑' }, user, busy: false, onDecision() {} });
   assert.match(html, /Authorize CLI client/); assert.match(html, /我的电脑/); assert.match(html, /disabled="">Authorize/);
+});
+
+test('a late optimistic rollback stays with the session that started it, even for the same query key', async () => {
+  const { SessionQueries } = await vite.ssrLoadModule('/src/App.tsx');
+  function mountSession() {
+    let client;
+    function Probe() {
+      client = useQueryClient();
+      return null;
+    }
+    renderToStaticMarkup(createElement(SessionQueries, null, createElement(Probe)));
+    return client;
+  }
+  const prior = mountSession();
+  const key = ['teams'];
+  prior.setQueryData(key, ['A', 'A2']);
+  const started = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const save = prior.getMutationCache().build(prior, {
+    onMutate() {
+      const snapshot = prior.getQueryData(key);
+      prior.setQueryData(key, ['A2', 'A']);
+      return snapshot;
+    },
+    mutationFn() { started.resolve(); return pending.promise; },
+    onError(_err, _variables, snapshot) { prior.setQueryData(key, snapshot); },
+  });
+  const result = assert.rejects(save.execute(), { name: 'AbortError' });
+  await started.promise;
+  assert.deepEqual(prior.getQueryData(key), ['A2', 'A']);
+  prior.clear();
+  const current = mountSession();
+  current.setQueryData(key, ['B']);
+  pending.reject(new DOMException('Session changed', 'AbortError'));
+  await result;
+  assert.deepEqual(prior.getQueryData(key), ['A', 'A2']);
+  assert.deepEqual(current.getQueryData(key), ['B']);
+  current.clear();
+  prior.clear();
 });

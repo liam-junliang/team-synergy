@@ -3,9 +3,12 @@ import { and, asc, desc, eq, exists, gt, inArray, isNull, ne, or, sql, type SQL 
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
+import { memoryProjectScope } from './memory-read-snapshot.js';
 import { captureObservedExperience, parseTestObservation, readCapturedExperience } from './memory-experience-capture.js';
 import { memoryCandidateDateFilter, memoryLexicalCandidateLanes, readMemoryCandidateLanes, type MemoryCandidateLane } from './memory-candidate-search.js';
 import { documentMemoryEvidence, readDocumentMemoryPage } from './memory-document-sources.js';
+import { activeTopicRevision, currentEvidence } from './memory-fragment-sources.js';
+import { applicableRows, isSourceSentence, preferenceApplicability } from './memory-preference-scope.js';
 import {
   memoryRevocationHash,
   rankMemoryCandidates,
@@ -50,14 +53,13 @@ async function authorize(tx: Tx, cmd: Actor, capability: 'read' | 'write' | 'man
   const projectKey = cmd.projectCode.trim();
   const principalKey = cmd.principalCode.trim();
   if (!projectKey || !principalKey) reject('project_forbidden', '缺少项目或账号');
-  const [project] = await tx.select({ id: schema.projects.id }).from(schema.projects)
-    .where(codeCondition(schema.projects, projectKey)).limit(1);
+  const project = await memoryProjectScope(tx, codeCondition(schema.projects, projectKey), capability === 'read');
   if (!project) reject('project_forbidden', '无权访问项目');
-  await lockAggregate(tx, 'project', project.id, capability === 'read');
-  const [principal] = await tx.select({ id: schema.users.id, code: schema.users.code }).from(schema.users)
+  const account = tx.select({ id: schema.users.id, code: schema.users.code }).from(schema.users)
     .where(and(codeCondition(schema.users, principalKey), eq(schema.users.status, 'active'),
       eq(schema.users.pending_deletion, false), isNull(schema.users.deleted_at)))
-    .limit(1).for('share');
+    .limit(1);
+  const [principal] = await (project.snapshot ? account : account.for('share'));
   if (!principal) reject('project_forbidden', '无权访问项目');
   await assertProjectAccess(tx, project.id, principal.id, capability);
   return { projectId: project.id, principalId: principal.id, principalCode: principal.code };
@@ -121,26 +123,6 @@ function validateParts(parts: readonly Part[], source: string) {
   }
 }
 
-const qualification = /但是|不过|然而|除外|例外|除非|除了|并非|实际上|其实|相反|视情况|仅限|仅在|只在|仅适用于|这次|本次|不是所有项目|不适用于|不要跨项目|取决于/u;
-
-function isSourceSentence(source: string, text: string) {
-  return source.split(/(?<=[。！？!?；;])|\n/u).some(sentence => sentence.trim() === text.trim());
-}
-
-function accountDeclaration(text: string): boolean {
-  const declaration = /^(?:在所有项目中[，,\s]*我(?:都)?(?:习惯|偏好|喜欢)|(?:无论哪个项目|跨项目)[，,\s]*我都(?:习惯|偏好|喜欢)?)(.+?)[。！.!]?$/u.exec(text.trim());
-  if (!declaration?.[1]) return false;
-  const body = declaration[1];
-  return !qualification.test(body) && !/[不没非无未仅只但却除若当如！？?!，,；;。\n]/u.test(body)
-    && !/时候|才|遇到|对于|针对|这个|当前|项目|分支|仓库|条件|场景|个别|部分|特定|前提|错误|取消|撤销|否认|按需|origin\/|https?:\/\/|[A-Z]:\\/iu.test(body);
-}
-
-function preferenceApplicability(part: Part, source: string): 'account' | 'project' {
-  if (part.kind !== 'preference' || part.applicability === 'project') return 'project';
-  // Split evidence can omit a later qualification in the same turn. The model cannot widen its scope.
-  return accountDeclaration(part.text) && isSourceSentence(source, part.text) && !qualification.test(source) ? 'account' : 'project';
-}
-
 function acceptanceText(proposal: string) {
   return proposal.replace(/^(?:我们建议|我建议|建议|我提议|提议|我觉得可以考虑|可以考虑|我们考虑)[\s，,：:]*(?=\S)/u, '').trim() || proposal;
 }
@@ -163,34 +145,6 @@ function assertAdoptionReference(part: Part, proposal: string, referenceText?: s
 function item(fragment: Pick<Fragment, 'state' | 'text' | 'code'>, entryCode: string | null) {
   return { source: entryCode ?? fragment.code, state: fragment.state, text: fragment.text,
     scope: fragment.state === 'preference' ? 'personal' as const : 'project' as const };
-}
-
-// Native timeline withdrawal and decision replacement also invalidate an old receipt or engine hit.
-function currentEvidence() {
-  return and(isNull(fragments.withdrawn_at),
-    sql`not exists (select 1 from memory_fragments newer where newer.supersedes_id = ${fragments.id})`,
-    or(eq(fragments.state, 'preference'),
-    and(eq(fragments.state, 'discussed'), isNull(receipts.topic_id), isNull(fragments.entry_id)),
-    and(isNull(entries.withdrawn_at),
-    eq(entries.topic_id, receipts.topic_id),
-    sql`exists (select 1 from requirement_topics t where t.id = ${entries.topic_id} and t.project_id = ${receipts.project_id})`,
-    sql`not exists (select 1 from requirement_topic_entries next where next.supersedes_entry_id = ${entries.id})`)));
-}
-
-function activeTopicRevision() {
-  return or(eq(fragments.state, 'preference'), isNull(receipts.topic_id), and(
-    ne(schema.requirementTopics.status, 'archived'),
-    eq(schema.requirements.current_revision, receipts.revision_after),
-    or(
-      // A decision closes the earlier proposal, not later observations.
-      and(eq(fragments.state, 'discussed'), or(ne(schema.requirementTopics.status, 'decided'),
-        sql`${entries.id} > (select max(decision.id) from requirement_topic_entries decision
-          where decision.topic_id = ${entries.topic_id} and decision.entry_type = 'decision' and decision.withdrawn_at is null)`)),
-      and(eq(fragments.state, 'confirmed'), eq(schema.requirementTopics.status, 'decided'),
-        sql`not exists (select 1 from requirement_topic_entries newer where newer.topic_id = ${entries.topic_id}
-          and newer.entry_type = 'decision' and newer.withdrawn_at is null and newer.id > ${entries.id})`),
-    ),
-  ));
 }
 
 async function receiptResult(tx: Tx, receipt: Receipt, replayed: boolean) {
@@ -389,14 +343,18 @@ export function createMemorySliceUseCases(db: Db) {
     });
   }
 
-  async function visibleRows(tx: Tx, actor: Awaited<ReturnType<typeof authorize>>, scope?: 'project' | 'personal', filter?: SQL,
-      literal = sql<boolean>`false`, rankedRefs: readonly string[] = [], limit = 60, laneOrder?: SQL) {
+  async function visibleRows(tx: Tx, actor: Awaited<ReturnType<typeof authorize>>, scope: 'project' | 'personal' | undefined,
+    { filter, literal = sql<boolean>`false`, rankedRefs = [], limit = 60, order }: {
+      filter?: SQL; literal?: SQL<boolean>; rankedRefs?: readonly string[]; limit?: number; order?: SQL;
+    }) {
     const relevance = rankedRefs.length ? [
       desc(literal), sql`array_position(ARRAY[${sql.join(rankedRefs.map(ref => sql`${ref}`), sql`, `)}]::text[], ${schema.memoryProjectionJobs.external_ref}) asc nulls last`,
     ] : [];
-    const rows = await tx.select({
+    const rows = await applicableRows(actor.projectId, limit, (offset, count) => tx.select({
       fragment: fragments, entryCode: entries.code, originProject: receipts.project_id, literal,
-      rootText: sql<string>`(select original.text from memory_fragments original where original.id = coalesce(${fragments.root_id}, ${fragments.id}))`,
+      declaration: sql<string | null>`case when ${fragments.applicability} = 'account' then
+        (select original.text from memory_fragments original where original.id = coalesce(${fragments.root_id}, ${fragments.id})
+          and original.receipt_id = ${fragments.receipt_id} and original.root_id is null and original.applicability = 'account') end`,
       externalRef: schema.memoryProjectionJobs.external_ref,
       topicCode: schema.requirementTopics.code, topicStatus: schema.requirementTopics.status,
       requirementCode: schema.requirements.code, revision: receipts.revision_after,
@@ -408,12 +366,10 @@ export function createMemorySliceUseCases(db: Db) {
       .where(and(or(eq(receipts.project_id, actor.projectId), and(eq(fragments.state, 'preference'), eq(fragments.applicability, 'account'))),
         or(ne(fragments.state, 'preference'), eq(receipts.principal_id, actor.principalId)),
         scope === 'personal' ? eq(fragments.state, 'preference') : scope === 'project' ? ne(fragments.state, 'preference') : undefined,
-         currentEvidence(), filter)).orderBy(...(laneOrder ? [laneOrder] : relevance), desc(fragments.id)).limit(limit);
-    // Applicability cannot be widened by an edit. Revalidate the immutable
-    // first declaration so legacy rows also retain the original scope guard.
-    return rows.filter(row => row.originProject === actor.projectId || accountDeclaration(row.rootText)).map(row => {
+        currentEvidence(), filter)).orderBy(...(order ? [order] : relevance), desc(fragments.id)).limit(count).offset(offset));
+    return rows.map(({ row, applicability }) => {
       const result = item(row.fragment, row.entryCode);
-      const data = result.scope === 'personal' ? { ...result, applicability: row.fragment.applicability } :
+      const data = result.scope === 'personal' ? { ...result, applicability } :
         { ...result, ...(row.topicCode === null ? { binding: 'unbound' as const } :
           { topicCode: row.topicCode, topicStatus: row.topicStatus, requirementCode: row.requirementCode, sourceRevision: row.revision }) };
       return {
@@ -423,7 +379,6 @@ export function createMemorySliceUseCases(db: Db) {
         literal: row.literal,
         createdAt: row.fragment.created_at,
         lastVerifiedAt: row.fragment.last_verified_at,
-        applicability: row.fragment.applicability,
       };
     });
   }
@@ -473,9 +428,10 @@ export function createMemorySliceUseCases(db: Db) {
         ...memoryLexicalCandidateLanes(fragments.search_tsv, [query, ...alternates]),
         ...(engineMatch ? [{ match: engineMatch }] : []),
       ];
-      const fragmentRows = await readMemoryCandidateLanes(lanes, lane => visibleRows(
-        tx, actor, cmd.scope, and(dateFilter, cmd.currentOnly ? activeTopicRevision() : undefined, lane?.match), literal, lane?.match === engineMatch ? refs : [], 60, lane?.order,
-      ), row => row.data.source);
+      const fragmentRows = await readMemoryCandidateLanes(lanes, lane => visibleRows(tx, actor, cmd.scope, {
+        filter: and(dateFilter, cmd.currentOnly ? activeTopicRevision() : undefined, lane?.match),
+        literal, rankedRefs: lane?.match === engineMatch ? refs : [], order: lane?.order,
+      }), row => row.data.source);
       const sourceSearch = { query, alternates, engineRefs: refs, ...dates, limit: 60 };
       const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, sourceSearch);
       const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId, sourceSearch);
@@ -570,8 +526,11 @@ export function createMemorySliceUseCases(db: Db) {
     }
     return db.transaction(async tx => {
       const actor = await authorize(tx, cmd, 'read');
-      const rows = await visibleRows(tx, actor, cmd.scope, and(cmd.currentOnly ? activeTopicRevision() : undefined,
-        or(inArray(entries.code, [...cmd.sources]), inArray(fragments.code, [...cmd.sources]))), undefined, [], 40);
+      const rows = await visibleRows(tx, actor, cmd.scope, {
+        filter: and(cmd.currentOnly ? activeTopicRevision() : undefined,
+          or(inArray(entries.code, [...cmd.sources]), inArray(fragments.code, [...cmd.sources]))),
+        limit: 40,
+      });
       const documents = cmd.scope === 'personal' ? [] : await documentMemoryEvidence(tx, actor.projectId, { sources: cmd.sources, limit: 40 });
       const materials = cmd.scope === 'personal' ? [] : await projectMaterialMemoryEvidence(tx, actor.projectId, { sources: cmd.sources, limit: 40 });
       const digests = cmd.scope === 'personal' ? [] : await projectDigestMemoryEvidence(
@@ -608,8 +567,9 @@ export function createMemorySliceUseCases(db: Db) {
       // De-OpenViking personal brief: project-specific preferences take priority;
       // when total active preferences fit <= 3,200 chars (<= 32 items), return all with zero search miss.
       if (cmd.scope === 'personal') {
-        const personalRows = (await visibleRows(tx, actor, 'personal', undefined, undefined, [], 64))
-          .sort((a, b) => Number(b.applicability === 'project') - Number(a.applicability === 'project'));
+        const personalRows = await visibleRows(tx, actor, 'personal', {
+          order: desc(eq(fragments.applicability, 'project')), limit: 64,
+        });
         const totalChars = personalRows.reduce((sum, row) => sum + row.data.text.length, 0);
         const maxItems = totalChars <= 3200 ? 32 : 16;
         let remaining = totalChars <= 3200 ? 3200 : 4800;
@@ -623,7 +583,7 @@ export function createMemorySliceUseCases(db: Db) {
         return output;
       }
 
-      const fragmentRows = await visibleRows(tx, actor, 'project', activeTopicRevision());
+      const fragmentRows = await visibleRows(tx, actor, 'project', { filter: activeTopicRevision() });
       const documents = await documentMemoryEvidence(tx, actor.projectId);
       const materials = await projectMaterialMemoryEvidence(tx, actor.projectId);
       const digests = await projectDigestMemoryEvidence(tx, actor.projectId);

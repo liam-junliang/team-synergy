@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sql } from 'drizzle-orm';
 import { withIntegrityFixture } from '../../../scripts/orphan-fixture.mjs';
-import { createMemorySliceUseCases, createRequirementCollaborationUseCases, createRequirementUseCases } from '../dist/index.js';
+import { createMemoryCenterUseCases, createMemorySliceUseCases, createProjectWikiGraphUseCases,
+  createRequirementCollaborationUseCases, createRequirementUseCases } from '../dist/index.js';
 import { lockAggregate } from '../dist/aggregate-lock.js';
 
 const baseUrl = process.env.TSP_TEST_DATABASE_URL;
@@ -220,10 +221,75 @@ test('only an affirmative first-person account declaration is reusable in anothe
     assert.deepEqual(elsewhere.map(i => i.text).sort(), allowed.sort());
     assert.ok(shared.every(row => row.applicability === 'account' && !('topicCode' in row) && !('requirementCode' in row)));
     const own = await memory.search({ ...target, scope: 'personal', query: '摘要' });
+    assert.equal(own.find(item => item.text === legacy)?.applicability, 'project', 'an unverified declaration stays local');
     const revalidated = await memory.readSources({ ...target, projectCode: other.code, sources: own.map(row => row.source) });
     assert.deepEqual(revalidated.map(row => row.text).sort(), allowed.sort());
     assert.ok(revalidated.every(row => row.applicability === 'account' && !('topicCode' in row)));
+    await query(`insert into memory_fragments(receipt_id, state, applicability, text)
+      select receipt_id, 'preference', 'account', text || i from memory_fragments, generate_series(1,101) i where text=$1`, [legacy]);
+    const acrossProjects = { ...target, projectCode: other.code, scope: 'personal' };
+    for (const rows of [await memory.brief(acrossProjects), await memory.search({ ...acrossProjects, query: '摘要' })]) {
+      assert.deepEqual(rows.map(row => row.text).sort(), allowed.sort(), 'legacy errors must not crowd valid preferences out of view');
+    }
     await assert.rejects(memory.readSources({ ...target, sources: [] }), { code: 'memory_invalid' });
     await assert.rejects(memory.readSources({ ...target, sources: Array(41).fill(own[0].source) }), { code: 'memory_invalid' });
     await assert.rejects(memory.readSources({ ...target, sources: ['not-a-source'] }), { code: 'memory_invalid' });
+  }));
+
+test('the memory center and Wiki count only current discussions before applying their display cap',
+  { skip: !baseUrl }, async () => withIntegrityFixture(baseUrl, 'memorysharedcap', async db => {
+    const { query, target, memory, user } = await bindingFixture(db);
+    const actor = { projectCode: target.projectCode, principalCode: target.principalCode };
+    const keep = '当前项目仍在使用的独立讨论。';
+    const current = await memory.capture({ ...actor, sessionId: 'cap', eventId: 'current', sourceText: keep, parts: [{ kind: 'discussion', text: keep }] });
+    const text = '历史方案仅供追溯。';
+    const previous = await memory.capture({ ...target, ...await memory.inspect(target), sessionId: 'cap', eventId: 'old',
+      sourceText: text, parts: [{ kind: 'discussion', text }] });
+    const old = previous.items[0].source;
+    const center = createMemoryCenterUseCases(db);
+    const wiki = createProjectWikiGraphUseCases(db);
+    const before = (await center.read(actor)).selectedProject.shared[0];
+    assert.deepEqual(before, { source: old, text, state: 'discussed',
+      topicCode: target.topicCode, requirementCode: target.requirementCode, sourceRevision: previous.expectedRevision });
+    await query(`with old_entries as (
+        insert into requirement_topic_entries (topic_id, entry_type, content, author_principal_id, created_at)
+        select t.id, 'alternative', '历史讨论 ' || i, $1, now() from requirement_topics t,
+          generate_series(1, 205) as i where t.code=$2 returning id, content
+      ) insert into memory_fragments (receipt_id, state, entry_id, text)
+        select r.id, 'discussed', e.id, e.content from old_entries e, memory_capture_receipts r where r.code=$3`,
+    [user.id, target.topicCode, previous.receiptCode]);
+    const capped = (await center.read(actor)).selectedProject;
+    assert.equal(capped.shared.length, 200);
+    assert.equal(capped.sharedTruncated, true);
+
+    await query("update requirement_topics set status='archived' where code=$1", [target.topicCode]);
+    const graph = await wiki.getProjectGraph(actor);
+    const selected = (await center.read(actor)).selectedProject;
+    const source = current.items[0].source;
+    assert.deepEqual(graph.nodes.filter(node => node.kind === 'topic_decision').map(node => node.sourceCitation), [source]);
+    assert.equal(graph.truncated, false);
+    assert.deepEqual(selected.shared, [{ source, text: keep, state: 'discussed' }]);
+    assert.equal(selected.sharedTruncated, false);
+    assert.deepEqual((await memory.brief({ ...actor, scope: 'project' })).map(row => row.source), [source]);
+    assert.equal((await memory.readSources({ ...actor, sources: [old] }))[0].text, text, 'explicit historical reads stay available');
+  }));
+
+test('project preferences outrank account defaults even when the latest 64 preferences are global',
+  { skip: !baseUrl }, async () => withIntegrityFixture(baseUrl, 'memorybriefcap', async db => {
+    const { query, memory, target, user } = await bindingFixture(db);
+    const actor = { projectCode: target.projectCode, principalCode: target.principalCode };
+    const text = '本项目交付用中英对照表。';
+    await memory.capture({ ...actor, sessionId: 'prefs', eventId: 'local', sourceText: text, parts: [{ kind: 'preference', text }] });
+    const other = await query("select id, code from projects where name='Fixture B'");
+    const receipt = await query(`insert into memory_capture_receipts (project_id, principal_id, session_key, event_key, source_hash)
+      values ($1, $2, 'prefs', 'global', 'fixture') returning id`, [other.id, user.id]);
+    await query(`insert into memory_fragments (receipt_id, state, applicability, text)
+      select $1, 'preference', 'account', '在所有项目中我习惯先读摘要' || i || '。' from generate_series(1, 75) as i`, [receipt.id]);
+    const brief = await memory.brief({ ...actor, scope: 'personal' });
+    assert.equal(brief.length, 32);
+    assert.equal(brief[0].text, text);
+    assert.equal(brief[1].text, '在所有项目中我习惯先读摘要75。');
+    assert.ok(brief.slice(1).every(item => item.applicability === 'account'));
+    const elsewhere = await memory.brief({ ...actor, projectCode: other.code, scope: 'personal' });
+    assert.ok(elsewhere.every(item => item.applicability === 'account'));
   }));

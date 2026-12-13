@@ -1,11 +1,13 @@
-import { and, asc, count, eq, inArray, max } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, max, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import type { Db } from '@team-synergy/persistence';
 import { schema } from '@team-synergy/persistence';
 import { DomainError, assertAuditedChange, toAuditEvent } from '@team-synergy/domain';
 import type { TeamRole } from '@team-synergy/contracts';
 import { fail, insertAudit, now } from './task-service.js';
-import { createPublicCode, findTeamByCode, findUserByCode } from './public-code.js';
-import { resolveProjectAccess, resolveTeamRole } from './project-access.js';
+import { codeCondition, createPublicCode, findTeamByCode, findUserByCode } from './public-code.js';
+import { resolveTeamRole } from './project-access.js';
+import { accessibleProjects, teamMembershipRole } from './project-membership.js';
 import { lockAggregate } from './aggregate-lock.js';
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -36,6 +38,12 @@ function assertCanManage(actorRole: TeamRole | null, targetRole?: TeamRole, next
   if (actorRole !== 'owner' && actorRole !== 'admin') throw new DomainError('team_forbidden', '只有团队负责人或管理员可以管理团队');
   if (targetRole === 'owner') throw new DomainError('team_owner_protected', '请先完成团队所有权转移，不能直接修改或移除负责人');
   if (actorRole === 'admin' && (targetRole === 'admin' || nextRole === 'admin')) throw new DomainError('team_forbidden', '只有团队负责人可以任免或移除管理员');
+}
+
+function removalRelation<T>(rows: ReadonlyMap<bigint, T>, id: bigint): T {
+  const row = rows.get(id);
+  if (row === undefined) throw new DomainError('internal_error', '成员交接记录缺少关联项目或任务');
+  return row;
 }
 
 async function writeAudit(tx: Tx, team: typeof schema.teams.$inferSelect, actorId: bigint, action: string, payload: Record<string, unknown>) {
@@ -91,23 +99,33 @@ export function createTeamUseCases(db: Db) {
   }
 
   async function listTeams(principalCode: string) {
-    const principal = await activeUserByCode(db, principalCode);
-    if (!principal) return [];
-    const rows = await db.select({ team: schema.teams, sort_order: schema.teamMembers.sort_order }).from(schema.teamMembers)
-      .innerJoin(schema.teams, eq(schema.teams.id, schema.teamMembers.team_id))
-      .where(eq(schema.teamMembers.principal_id, principal.id))
-      .orderBy(asc(schema.teamMembers.sort_order), asc(schema.teams.created_at), asc(schema.teams.code));
-    return Promise.all(rows.map(async ({ team }) => {
-      const role = await resolveTeamRole(db, team.id, principal.id);
-      const [memberCounts, projects, owner, creator] = await Promise.all([
-        db.select({ value: count() }).from(schema.teamMembers).where(eq(schema.teamMembers.team_id, team.id)),
-        db.select({ id: schema.projects.id }).from(schema.projects).where(and(eq(schema.projects.team_id, team.id), eq(schema.projects.status, 'active'))),
-        team.owner_principal_id ? db.select({ code: schema.users.code }).from(schema.users).where(eq(schema.users.id, team.owner_principal_id)) : Promise.resolve([]),
-        team.created_by ? db.select({ code: schema.users.code }).from(schema.users).where(eq(schema.users.id, team.created_by)) : Promise.resolve([]),
-      ]);
-      const visible = role === 'owner' || role === 'admin' ? projects : (await Promise.all(projects.map(async project => (await resolveProjectAccess(db, project.id, principal.id)) ? project : null))).filter(Boolean);
-      return { team_code: team.code, name: team.name, role: role!, owner_code: owner[0]?.code ?? null, created_by: creator[0]?.code ?? null, ownership_pending: team.owner_principal_id === null, created_at: team.created_at, members_count: memberCounts[0]?.value ?? 0, projects_count: visible.length };
-    }));
+    const { teams, teamMembers, projects, members, users } = schema;
+    const identity = codeCondition(users, principalCode);
+    if (!identity) return [];
+    const owner = alias(users, 'team_owner');
+    const creator = alias(users, 'team_creator');
+    // Team managers count all active projects for governance, others only those they can open.
+    const rows = await db.select({
+      team_code: teams.code, name: teams.name, created_at: teams.created_at, owner_code: owner.code, created_by: creator.code,
+      ownerId: teams.owner_principal_id, principalId: users.id, memberRole: teamMembers.role,
+      members_count: sql<number>`(select count(*)::int from ${teamMembers} m where m.team_id = ${teams.id})`,
+      projects_count: sql<number>`(select count(*)::int from ${projects} p
+        where p.team_id = ${teams.id} and p.status = 'active' and (
+          ${teams.owner_principal_id} = ${users.id} or ${teamMembers.role} in ('owner', 'admin')
+          or p.member_policy <> 'private' or p.owner_principal_id = ${users.id}
+          or exists (select 1 from ${members} m where m.project_id = p.id and m.principal_id = ${users.id})
+        ))`,
+    }).from(teamMembers)
+      .innerJoin(teams, eq(teams.id, teamMembers.team_id))
+      .innerJoin(users, and(eq(users.id, teamMembers.principal_id), identity, eq(users.status, 'active'), isNull(users.deleted_at)))
+      .leftJoin(owner, eq(owner.id, teams.owner_principal_id))
+      .leftJoin(creator, eq(creator.id, teams.created_by))
+      .orderBy(asc(teamMembers.sort_order), asc(teams.created_at), asc(teams.code));
+    return rows.map(({ ownerId, principalId, memberRole, ...fields }) => {
+      const role = teamMembershipRole(ownerId, principalId, memberRole);
+      if (role === null) throw new DomainError('internal_error', '团队成员缺少角色');
+      return { ...fields, role, ownership_pending: ownerId === null };
+    });
   }
 
   async function reorderTeams(cmd: { teamCodes: string[]; principalCode: string }) {
@@ -116,15 +134,14 @@ export function createTeamUseCases(db: Db) {
       if (!principal) return fail(new DomainError('user_not_found', `有效用户不存在：${cmd.principalCode}`));
       const rows = await db.select({ team_id: schema.teams.id, team_code: schema.teams.code }).from(schema.teamMembers)
         .innerJoin(schema.teams, eq(schema.teams.id, schema.teamMembers.team_id)).where(eq(schema.teamMembers.principal_id, principal.id));
-      const uniqueCodes = new Set(cmd.teamCodes);
-      const availableCodes = new Set(rows.map(row => row.team_code));
-      if (uniqueCodes.size !== cmd.teamCodes.length || cmd.teamCodes.length !== rows.length || cmd.teamCodes.some(code => !availableCodes.has(code))) {
+      const rowByCode = new Map(rows.map(row => [row.team_code, row]));
+      const orderedTeams = cmd.teamCodes.map(code => rowByCode.get(code));
+      if (new Set(cmd.teamCodes).size !== cmd.teamCodes.length || cmd.teamCodes.length !== rows.length || !orderedTeams.every(row => row !== undefined)) {
         return fail(new DomainError('team_order_invalid', '团队排序必须包含当前用户的全部团队且不能重复'));
       }
-      const rowByCode = new Map(rows.map(row => [row.team_code, row]));
       await db.transaction(async tx => {
-        for (const [sortOrder, teamCode] of cmd.teamCodes.entries()) {
-          await tx.update(schema.teamMembers).set({ sort_order: sortOrder }).where(and(eq(schema.teamMembers.team_id, rowByCode.get(teamCode)!.team_id), eq(schema.teamMembers.principal_id, principal.id)));
+        for (const [sortOrder, team] of orderedTeams.entries()) {
+          await tx.update(schema.teamMembers).set({ sort_order: sortOrder }).where(and(eq(schema.teamMembers.team_id, team.team_id), eq(schema.teamMembers.principal_id, principal.id)));
         }
       });
       return { ok: true as const, data: { team_codes: cmd.teamCodes } };
@@ -145,9 +162,9 @@ export function createTeamUseCases(db: Db) {
     })) };
   }
 
-  async function mutateMember(cmd: TeamMemberCommand, operation: 'add' | 'update' | 'remove', role?: TeamRole) {
+  async function mutateMember(cmd: TeamMemberCommand, ...[operation, role]: ['add' | 'update', TeamRole] | ['remove']) {
     try {
-      if (role !== undefined && role !== 'admin' && role !== 'member') throw new DomainError('member_role_invalid', '团队仅可授予 Admin 或 Member；Owner 必须通过所有权转移变更');
+      if (role !== undefined && role !== 'admin' && role !== 'member') throw new DomainError('member_role_invalid', '可选择团队管理员或成员。如需更换团队负责人，请转移团队所有权。');
       const [team, actor, user] = await Promise.all([findTeamByCode(db, cmd.teamCode), findUserByCode(db, cmd.actorPrincipalCode), findUserByCode(db, cmd.userCode)]);
       if (!team) throw new DomainError('team_not_found', `团队不存在：${cmd.teamCode}`);
       if (!actor) throw new DomainError('user_not_found', `有效用户不存在：${cmd.actorPrincipalCode}`);
@@ -179,12 +196,12 @@ export function createTeamUseCases(db: Db) {
         }
         if (operation === 'add') {
           const [last] = await tx.select({ value: max(schema.teamMembers.sort_order) }).from(schema.teamMembers).where(eq(schema.teamMembers.principal_id, user.id));
-          await tx.insert(schema.teamMembers).values({ team_id: current.id, principal_id: user.id, role: role!, display_name: targetUser.display_name, sort_order: (last?.value ?? -1) + 1, created_at: now() });
+          await tx.insert(schema.teamMembers).values({ team_id: current.id, principal_id: user.id, role, display_name: targetUser.display_name, sort_order: (last?.value ?? -1) + 1, created_at: now() });
         } else {
-          await tx.update(schema.teamMembers).set({ role: role!, display_name: targetUser.display_name }).where(and(eq(schema.teamMembers.team_id, current.id), eq(schema.teamMembers.principal_id, user.id)));
+          await tx.update(schema.teamMembers).set({ role, display_name: targetUser.display_name }).where(and(eq(schema.teamMembers.team_id, current.id), eq(schema.teamMembers.principal_id, user.id)));
         }
         await writeAudit(tx, current, actor.id, operation === 'add' ? 'team.member_added' : 'team.member_role_updated', { user_code: user.code, from: targetRole ?? null, to: role });
-        return { user_code: user.code, role: role!, display_name: targetUser.display_name };
+        return { user_code: user.code, role, display_name: targetUser.display_name };
       });
       return { ok: true as const, data };
     } catch (error) { return fail(error); }
@@ -192,7 +209,8 @@ export function createTeamUseCases(db: Db) {
 
   async function revokeTeamProjectAccess(tx: Tx, team: typeof schema.teams.$inferSelect, user: typeof schema.users.$inferSelect, actorId: bigint) {
     const projects = await tx.select().from(schema.projects).where(eq(schema.projects.team_id, team.id)).orderBy(asc(schema.projects.id)).for('update');
-    const projectIds = projects.map(project => project.id);
+    const projectById = new Map(projects.map(project => [project.id, project]));
+    const projectIds = [...projectById.keys()];
     const memberships = projectIds.length ? await tx.select().from(schema.members).where(and(eq(schema.members.principal_id, user.id), inArray(schema.members.project_id, projectIds))) : [];
     const owned = projects.filter(project => project.owner_principal_id === user.id || (project.owner_principal_id === null && memberships.some(member => member.project_id === project.id && member.role === 'owner')));
     if (owned.length) throw new DomainError('project_owner_protected', '该成员仍是项目负责人，请先完成项目所有权转移', { project_codes: owned.map(project => project.code), user_code: user.code });
@@ -203,7 +221,7 @@ export function createTeamUseCases(db: Db) {
     if (open.length || runs.length) throw new DomainError('team_member_has_open_tasks', '该成员仍有未完成任务或运行，请先完成交接', { open_task_codes: open.map(task => task.code), active_run_codes: runs.map(run => run.code) });
     const revoked = [];
     for (const membership of memberships) {
-      const project = projects.find(project => project.id === membership.project_id)!;
+      const project = removalRelation(projectById, membership.project_id);
       const audit = { entity_type: 'project', entity_id: project.id, legacy_entity_code: project.legacy_code ?? undefined, principal_id: actorId, base_snapshot: 0, action: 'member.removed', payload: { user_code: user.code, via_team_code: team.code, from: membership.role, to: null } };
       assertAuditedChange(audit);
       await insertAudit(tx, toAuditEvent(audit, createPublicCode(), now()));
@@ -224,7 +242,8 @@ export function createTeamUseCases(db: Db) {
       const targetRole = team.owner_principal_id === user.id ? 'owner' : target.role === 'owner' && team.owner_principal_id !== null ? 'admin' : target.role;
       assertCanManage(await resolveTeamRole(db, team.id, actor.id), targetRole);
       const projects = await db.select().from(schema.projects).where(eq(schema.projects.team_id, team.id)).orderBy(asc(schema.projects.id));
-      const ids = projects.map(project => project.id);
+      const projectById = new Map(projects.map(project => [project.id, project]));
+      const ids = [...projectById.keys()];
       const explicit = ids.length ? await db.select().from(schema.members).where(and(eq(schema.members.principal_id, user.id), inArray(schema.members.project_id, ids))) : [];
       const affected = projects.flatMap(project => {
         const member = explicit.find(row => row.project_id === project.id);
@@ -235,14 +254,15 @@ export function createTeamUseCases(db: Db) {
       const tasks = ids.length ? await db.select({ id: schema.tasks.id, task_code: schema.tasks.code, status: schema.tasks.status, assignee: schema.tasks.assignee_principal_id, project_id: schema.features.project_id })
         .from(schema.tasks).innerJoin(schema.features, eq(schema.features.id, schema.tasks.feature_id)).where(inArray(schema.features.project_id, ids)) : [];
       const openTasks = tasks.filter(task => task.assignee === user.id && !['closed', 'failed', 'cancelled'].includes(task.status));
+      const taskById = new Map(tasks.map(task => [task.id, task]));
       const runs = tasks.length ? await db.select({ run_code: schema.runs.code, task_id: schema.runs.task_id, status: schema.runs.status }).from(schema.runs).where(and(
-        eq(schema.runs.principal_id, user.id), inArray(schema.runs.task_id, tasks.map(task => task.id)), inArray(schema.runs.status, ['active', 'preparing', 'suspended']),
+        eq(schema.runs.principal_id, user.id), inArray(schema.runs.task_id, [...taskById.keys()]), inArray(schema.runs.status, ['active', 'preparing', 'suspended']),
       )) : [];
       return { ok: true as const, data: {
         projects: affected,
         blocked_owned_projects: affected.filter(project => project.role === 'owner'),
-        open_tasks: openTasks.map(task => ({ task_code: task.task_code, project_code: projects.find(project => project.id === task.project_id)!.code, status: task.status })),
-        active_runs: runs.map(run => ({ run_code: run.run_code, task_code: tasks.find(task => task.id === run.task_id)!.task_code, status: run.status })),
+        open_tasks: openTasks.map(task => ({ task_code: task.task_code, project_code: removalRelation(projectById, task.project_id).code, status: task.status })),
+        active_runs: runs.map(run => ({ run_code: run.run_code, task_code: removalRelation(taskById, run.task_id).task_code, status: run.status })),
       } };
     } catch (error) { return fail(error); }
   }
@@ -253,19 +273,18 @@ export function createTeamUseCases(db: Db) {
       if (!team) throw new DomainError('team_not_found', '团队不存在');
       if (!actor) throw new DomainError('user_not_found', '有效用户不存在');
       assertCanManage(await resolveTeamRole(db, team.id, actor.id));
-      const projects = await db.select().from(schema.projects)
-        .where(and(eq(schema.projects.team_id, team.id), eq(schema.projects.status, 'active')))
-        .orderBy(asc(schema.projects.created_at), asc(schema.projects.code));
-      const ownerIds = projects.map(project => project.owner_principal_id).filter((id): id is bigint => id !== null);
-      const owners = ownerIds.length ? await db.select().from(schema.users).where(inArray(schema.users.id, ownerIds)) : [];
-      const ownerById = new Map(owners.map(owner => [owner.id, owner]));
-      const data = await Promise.all(projects.map(async project => ({
-        project_code: project.code, name: project.name, status: project.status,
-        owner_user_code: project.owner_principal_id ? ownerById.get(project.owner_principal_id)?.code ?? null : null,
-        owner_name: project.owner_principal_id ? ownerById.get(project.owner_principal_id)?.display_name ?? null : null,
-        ownership_pending: project.owner_principal_id === null,
-        can_access: Boolean(await resolveProjectAccess(db, project.id, actor.id)),
-      })));
+      const { projects, users } = schema;
+      const visible = accessibleProjects(db, eq(users.id, actor.id));
+      const data = await db.select({
+        project_code: projects.code, name: projects.name, status: projects.status,
+        owner_user_code: users.code, owner_name: users.display_name,
+        ownership_pending: sql<boolean>`${projects.owner_principal_id} is null`,
+        can_access: sql<boolean>`${visible.projectId} is not null`,
+      }).from(projects)
+        .leftJoin(visible, eq(visible.projectId, projects.id))
+        .leftJoin(users, eq(users.id, projects.owner_principal_id))
+        .where(and(eq(projects.team_id, team.id), eq(projects.status, 'active')))
+        .orderBy(asc(projects.created_at), asc(projects.code));
       return { ok: true as const, data };
     } catch (error) { return fail(error); }
   }

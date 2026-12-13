@@ -3,7 +3,7 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or } from 'drizzle-
 import { listCurrentProjectMaterialCandidates, type AccessDb } from '@team-synergy/application';
 import { DomainError } from '@team-synergy/domain';
 import { schema } from '@team-synergy/persistence';
-import type { taskQuery } from './a2a-messaging.js';
+import { agentTaskContext, isAgentReply, type taskQuery } from './a2a-messaging.js';
 
 export type TaskRow = Awaited<ReturnType<typeof taskQuery>>[number];
 export type State = TaskRow['task']['a2a_state'];
@@ -36,9 +36,28 @@ export function wireParts(message: Message) { return message.parts.map(part => P
 export function messageText(message: Message) {
   return message.parts.flatMap(part => part.content?.$case === 'text' ? [part.content.value] : []).join('\n') || JSON.stringify(wireParts(message));
 }
-export function taskMetadata(metadata: Task['metadata']): Record<string, unknown> {
-  const { a2a_task_code: _task, thread_code: _thread, gate_status: _gate, ...custom } = metadata ?? {};
+// A sender can request routing but cannot issue its own platform receipt or human approval.
+const receiptKeys = new Set(['a2a_task_code', 'thread_code', 'gate_status', 'gate_note', 'gateStatus', 'gateNote']);
+const contextKeys = new Set([...receiptKeys, 'projectCode', 'project_code', 'task_code', 'taskCode', 'topic_code', 'topicCode', 'task_kind', 'taskKind']);
+
+export function requestMetadata(metadata: Message['metadata']) {
+  return metadata && Object.fromEntries(Object.entries(metadata).filter(([key]) => !receiptKeys.has(key)));
+}
+
+// Also filter older persisted headers. Only the live, project-checked thread supplies linked records.
+export function taskMetadata(metadata: Task['metadata'], row?: TaskRow) {
+  const custom = Object.fromEntries(Object.entries(metadata ?? {}).filter(([key]) => !contextKeys.has(key)));
+  if (row && metadata) {
+    // Keep legacy message-level routing fields only while they agree with this exact thread.
+    const routing = { project_code: row.projectCode, projectCode: row.projectCode, task_kind: row.task.task_kind,
+      task_code: row.taskCode, topic_code: row.topicCode };
+    for (const [key, value] of Object.entries(routing)) if (value !== null && metadata[key] === value) custom[key] = value;
+  }
   return custom;
+}
+
+export function wireStatus(message: Message) {
+  return Message.toJSON({ ...message, metadata: taskMetadata(message.metadata) });
 }
 
 export async function projectTask(db: AccessDb, row: TaskRow, historyLength?: number, includeArtifacts = true): Promise<Task> {
@@ -55,21 +74,23 @@ export async function projectTask(db: AccessDb, row: TaskRow, historyLength?: nu
   }) : [];
   const allowedCodes = new Set(allowed.map(source => source.sourceCitation));
   const detached = includeArtifacts ? protocol.artifacts ?? [] : [];
+  const status = protocol.statusState === task.a2a_state && protocol.statusMessage ? Message.fromJSON(protocol.statusMessage) : undefined;
   const attachments = includeArtifacts ? await db.select({ code: m.code, name: m.artifact_title, content: m.artifact_code })
     .from(m).where(and(scope, isNotNull(m.artifact_code))).orderBy(asc(m.id)) : [];
   return Task.fromJSON({
     id: task.a2a_task_id, contextId: thread.a2a_context_id,
     status: { state: states[task.a2a_state], timestamp: task.updated_at.toISOString(),
-      message: protocol.statusState === task.a2a_state ? protocol.statusMessage : undefined },
-    metadata: { ...protocol.metadata, a2a_task_code: task.code, thread_code: thread.code, gate_status: task.gate_status },
+      message: status && wireStatus(status) },
+    metadata: { ...taskMetadata(protocol.metadata), ...agentTaskContext(row), projectCode: row.projectCode },
     history: history.map(message => {
       const initial = protocol.initialMessage;
       const header = protocol.headers?.[message.code] ?? (initial && message.sender_agent_id === task.requester_agent_id
         && message.idempotency_key === initial.messageId ? initial : undefined);
-      return { ...header, messageId: message.idempotency_key ?? message.code, taskId: task.a2a_task_id, contextId: thread.a2a_context_id,
-        role: header?.role ?? (message.sender_agent_id === task.target_agent_id || message.kind === 'system_event' ? 'ROLE_AGENT' : 'ROLE_USER'),
+      const messageId = message.protocol_meta?.startsWith('a2a.reply:') ? message.code : message.idempotency_key ?? message.code;
+      return { ...header, messageId, taskId: task.a2a_task_id, contextId: thread.a2a_context_id,
+        role: header?.role ?? (isAgentReply(message, task) || message.kind === 'system_event' ? 'ROLE_AGENT' : 'ROLE_USER'),
         parts: message.parts_json.length ? message.parts_json : [{ text: message.content }],
-        metadata: { ...header?.metadata, kind: message.kind,
+        metadata: { ...taskMetadata(header?.metadata, row), kind: message.kind,
           citations: (message.citations_json as { source_citation: string }[]).filter(ref => allowedCodes.has(ref.source_citation)) } };
     }),
     artifacts: [...attachments.map(artifact => ({ artifactId: artifact.code, name: artifact.name ?? '', parts: [{ text: artifact.content }] })), ...detached],

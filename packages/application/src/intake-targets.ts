@@ -35,7 +35,9 @@ export async function intakeTargets(db: AccessDb, projectId: bigint): Promise<Ta
       summary: row.goal ?? '', content_markdown: row.goal ?? '', fingerprint: intakeHash(row) } })),
     ...documents.filter(row => row.header.state === 'active' && (!row.header.module_id || moduleMap.has(row.header.module_id))).map(({ header, revision }) => ({ id: header.id, moduleId: header.module_id, target: {
       kind: 'requirement_document' as const, code: header.code, title: header.title, module_code: header.module_id ? moduleMap.get(header.module_id)?.code ?? null : null,
-      summary: revision.summary, content_markdown: revision.content, fingerprint: intakeHash({ header, revision }) } })),
+      summary: revision.summary, content_markdown: revision.content,
+      // An absent pre-0080 title must not invalidate an already reviewed intake association.
+      fingerprint: intakeHash({ header, revision: { ...revision, title: revision.title ?? undefined } }) } })),
     ...architectures.map(({ header, revision }) => ({ id: header.id, target: { kind: 'architecture' as const, code: header.code, title: header.title,
       summary: header.summary, content_markdown: revision.notes_markdown,
       ...(revision.content_kind === 'mermaid' || revision.content_kind === 'drawio' ? { diagram: {

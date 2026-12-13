@@ -1,16 +1,15 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 let ProjectDocumentHeader;
 let ProjectDocumentHistory;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   ({ ProjectDocumentHeader, ProjectDocumentHistory } = await vite.ssrLoadModule('/src/ProjectDocumentsWorkbench.tsx'));
 });
 after(async () => { await vite?.close(); });
@@ -181,4 +180,123 @@ test('标题换行或切换语言后，章节定位偏移跟随实际头部高�
   cleanup();
   assert.equal(disconnected, true);
   assert.equal(values.size, 0);
+});
+
+test('document and diagram readers share a keyboard-operable compact directory on small screens', async () => {
+  const { DocumentDirectory } = await vite.ssrLoadModule('/src/DocumentDirectory.tsx');
+  const render = count => renderToStaticMarkup(createElement(DocumentDirectory, { label: 'Choose file', count },
+    createElement('a', { href: '/documents/ABC' }, 'Read file')));
+  const html = render(2);
+  const id = html.match(/aria-controls="([^"]+)"/)?.[1];
+  assert.ok(id && html.includes('id="' + id + '"'));
+  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*>[^]*文档目录/);
+  assert.match(html, /<aside[^>]*aria-label="Choose file"[^>]*>/);
+  assert.match(html, /Read file/);
+  assert.doesNotMatch(render(0), /<button/);
+  const filtered = renderToStaticMarkup(createElement(DocumentDirectory, {
+    label: '选择用例', count: 0, filtered: true, openLabel: '测试用例列表', closeLabel: '返回详情',
+  }, 'Empty'));
+  assert.match(filtered, /<button[^>]*aria-expanded="false"[^>]*>[\s\S]*?测试用例列表/);
+  assert.doesNotMatch(filtered, /文档目录/);
+});
+
+test('only the current body is requested on entry and writes, history is read on demand', async t => {
+  const api = await vite.ssrLoadModule('/src/api.ts');
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    calls.push([init.method ?? 'GET', path]);
+    return Response.json({ ok: true, data: { document_code: 'DOC', project_code: 'P', revisions: [
+      { revision: 2, revision_code: 'R2', created_by_user_code: 'U1' },
+    ], linked_requirements: [] } });
+  });
+  await api.getArchitectureDocument('D/1', 'metadata');
+  await api.createArchitectureDocument('P', { title: 'T' }, 'metadata');
+  await api.reviseArchitectureDocument('D', { base_revision: 1 }, 'metadata');
+  await api.getHandoffDocument('D', 'metadata');
+  const req = await api.getRequirementDocument('D', 'P', undefined, 'metadata');
+  await api.getRequirementDocument('D', 'P', 1, 'metadata');
+  assert.deepEqual(calls, [
+    ['GET', '/api/architecture-documents/D%2F1?history=metadata'],
+    ['POST', '/api/projects/P/architecture-documents?history=metadata'],
+    ['PATCH', '/api/architecture-documents/D?history=metadata'],
+    ['GET', '/api/handoff-documents/D?history=metadata'],
+    ['GET', '/api/requirement-documents/D?project=P&history=metadata'],
+    ['GET', '/api/requirement-documents/D?project=P&revision=1'],
+  ]);
+  assert.equal(req.revisions[0].created_by, 'U1');
+  assert.equal(req.revisions[0].content, undefined);
+});
+
+test('only an authorized matching single revision may supply content, notes or a source for download', async t => {
+  const { readDocumentRevision } = await vite.ssrLoadModule('/src/api.ts');
+  const head = { project_code: 'P', document_code: 'D/1', current_revision: 2, revisions, content: 'Do not fall back to current' };
+  const old = { ...revisions[1], project_code: 'P', document_code: 'D/1' };
+  const calls = [];
+  let row;
+  t.mock.method(globalThis, 'fetch', async path => {
+    calls.push(path);
+    return Response.json({ ok: true, data: row });
+  });
+  for (const source_kind of ['project', 'requirement', 'architecture']) {
+    const kind = source_kind === 'architecture' ? 'architecture' : 'library';
+    const expected = { ...head, source_kind };
+    const valid = kind === 'architecture'
+      ? { ...old, source_content: 'flowchart LR\nA-->B', content_kind: 'mermaid', notes_markdown: 'Old notes', preview_svg: null }
+      : { ...old, source_kind, content: 'Old body' };
+    row = valid;
+    assert.deepEqual(await readDocumentRevision(kind, expected, 1), valid);
+    assert.equal(calls.at(-1), '/api/' + (kind === 'architecture' ? 'architecture' : 'handoff') + '-documents/D%2F1/revisions/1');
+    const wrong = kind === 'architecture' ? [{ source_content: undefined }, { notes_markdown: null }] :
+      [{ source_kind: source_kind === 'project' ? 'requirement' : 'project' }, { content: undefined }];
+    for (const change of [{ project_code: 'other' }, { document_code: 'other' }, { revision: 2 }, { revision_code: 'wrong' }, ...wrong]) {
+      row = { ...valid, ...change };
+      await assert.rejects(() => readDocumentRevision(kind, expected, 1), /api_bad_response|revision_mismatch/);
+    }
+  }
+  const count = calls.length;
+  for (const invalid of [0, -1, 1.1, NaN, 3]) {
+    await assert.rejects(() => readDocumentRevision('library', head, invalid));
+  }
+  assert.equal(calls.length, count, 'invalid or unlisted versions make no requests');
+});
+
+test('the version reader offers a way back while loading or when access was revoked, with no stale body', async () => {
+  const { DocumentVersionContent, documentRevisionKey } = await vite.ssrLoadModule('/src/DocumentVersionHistory.tsx');
+  const { ApiError } = await vite.ssrLoadModule('/src/apiError.ts');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const head = { ...document, project_code: 'P', source_kind: 'project', content: 'Current private text' };
+  const props = { kind: 'library', document: head, revision: 1, onReturn() {}, children: value => value.content };
+  const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(DocumentVersionContent, props)));
+  try {
+    assert.match(render(), /返回当前版本/);
+    const key = documentRevisionKey('library', head, 1);
+    client.setQueryData(key, { ...revisions[1], source_kind: 'project', project_code: 'P', document_code: 'DOC-A', content: 'Old private text' });
+    assert.match(render(), /Old private text/);
+    await client.fetchQuery({ queryKey: key, staleTime: 0, queryFn: () => Promise.reject(new ApiError('project_document_forbidden', 'denied', 403)) }).catch(() => {});
+    const denied = render();
+    assert.match(denied, /返回当前版本/);
+    assert.match(denied, /权限/);
+    assert.doesNotMatch(denied, /Old private text|Current private text/);
+    assert.notDeepEqual(key, documentRevisionKey('library', { ...head, project_code: 'B' }, 1));
+    assert.notDeepEqual(key, documentRevisionKey('library', { ...head, source_kind: 'requirement' }, 1));
+    assert.notDeepEqual(key, documentRevisionKey('architecture', head, 1));
+  } finally { client.clear(); }
+});
+
+test('选中版本后仅收起盖住正文的浮层，桌面并排版本可继续切换', t => {
+  let compact = true;
+  const events = [];
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => original ? Object.defineProperty(globalThis, 'window', original) : delete globalThis.window);
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    matchMedia: query => ({ matches: query === '(width < 80rem)' && compact }),
+  } });
+  const tree = ProjectDocumentHistory({ document, viewRevision: null,
+    onSelect: value => events.push(value), onClose: () => events.push('closed') });
+  const versions = elements(tree).filter(node => node.props['aria-pressed'] !== undefined);
+  versions[1].props.onClick();
+  compact = false;
+  versions[0].props.onClick();
+  versions[1].props.onClick();
+  assert.deepEqual(events, [1, 'closed', null, 1]);
 });

@@ -4,13 +4,13 @@ import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, ui, api, documents, markdown, architecture, i18n, rules;
 const originalFetch = globalThis.fetch;
 const originalWindow = globalThis.window;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   [ui, api, documents, markdown, architecture, i18n, rules] = await Promise.all([
     ...['DocumentQualityPanel.tsx', 'documentQualityApi.ts', 'ProjectDocumentsWorkbench.tsx', 'MarkdownDocument.tsx', 'ArchitectureWorkbench.tsx', 'i18n.ts'].map(file => vite.ssrLoadModule(`/src/${file}`)),
     vite.ssrLoadModule(fileURLToPath(new URL('../../../packages/contracts/src/document-quality.ts', import.meta.url))),
@@ -235,7 +235,7 @@ test('quality translations preserve the established Test assets name across the 
 
 function sourceElement(line) {
   const calls = [];
-  return { dataset: { sourceLine: String(line) }, calls,
+  return { dataset: { sourceLine: String(line) }, calls, hasAttribute: () => false,
     scrollIntoView: value => calls.push(['scroll', value]),
     setAttribute: (...args) => calls.push(['attribute', ...args]),
     focus: value => calls.push(['focus', value]),
@@ -249,6 +249,14 @@ test('finding navigation selects the nearest preceding rendered block and focuse
   assert.deepEqual(nodes[0].calls, [['scroll', { block: 'start', behavior: 'smooth' }], ['attribute', 'tabindex', '-1'], ['focus', { preventScroll: true }]]);
   assert.deepEqual(nodes[1].calls, []);
   assert.deepEqual(nodes[2].calls, []);
+});
+
+test('finding navigation preserves a scrollable table in the keyboard tab order', () => {
+  const table = { ...sourceElement(20), hasAttribute: key => key === 'tabindex' };
+  const container = { querySelectorAll: () => [table] };
+  assert.equal(documents.locateDocumentQualityLine(container, 21), true);
+  assert.deepEqual(table.calls.map(([action]) => action), ['scroll', 'focus']);
+  assert.equal(documents.locateDocumentQualityLine(container, Infinity), false);
 });
 
 test('finding navigation safely reports no target when the reader or preceding source block is absent', () => {

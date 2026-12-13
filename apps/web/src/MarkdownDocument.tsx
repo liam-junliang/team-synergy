@@ -150,6 +150,29 @@ function nodeText(node: MarkdownNode): string {
   return node.children?.map(nodeText).join('') ?? '';
 }
 
+export function nearestMarkdownBlock(nodes: Iterable<HTMLElement>, line: number) {
+  if (!Number.isSafeInteger(line) || line < 1) return;
+  let closest: HTMLElement | undefined;
+  let best = 0;
+  for (const node of nodes) {
+    const start = Number(node.dataset.sourceLine);
+    if (start > best && start <= line) {
+      closest = node;
+      best = start;
+      if (start === line) break;
+    }
+  }
+  return closest;
+}
+
+export function focusMarkdownBlock(target: HTMLElement | undefined, behavior: ScrollBehavior = 'smooth') {
+  if (!target) return false;
+  target.scrollIntoView({ block: 'start', behavior });
+  if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+  target.focus({ preventScroll: true });
+  return true;
+}
+
 export function scrollToMarkdownAnchor(container: HTMLElement | null, anchor: string): boolean {
   if (!container || anchor.startsWith('#/')) return false;
   let id = anchor;
@@ -157,11 +180,7 @@ export function scrollToMarkdownAnchor(container: HTMLElement | null, anchor: st
     try { id = decodeURIComponent(anchor.slice(1)); } catch { return false; }
   }
   const target = id ? Array.from(container.querySelectorAll<HTMLElement>('[id]')).find((element) => element.id === id) : container;
-  if (!target) return false;
-  target.scrollIntoView({ block: 'start' });
-  if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
-  target.focus({ preventScroll: true });
-  return true;
+  return focusMarkdownBlock(target, 'auto');
 }
 
 export function restoreMarkdownFragment(container: HTMLElement | null, fragment: string): boolean {

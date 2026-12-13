@@ -1,5 +1,7 @@
 # CLI、MCP、Agent Client Protocol 与身份识别
 
+> 这份历史设计保留了当时的协议和命令示意。实际接入请从[第一次使用](../README.zh-CN.md#第一次使用)开始，按[账号与项目上下文](80-mcp-account-project-context.md)选择连接。当前命令、参数和验证步骤见[操作手册](../apps/web/public/agent/guide.zh-CN.md)。
+
 ## 接入总则
 
 不同入口解决不同问题，但共享同一套领域用例、身份模型和状态转换：

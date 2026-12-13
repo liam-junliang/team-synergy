@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TaskContractSchema, EvidenceSchema, TaskSourceSchema } from '../dist/schemas.js';
+import { TaskWebWorkflowCommandSchema } from '../dist/task-web-workflow.js';
 import {
   PUBLIC_CODE_ALPHABET,
   PUBLIC_CODE_LENGTH,
@@ -77,5 +78,25 @@ test('EvidenceSchema：acceptance_refs 默认空数组，显式声明可覆盖',
   assert.equal(withRefs.success, true);
   if (withRefs.success) {
     assert.deepEqual(withRefs.data.acceptance_refs, ['AC-1', 'AC-2']);
+  }
+});
+
+test('delivery, supplements and review preserve every reference on an existing large task', () => {
+  const acceptance = Array.from({ length: 101 }, (_, i) => ({ id: i === 0 ? 'AC,1' : '项'.repeat(101) + i, text: 'Check' }));
+  const task = TaskContractSchema.parse({ task_code: '1'.repeat(20), feature_code: '2'.repeat(20), title: 'Import', profile: 'builder', acceptance });
+  const refs = task.acceptance.map(item => item.id);
+  const pinned = { submission_code: '3'.repeat(20) };
+  for (const command of [
+    { action: 'record_delivery', artifact_uri: 'https://example.com/result', content_hash: 'a'.repeat(40) },
+    { action: 'supplement_evidence', ...pinned },
+    { action: 'finish_review', result: 'pass', ...pinned },
+  ]) {
+    const input = { ...command, base_snapshot: 3, summary: 'Checked', acceptance_refs: refs };
+    const parsed = TaskWebWorkflowCommandSchema.safeParse(input);
+    assert.equal(parsed.success, true, command.action);
+    assert.deepEqual(parsed.data.acceptance_refs, refs);
+    for (const bad of [[''], [null], Array(50_001).fill('x'), ['项'.repeat(350_000)]]) {
+      assert.equal(TaskWebWorkflowCommandSchema.safeParse({ ...input, acceptance_refs: bad }).success, false);
+    }
   }
 });

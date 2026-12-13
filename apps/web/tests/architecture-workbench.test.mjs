@@ -1,16 +1,15 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import { createElement } from 'react';
+import { createElement, useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 let helpers;
 let components;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   helpers = await vite.ssrLoadModule('/src/architectureDocuments.ts');
   components = await vite.ssrLoadModule('/src/ArchitectureWorkbench.tsx');
 });
@@ -26,6 +25,151 @@ const architecture = {
     { revision_code: 'REV-1', revision: 1, title: '最初架构', summary: '最初边界', content_kind: 'mermaid', source_content: 'graph LR\nA-->B', notes_markdown: '历史说明', preview_svg: null, change_summary: '初稿', created_by_user_code: 'USER-A', created_at: '2026-10-15T00:00:00Z' },
   ],
 };
+
+const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children)] : [];
+const change = (field, value) => field.props.onChange({ target: { value } });
+
+function renderScenario(t, draw, steps, Boundary) {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false, retryOnMount: false } } });
+  t.after(() => client.clear());
+  let index = 0;
+  function Probe() {
+    const [, render] = useState(0);
+    const tree = draw(client);
+    const elements = nodes(tree);
+    const step = steps[index];
+    if (step) index++;
+    step?.({
+      tree, client, elements,
+      button: label => elements.find(node => node.type === 'button' && node.props.children === label),
+      field: label => elements.find(node => node.props['aria-label'] === label),
+      submit: () => elements.find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }),
+    });
+    if (index < steps.length) render(index);
+    return tree;
+  }
+  const form = createElement(Probe);
+  const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, Boundary ? createElement(Boundary, { retry() {} }, form) : form));
+  assert.equal(index, steps.length);
+  return html;
+}
+
+function editorScenario(t, props, steps, Boundary) {
+  return renderScenario(t, () => components.ArchitectureDocumentEditor({
+    projectCode: architecture.project_code, initial: architecture, onClose() {}, onSaved() {}, ...props,
+  }), steps, Boundary);
+}
+
+test('架构编辑从图片切换图源后可还原，关闭与离开仅在放弃实际修改时确认', async t => {
+  const { DialogLayer } = await vite.ssrLoadModule('/src/DialogLayer.tsx');
+  const { setLocale } = await vite.ssrLoadModule('/src/i18n.ts');
+  const previous = globalThis.window;
+  const confirmations = [];
+  let accepted = false;
+  globalThis.window = { confirm(message) { confirmations.push(message); return accepted; } };
+  t.after(() => { if (previous) globalThis.window = previous; else delete globalThis.window; });
+  let closed = 0;
+  editorScenario(t, { onClose() { closed++; } }, [
+    ({ field }) => change(field('图源格式'), 'mermaid'),
+    ({ field }) => {
+      // A language change must not turn an untouched starter into an unsaved edit.
+      try {
+        setLocale('en-US', false);
+        change(field('图源格式'), 'image');
+      } finally { setLocale('zh-CN', false); }
+    },
+    ({ field, button, tree }) => {
+      assert.equal(tree.type, DialogLayer);
+      button('取消').props.onClick();
+      assert.equal(closed, 1);
+      assert.equal(confirmations.length, 0);
+      change(field('架构说明'), 'Unsubmitted notes');
+    },
+    ({ tree, field, button }) => {
+      tree.props.onDismiss();
+      button('关闭').props.onClick();
+      assert.equal(confirmations.length, 2);
+      assert.equal(closed, 1);
+      assert.equal(field('架构说明').props.value, 'Unsubmitted notes');
+      accepted = true;
+      button('取消').props.onClick();
+      assert.equal(closed, 2);
+    },
+  ]);
+});
+
+test('draw.io 嵌套编辑拒绝误关，画布保存只回填图源和预览，切换格式不丢失暂存修改', async t => {
+  const { DialogLayer } = await vite.ssrLoadModule('/src/DialogLayer.tsx');
+  const { DrawioEditor } = await vite.ssrLoadModule('/src/DrawioEditor.tsx');
+  const previous = globalThis.window;
+  let confirmed = 0;
+  globalThis.window = { confirm() { confirmed++; return false; } };
+  t.after(() => { if (previous) globalThis.window = previous; else delete globalThis.window; });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (...args) => { calls.push(args); return Response.json({ ok: true, data: architecture }); });
+  const source = '<mxfile><diagram name="New"/></mxfile>';
+  const previewSvg = '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
+  let closed = 0;
+  const html = editorScenario(t, { onClose() { closed++; } }, [
+    ({ field }) => change(field('图源格式'), 'drawio'),
+    ({ button }) => button('打开 draw.io 编辑器').props.onClick(),
+    ({ tree, elements }) => {
+      const layers = elements.filter(node => node.type === DialogLayer);
+      assert.equal(layers.length, 2);
+      assert.equal(tree.props.dismissDisabled, true);
+      const close = elements.find(node => node.type === 'button' && node.props.children === '关闭编辑器');
+      assert.ok(close && !close.props.disabled, 'the outer shell has a reachable close button before the external frame');
+      assert.equal(close.props.onClick, layers[1].props.onDismiss, 'Escape and the host close action use the same confirmation');
+      assert.ok(elements.indexOf(close) < elements.findIndex(node => node.type === DrawioEditor));
+      close.props.onClick();
+      assert.equal(confirmed, 1);
+    },
+    ({ elements }) => elements.find(node => node.type === DrawioEditor).props.onSave({ source, previewSvg }),
+    ({ field, elements }) => {
+      assert.equal(elements.filter(node => node.type === DialogLayer).length, 1);
+      assert.equal(field('架构图源').props.value, source);
+      change(field('图源格式'), 'image');
+    },
+    ({ tree, field }) => {
+      tree.props.onDismiss();
+      assert.equal(confirmed, 2, '另一格式仍有修改，关闭须确认');
+      assert.equal(closed, 0);
+      change(field('图源格式'), 'drawio');
+    },
+    ({ elements }) => {
+      const restored = elements.find(node => node.type === components.ArchitecturePreview).props.document;
+      assert.equal(restored.source_content, source);
+      assert.equal(restored.preview_svg, previewSvg);
+    },
+  ]);
+  assert.match(html, /架构图源/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, []);
+});
+
+test('保存另一种格式前确认放弃暂存图源，取消后仍能恢复刚才的改动', async t => {
+  const previous = globalThis.window;
+  const confirmations = [];
+  globalThis.window = { confirm(message) { confirmations.push(message); return false; } };
+  t.after(() => { if (previous) globalThis.window = previous; else delete globalThis.window; });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (...args) => { calls.push(args); return Response.json({ ok: true, data: architecture }); });
+  const source = 'flowchart LR\nA-->B';
+  editorScenario(t, {}, [
+    ({ field }) => change(field('图源格式'), 'mermaid'),
+    ({ field }) => change(field('架构图源'), source),
+    ({ field }) => change(field('图源格式'), 'image'),
+    ({ elements }) => change(elements.find(node => node.type === 'input' && node.props.required && !node.props.maxLength), 'Update'),
+    ({ submit, field }) => {
+      submit();
+      assert.equal(confirmations.length, 1);
+      change(field('图源格式'), 'mermaid');
+    },
+    ({ field }) => assert.equal(field('架构图源').props.value, source),
+  ]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, []);
+});
 
 test('架构资料原地展示图片、Markdown说明、版本和源文件下载，权限控制编辑入口', () => {
   const html = renderToStaticMarkup(createElement(components.ArchitectureDocumentReader, { document: architecture, onEdit() {} }));
@@ -129,6 +273,93 @@ test('架构工作台直达文档，跨项目误配缓存不展示正文，搜�
   client.clear();
 });
 
+test('架构详情或目录暂时失联时保留原草稿并暂停提交，撤权、切项目或切文档后不恢复旧编辑器', async t => {
+  const { ApiError } = await vite.ssrLoadModule('/src/apiError.ts');
+  const { ProjectSyncBoundary } = await vite.ssrLoadModule('/src/taskRefresh.tsx');
+  for (const interruption of ['library', 'detail', 'denied', 'readonly', 'catalog-readonly', 'project', 'document', 'wrong-document']) {
+    const projectCode = architecture.project_code;
+    const documentCode = architecture.document_code;
+    const route = { projectCode, documentCode };
+    const detailKey = ['architecture-document', documentCode];
+    const listKey = ['architecture-documents', projectCode];
+    const editor = elements => elements.find(node => node.type === components.ArchitectureDocumentEditor);
+    let first = true;
+    function draw(client) {
+      if (first) {
+        first = false;
+        client.setQueryData(['project', projectCode], { code: projectCode, role: 'owner', status: 'active' });
+        client.setQueryData(listKey, [architecture]);
+        client.setQueryData(detailKey, architecture);
+      }
+      return components.ArchitectureWorkbench(route);
+    }
+    const paused = interruption === 'library' || interruption === 'detail';
+    const html = renderScenario(t, draw, [
+      ({ elements }) => elements.find(node => node.type === components.ArchitectureDocumentReader).props.onEdit(),
+      ({ client, elements }) => {
+        assert.equal(editor(elements).props.initial.current_revision, 2);
+        if (interruption === 'project') route.projectCode = 'OTHER';
+        else if (interruption === 'document') route.documentCode = 'ARCH-B';
+        else if (interruption === 'wrong-document') client.setQueryData(detailKey, { ...architecture, document_code: 'ARCH-B' });
+        else if (interruption === 'readonly') client.setQueryData(detailKey, { ...architecture, can_edit: false });
+        else if (interruption === 'catalog-readonly') client.setQueryData(listKey, [{ ...architecture, can_edit: false }]);
+        else client.getQueryCache().find({ queryKey: interruption === 'library' ? listKey : detailKey }).setState({
+          status: 'error', error: paused ? new TypeError('Offline') : new ApiError('project_forbidden', 'Denied', 403),
+        });
+      },
+      ({ client, elements, tree }) => {
+        if (paused) {
+          assert.equal(tree.type, ProjectSyncBoundary);
+          assert.equal(typeof tree.props.retry, 'function');
+          assert.equal(editor(elements).props.initial.current_revision, 2);
+        } else {
+          assert.equal(editor(elements), undefined, interruption);
+          Object.assign(route, { projectCode, documentCode });
+          client.setQueryData(detailKey, architecture);
+          client.setQueryData(listKey, [architecture]);
+        }
+      },
+      ({ elements }) => assert.equal(Boolean(editor(elements)), paused, interruption),
+    ]);
+    if (paused) assert.match(html, /role="dialog"[\s\S]*重新同步[\s\S]*<fieldset[^>]*disabled[^>]*>[\s\S]*保存新版本/);
+    else assert.doesNotMatch(html, /role="dialog"/);
+  }
+});
+
+test('从文档库进入的架构弹层可单独重试同步，暂停期间不提交旧版本', async t => {
+  const { ProjectSyncBoundary } = await vite.ssrLoadModule('/src/taskRefresh.tsx');
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (...args) => { calls.push(args); return Response.json({ ok: true, data: architecture }); });
+  const html = editorScenario(t, {}, [
+    ({ elements }) => change(elements.find(node => node.type === 'input' && node.props.required && !node.props.maxLength), 'Keep my note'),
+    ({ submit }) => submit(),
+  ], ProjectSyncBoundary);
+  assert.match(html, /role="dialog"[\s\S]*重新同步[\s\S]*<fieldset[^>]*disabled[^>]*>[\s\S]*Keep my note/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 0);
+});
+
+test('项目或目录明确拒绝时隐藏缓存的架构正文和目录', async () => {
+  const { ApiError } = await vite.ssrLoadModule('/src/apiError.ts');
+  const projectCode = architecture.project_code;
+  const documentCode = architecture.document_code;
+  for (const key of ['project', 'architecture-documents']) {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false, retryOnMount: false } } });
+    try {
+      client.setQueryData(['project', projectCode], { code: projectCode, role: 'owner', status: 'active' });
+      client.setQueryData(['architecture-documents', projectCode], [architecture]);
+      client.setQueryData(['architecture-document', documentCode], architecture);
+      client.getQueryCache().find({ queryKey: [key, projectCode] }).setState({
+        status: 'error', error: new ApiError('project_forbidden', 'Denied', 403),
+      });
+      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
+        createElement(components.ArchitectureWorkbench, { projectCode, documentCode })));
+      assert.ok(!html.includes(architecture.title) && !html.includes(imageSource), key);
+      assert.match(html, /role="alert"/);
+    } finally { client.clear(); }
+  }
+});
+
 test('归档项目只读、项目状态加载或失败时不能新建，现有架构与历史版本仍可阅读', () => {
   for (const state of ['active', 'archived', 'pending', 'error', 'viewer', 'admin']) {
     const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
@@ -174,6 +405,63 @@ test('修订包含原始base_revision和同一版本完整图源说明，旧预�
   assert.equal(helpers.isArchitectureRevisionConflict(new Error('HTTP 409：/architecture-documents/ARCH-A')), true);
   assert.equal(helpers.isArchitectureRevisionConflict(new Error('HTTP 500')), false);
   assert.deepEqual(draft.preview_svg, '<svg>old</svg>', '修订输入不应改变仍需恢复的本地草稿');
+});
+
+test('架构版本变化先合入草稿，保留本地说明，图源三项来自同一版本且需要手动提交', async t => {
+  const { DraftChanges } = await vite.ssrLoadModule('/src/DraftChanges.tsx');
+  const { mergeDraftFields } = await vite.ssrLoadModule('/src/draftFields.ts');
+  const latest = { ...architecture, current_revision: 3, title: 'New architecture', content_kind: 'drawio',
+    source_content: '<mxfile><diagram name="new"/></mxfile>', preview_svg: '<svg>latest</svg>' };
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push([url, JSON.parse(init.body)]);
+    return Response.json({ ok: true, data: { ...latest, current_revision: 4 } });
+  });
+  const props = {};
+  editorScenario(t, props, [
+    ({ field }) => change(field('架构说明'), 'My notes'),
+    ({ elements }) => {
+      change(elements.find(node => node.type === 'input' && node.props.required && !node.props.maxLength), 'My reason');
+      props.latest = latest;
+    },
+    ({ elements, button, submit }) => {
+      assert.equal(button('保存新版本').props.disabled, true);
+      submit();
+      const merge = elements.find(node => node.type === DraftChanges).props;
+      assert.equal(merge.revision, 3);
+      const result = mergeDraftFields(merge.base, merge.draft, merge.latest);
+      assert.deepEqual(result.conflicts, []);
+      assert.equal(result.changed.length, 2, '标题和图源组合字段');
+      merge.onMerge(result.draft);
+    },
+    ({ elements, field, button, submit }) => {
+      assert.equal(elements.some(node => node.type === DraftChanges), false);
+      assert.equal(field('架构说明').props.value, 'My notes');
+      assert.equal(field('架构图源').props.value, latest.source_content);
+      assert.equal(button('保存新版本').props.disabled, false);
+      submit();
+    },
+  ]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['/api/architecture-documents/ARCH-A?history=metadata', {
+    ...helpers.architectureDraft(latest), notes_markdown: 'My notes', base_revision: 3, change_summary: 'My reason',
+  }]]);
+});
+
+test('架构图源冲突不展开图片编码，保留备份入口且忽略错误文档或失效权限', async t => {
+  const latest = { ...architecture, current_revision: 3, source_content: 'data:image/png;base64,' + 'A'.repeat(100_000) };
+  const html = editorScenario(t, { latest }, [
+    ({ field }) => change(field('图源格式'), 'mermaid'),
+    ({ button }) => assert.equal(button('保存新版本').props.disabled, true),
+  ]);
+  assert.match(html, /保留我的修改/);
+  assert.match(html, /使用最新内容/);
+  assert.match(html, /下载草稿备份/);
+  assert.ok(html.includes('下载图源 · r3'));
+  assert.ok(!html.includes('A'.repeat(64)));
+  for (const change of [{ project_code: 'OTHER' }, { document_code: 'OTHER' }, { can_edit: false }]) {
+    assert.equal(editorScenario(t, { latest: { ...latest, ...change } }, [() => {}]), '');
+  }
 });
 
 test('导入和导出保留Mermaid/draw.io源文件及图片原始字节，拒绝危险XML与伪图片', async () => {

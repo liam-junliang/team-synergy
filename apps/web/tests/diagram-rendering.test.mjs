@@ -1,9 +1,8 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 let rendering;
@@ -16,11 +15,7 @@ const sourceA = '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>
 const sourceB = '<mxfile><diagram name="第二版"><mxGraphModel><root/></mxGraphModel></diagram></mxfile>';
 
 before(async () => {
-  vite = await createServer({
-    root: fileURLToPath(new URL('..', import.meta.url)),
-    appType: 'custom', server: { middlewareMode: true, hmr: false },
-    optimizeDeps: { noDiscovery: true, include: [] },
-  });
+  vite = await createSsrServer();
   rendering = await vite.ssrLoadModule('/src/diagramRendering.ts');
   protocol = await vite.ssrLoadModule('/src/drawioProtocol.ts');
   ({ MarkdownDocument } = await vite.ssrLoadModule('/src/MarkdownDocument.tsx'));

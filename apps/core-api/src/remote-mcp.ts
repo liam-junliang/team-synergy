@@ -1,14 +1,14 @@
 import { Readable } from 'node:stream';
 import { hostHeaderValidation } from '@modelcontextprotocol/fastify';
 import { toWebRequest } from '@modelcontextprotocol/node';
-import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
+import { createMcpHandler, McpServer, type StandardSchemaWithJSON } from '@modelcontextprotocol/server';
 import { DomainError } from '@team-synergy/domain';
-import { memoryTurnGuidance, strictMemoryTurnGuidance } from '@team-synergy/contracts';
+import { MCP_REQUEST_MAX_BYTES, memoryTurnGuidance, strictMemoryTurnGuidance } from '@team-synergy/contracts';
 import type { Db } from '@team-synergy/persistence';
 import type { FastifyInstance } from 'fastify';
 import { connectorReadPrincipal } from './auth.js';
 import { workspaceActionExecutor } from './agent-workspace-actions.js';
-import { experienceWriteAuthorization, registerRemoteMcpGrantRoutes, resolveRemoteMcpGrant, type RemoteMcpGrant } from './remote-mcp-authorization.js';
+import { experienceWriteAuthorization, registerRemoteMcpGrantRoutes, resolveAgentToolGrant, resolveRemoteMcpGrant, taskWriteAuthorization, type RemoteMcpGrant } from './remote-mcp-authorization.js';
 import { remoteMcpResourceMetadataUrl } from './remote-mcp-oauth.js';
 import { fingerprintRemoteMcpTools, serviceVersion } from './remote-mcp-release.js';
 import { remoteMcpTools, type RemoteMcpRequest } from './remote-mcp-tools.js';
@@ -60,7 +60,39 @@ const instructions = 'For first use or workflow guidance, call read_connector_sk
   'To choose the operation, call search_tools with {} for module guides or use module/query to find specific tools. ' +
   'If the user names a project, resolve it with list_projects, then pass its projectCode to search_tools and the chosen tools on this same connection. Project codes are scoped to the platform connection that returned them. Ask when a write target is ambiguous. ' +
   'On a new connection, use get_connection_context to check the current toolset revision. When checking a previously observed revision, send it as knownToolsetRevision. If it changed, refresh tools/list on this connection before using cached tool definitions. ' +
+  'For agent collaboration, check agentCode and connectionScope first. Private conversations require an account-scoped agent and another agent on the same account. Look up teammates with list_project_agents for a shared project. Do not claim inbox messages as a connection test. ' +
   'Reuse tool choices and evidence already retrieved. Cite sources and distinguish discussed, confirmed, and implemented. Check permissions and task state before changes.';
+
+// Stateless transports create a fresh SDK server for every request. Let the SDK validate
+// the whole message, but only install handlers that this request can actually invoke.
+function requestTools(body: unknown, available: () => ReturnType<typeof remoteMcpTools>) {
+  if (Array.isArray(body)) return available();
+  if (!body || typeof body !== 'object' || !('method' in body)) return [];
+  if (body.method === 'tools/list') return available();
+  if (body.method !== 'tools/call' || !('params' in body)) return [];
+  const params = body.params;
+  if (!params || typeof params !== 'object' || !('name' in params) || typeof params.name !== 'string') return [];
+  return available().filter(tool => tool.name === params.name);
+}
+
+// Reuse only the public input definition. The SDK still validates every request
+// with the original Standard Schema validator and handles protocol-specific encoding.
+const listedInputs = new WeakMap<StandardSchemaWithJSON, Record<string, unknown>>();
+function sdkInput(schema: StandardSchemaWithJSON): StandardSchemaWithJSON {
+  const standard = schema['~standard'];
+  return { '~standard': { ...standard, jsonSchema: {
+    ...standard.jsonSchema,
+    input(options) {
+      if (options.target !== 'draft-2020-12' || options.libraryOptions) return standard.jsonSchema.input(options);
+      let definition = listedInputs.get(schema);
+      if (!definition) {
+        definition = standard.jsonSchema.input(options);
+        listedInputs.set(schema, definition);
+      }
+      return definition;
+    },
+  } } };
+}
 
 export function registerRemoteMcp(app: FastifyInstance, db: Db, resourceUrl: string, captureEnabled = false): void {
   const resource = new URL(resourceUrl);
@@ -69,9 +101,10 @@ export function registerRemoteMcp(app: FastifyInstance, db: Db, resourceUrl: str
   const requireTurn = process.env.TSP_MEMORY_REQUIRE_TURN === '1';
   const serverInstructions = instructions + ' ' + (requireTurn ? strictMemoryTurnGuidance : memoryTurnGuidance);
   const toolsForGrant = (grant: RemoteMcpGrant, token?: string) => remoteMcpTools(db, grant, memoryReader(app, grant), resource.origin,
-    executeWorkspace, captureEnabled, token ? experienceWriteAuthorization(grant, token, resourceUrl) : undefined, requireTurn);
+    executeWorkspace, captureEnabled, token ? experienceWriteAuthorization(grant, token, resourceUrl) : undefined, requireTurn,
+    token ? taskWriteAuthorization(grant, token, resourceUrl) : undefined);
   registerRemoteMcpGrantRoutes(app, db, grant => fingerprintRemoteMcpTools(toolsForGrant(grant), grant.allowPersonalMemory));
-  for (const path of paths) app.route({ method: [...methods], url: path, logLevel: 'silent', bodyLimit: 128 * 1024,
+  for (const path of paths) app.route({ method: [...methods], url: path, logLevel: 'silent', bodyLimit: MCP_REQUEST_MAX_BYTES,
     onRequest: hostHeaderValidation([resource.hostname]),
     handler: async (request, reply) => {
       reply.header('Cache-Control', 'no-store');
@@ -91,13 +124,13 @@ export function registerRemoteMcp(app: FastifyInstance, db: Db, resourceUrl: str
         const server = new McpServer({ name: 'team-synergy', version: serviceVersion }, {
           instructions: serverInstructions, capabilities: { tools: { listChanged: false } },
         });
-        for (const tool of toolsForGrant(grant, token)) {
-          server.registerTool(tool.name, { description: tool.description, inputSchema: tool.schema, annotations: tool.annotations },
+        for (const tool of requestTools(request.body, () => toolsForGrant(grant, token))) {
+          server.registerTool(tool.name, { description: tool.description, inputSchema: sdkInput(tool.schema), annotations: tool.annotations },
             async (args: unknown) => {
               try {
                 let authorized = tool;
                 if (grant.agentCode) {
-                  const current = await resolveRemoteMcpGrant(db, token, resourceUrl);
+                  const current = await resolveAgentToolGrant(db, token, resourceUrl);
                   const available = current?.agentCode === grant.agentCode && current.principalCode === grant.principalCode
                     ? toolsForGrant(current, token).find(candidate => candidate.name === tool.name) : undefined;
                   if (!available) throw new DomainError('access_denied', '此分身连接已失效或权限已变更');

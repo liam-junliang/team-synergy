@@ -5,7 +5,7 @@ import ts from 'typescript';
 import { englishMessages, setLocale, t } from '../src/i18n.ts';
 
 test('需求、设计和文档界面文案及默认 Markdown 模板具有英文翻译', () => {
-  const files = ['RequirementsWorkbench.tsx', 'RequirementDiscoveryWorkbench.tsx', 'DesignWorkbench.tsx', 'ProjectDocumentsWorkbench.tsx', 'DocumentVersionHistory.tsx'];
+  const files = ['RequirementsWorkbench.tsx', 'RequirementDiscoveryWorkbench.tsx', 'DesignWorkbench.tsx', 'ProjectDocumentsWorkbench.tsx', 'HandoffDocumentEditor.tsx', 'MarkdownEditorField.tsx', 'DocumentDirectory.tsx', 'DraftChanges.tsx', 'DocumentVersionHistory.tsx'];
   const missing = new Set();
   for (const file of files) {
     const source = ts.createSourceFile(file, readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);

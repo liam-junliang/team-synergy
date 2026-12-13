@@ -1,10 +1,11 @@
-import { and, asc, eq, inArray, max } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, max, sql } from 'drizzle-orm';
+import { accessibleProjects, membershipAccess, projectRosterIds } from './project-membership.js';
 import type { Db } from '@team-synergy/persistence';
 import { schema } from '@team-synergy/persistence';
 import { DomainError, assertAuditedChange, toAuditEvent } from '@team-synergy/domain';
 import type { MemberRole } from '@team-synergy/contracts';
 import { fail, insertAudit, now } from './task-service.js';
-import { createPublicCode, findProjectByCode, findUserByCode } from './public-code.js';
+import { codeCondition, createPublicCode, findProjectByCode, findUserByCode } from './public-code.js';
 import { isProjectManager, projectCapabilities, resolveProjectAccess } from './project-access.js';
 import { lockAggregate } from './aggregate-lock.js';
 
@@ -40,7 +41,7 @@ export async function assertWorkHandedOff(tx: Tx, projectId: bigint, principalId
 }
 
 export function createMemberUseCases(db: Db) {
-  async function mutate(cmd: MemberCommand, operation: 'add' | 'update' | 'remove', role?: MemberRole) {
+  async function mutate(cmd: MemberCommand, ...[operation, role]: ['add' | 'update', MemberRole] | ['remove']) {
     try {
       if (role !== undefined) assertAssignableRole(role);
       const [project, actor, user] = await Promise.all([
@@ -81,10 +82,10 @@ export function createMemberUseCases(db: Db) {
         if (operation === 'remove') {
           await tx.delete(schema.members).where(and(eq(schema.members.project_id, current.id), eq(schema.members.principal_id, user.id)));
         } else if (existing) {
-          await tx.update(schema.members).set({ role: role!, display_name: targetUser.display_name }).where(and(eq(schema.members.project_id, current.id), eq(schema.members.principal_id, user.id)));
+          await tx.update(schema.members).set({ role, display_name: targetUser.display_name }).where(and(eq(schema.members.project_id, current.id), eq(schema.members.principal_id, user.id)));
         } else {
           const [last] = await tx.select({ value: max(schema.members.sort_order) }).from(schema.members).where(eq(schema.members.principal_id, user.id));
-          await tx.insert(schema.members).values({ principal_id: user.id, project_id: current.id, role: role!, display_name: targetUser.display_name, sort_order: (last?.value ?? -1) + 1, created_at: now() });
+          await tx.insert(schema.members).values({ principal_id: user.id, project_id: current.id, role, display_name: targetUser.display_name, sort_order: (last?.value ?? -1) + 1, created_at: now() });
         }
         const audit = {
           entity_type: 'project', entity_id: current.id, legacy_entity_code: current.legacy_code ?? undefined,
@@ -102,26 +103,30 @@ export function createMemberUseCases(db: Db) {
 
   async function listMembers(projectCode?: string, actorPrincipalCode?: string) {
     if (!projectCode || !actorPrincipalCode) return [];
-    const project = await findProjectByCode(db, projectCode);
-    if (!project) return [];
-    const actor = await findUserByCode(db, actorPrincipalCode);
-    if (!actor || !(await resolveProjectAccess(db, project.id, actor.id))) return [];
-    const explicit = await db.select().from(schema.members).where(eq(schema.members.project_id, project.id));
-    const teamMembers = await db.select().from(schema.teamMembers).where(eq(schema.teamMembers.team_id, project.team_id));
-    const ids = new Set(explicit.map(row => row.principal_id));
-    if (project.owner_principal_id) ids.add(project.owner_principal_id);
-    if (project.member_policy !== 'private') for (const member of teamMembers) ids.add(member.principal_id);
-    const users = ids.size ? await db.select().from(schema.users).where(inArray(schema.users.id, [...ids])).orderBy(asc(schema.users.display_name), asc(schema.users.code)) : [];
-    const result = await Promise.all(users.map(async user => {
-      const access = await resolveProjectAccess(db, project.id, user.id);
-      if (!access) return null;
+    const { projects, users, teamMembers, members } = schema;
+    const project = codeCondition(projects, projectCode);
+    const identity = codeCondition(users, actorPrincipalCode);
+    if (!project || !identity) return [];
+    const visible = accessibleProjects(db, identity);
+    const rows = await db.select({
+      user_code: users.code, account: users.account, display_name: users.display_name,
+      actorId: users.id, ownerId: projects.owner_principal_id, policy: projects.member_policy,
+      explicitRole: members.role, teamMemberId: teamMembers.principal_id,
+    }).from(projects)
+      .innerJoin(visible, eq(visible.projectId, projects.id))
+      .innerJoin(sql`lateral (${projectRosterIds}) roster`, sql`true`)
+      .innerJoin(users, and(eq(users.id, sql`roster.principal_id`), eq(users.status, 'active'), isNull(users.deleted_at)))
+      .leftJoin(members, and(eq(members.project_id, projects.id), eq(members.principal_id, users.id)))
+      .leftJoin(teamMembers, and(eq(teamMembers.team_id, projects.team_id), eq(teamMembers.principal_id, users.id)))
+      .where(project).orderBy(asc(users.display_name), asc(users.code));
+    return rows.map(row => {
+      const access = membershipAccess(row);
       return {
-        user_code: user.code, account: user.account, display_name: user.display_name,
+        user_code: row.user_code, account: row.account, display_name: row.display_name,
         role: access.role, effective_role: access.role, access_source: access.source,
         is_external: access.isExternal, capabilities: projectCapabilities(access.role),
       };
-    }));
-    return result.filter((row): row is NonNullable<typeof row> => row !== null);
+    });
   }
 
   return {

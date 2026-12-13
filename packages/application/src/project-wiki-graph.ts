@@ -2,6 +2,7 @@ import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import {
   CreateProjectWikiLinkInput,
   DOCUMENT_LIBRARY_TEST_PURPOSES,
+  ProjectMaterialSourceKind,
   ProjectWikiGraphQueryInput,
   ProjectWikiNodeSourceInput,
   PublicCodeSchema,
@@ -14,7 +15,6 @@ import {
   type PersonalWikiEdge,
   type PersonalWikiGraphView,
   type PersonalWikiNode,
-  type ProjectMaterialSourceKind,
   type ProjectWikiEdge,
   type ProjectWikiEdgeReference,
   type ProjectWikiGraphQueryNeighbor,
@@ -27,7 +27,11 @@ import {
 } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
-import { createMemoryExperienceUseCases } from './memory-experiences.js';
+import { lockAggregate, lockScope } from './aggregate-lock.js';
+import { createMemoryExperienceUseCases, personalGraphEvidence, projectGraphExperiences } from './memory-experiences.js';
+import { readCurrentSharedMemory } from './memory-fragment-sources.js';
+import { memoryReadSnapshot } from './memory-read-snapshot.js';
+import { personalProjectDisplay } from './personal-memory-use-cases.js';
 import { createMemorySliceUseCases } from './memory-slice-use-cases.js';
 import { isMemoryReviewNeeded } from './memory-tokenizer.js';
 import { assertProjectAccess, projectCapabilities, visibleProjectIds, type AccessDb } from './project-access.js';
@@ -39,12 +43,12 @@ type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type Actor = { principalCode: string; projectCode: string };
 
 const MAX_MATERIALS_PER_KIND = 500;
-const MAX_SHARED_DECISIONS = 200;
 const MAX_EXPERIENCES_LIST_LIMIT = 100;
 const MAX_HISTORICAL_REVISIONS = 200;
 const MAX_CACHE_JSON_BYTES = 60_000;
 const MAX_EDGE_REFERENCES = 20;
 const MAX_EXTRACT_BODY_CHARS = 500_000;
+const EXTRACTION_BATCH_SIZE = 16; // At most 8 million characters in one text batch.
 const MAX_PERSONAL_ITEMS = 200;
 const MAX_READBACK_CHARS = 8_000;
 
@@ -61,18 +65,13 @@ const {
   architectureDocumentRevisions: archDocRevs,
   testAssets,
   testAssetRevisions: testAssetRevs,
-  requirementTopicEntries: topicEntries,
   requirementTopicDocuments: topicDocs,
   memoryFragments: fragments,
   memoryCaptureReceipts: receipts,
   memoryExperiences: experiences,
   memoryExperienceRevisions: expRevs,
-  memoryExperienceEvidence: expEvidence,
   projectMaterialWikiExtractions: extractions,
   projectWikiLinks: wikiLinks,
-  testCases,
-  testExecutions,
-  testExecutionResults,
 } = schema;
 
 function plainText(value: string | null | undefined, maxChars: number): string {
@@ -109,6 +108,9 @@ async function authorize(tx: AccessDb, actor: Actor, capability: 'read' | 'write
   const projectKey = actor.projectCode.trim();
   const principalKey = actor.principalCode.trim();
   if (!projectKey || !principalKey) throw new DomainError('project_forbidden', '缺少项目或账号');
+  const [identity] = await tx.select({ id: projects.id }).from(projects).where(codeCondition(projects, projectKey)).limit(1);
+  if (!identity) throw new DomainError('project_forbidden', '无权访问项目');
+  await lockAggregate(tx, 'project', identity.id, capability === 'read');
   const [principal] = await tx.select({ id: users.id, code: users.code }).from(users)
     .where(and(codeCondition(users, principalKey), eq(users.status, 'active'), eq(users.pending_deletion, false), isNull(users.deleted_at)))
     .limit(1).for('share');
@@ -120,7 +122,7 @@ async function authorize(tx: AccessDb, actor: Actor, capability: 'read' | 'write
     status: projects.status,
     experienceRecallEnabled: projects.experience_recall_enabled,
   })
-    .from(projects).where(codeCondition(projects, projectKey)).limit(1);
+    .from(projects).where(eq(projects.id, identity.id)).limit(1);
   if (!project) throw new DomainError('project_forbidden', '无权访问项目');
   const access = await assertProjectAccess(tx, project.id, principal.id, capability);
   const canWrite = project.status === 'active' && projectCapabilities(access.role).write;
@@ -141,68 +143,76 @@ interface ActiveMaterialRecord {
   contentKind?: string;
   purpose?: string;
   keywords?: string[];
-  extractableText: string | null;
 }
 
-async function loadActiveMaterials(tx: AccessDb, projectId: bigint) {
-  const [projectRows, reqRows, archRows, testRows] = [
-    await tx.select({
+const materialBodies = {
+  project: { document: projectDocs, table: projectDocRevs, text: projectDocRevs.content },
+  requirement: { document: reqDocs, table: reqDocRevs, text: reqDocRevs.content },
+  architecture: { document: archDocs, table: archDocRevs, text: archDocRevs.notes_markdown },
+  testing: { document: testAssets, table: testAssetRevs, text: sql<string>`coalesce(${testAssetRevs.content_json}::jsonb ->> 'content', '')` },
+};
+
+// Keep the graph and direct readback on the same current-revision joins and visibility window.
+// These query builders are lazy. Reading a single node executes only its own kind.
+function activeMaterialWindows(tx: AccessDb, projectId: bigint, limit: number) {
+  return {
+    project: tx.select({
       documentId: projectDocs.id,
-      objectCode: projectDocs.code,
+      objectCode: sql<string>`${projectDocs.code}`.as('object_code'),
       title: projectDocs.title,
       summary: projectDocs.summary,
       excerpt: sql<string>`substring(${projectDocRevs.content} from 1 for 600)`,
       revision: projectDocs.revision,
-      revisionCode: projectDocRevs.code,
+      revisionCode: sql<string>`${projectDocRevs.code}`.as('revision_code'),
       updatedAt: projectDocs.updated_at,
       folderCode: folders.code,
     }).from(projectDocs)
       .innerJoin(projectDocRevs, and(eq(projectDocRevs.document_id, projectDocs.id), eq(projectDocRevs.revision, projectDocs.revision)))
       .leftJoin(folders, and(eq(folders.id, projectDocs.folder_id), eq(folders.status, 'active')))
       .where(and(eq(projectDocs.project_id, projectId), eq(projectDocs.status, 'active')))
-      .orderBy(asc(projectDocs.code)).limit(MAX_MATERIALS_PER_KIND + 1),
+      .orderBy(asc(projectDocs.code)).limit(limit),
 
-    await tx.select({
+    requirement: tx.select({
       documentId: reqDocs.id,
-      objectCode: reqDocs.code,
+      objectCode: sql<string>`${reqDocs.code}`.as('object_code'),
       title: reqDocs.title,
       summary: reqDocRevs.summary,
       excerpt: sql<string>`substring(${reqDocRevs.content} from 1 for 600)`,
       keywords: reqDocRevs.keywords,
       revision: reqDocs.current_revision,
-      revisionCode: reqDocRevs.code,
+      revisionCode: sql<string>`${reqDocRevs.code}`.as('revision_code'),
       updatedAt: reqDocs.updated_at,
       moduleCode: modules.code,
     }).from(reqDocs)
       .innerJoin(reqDocRevs, and(eq(reqDocRevs.document_id, reqDocs.id), eq(reqDocRevs.revision, reqDocs.current_revision)))
       .leftJoin(modules, and(eq(modules.id, reqDocs.module_id), eq(modules.status, 'active')))
       .where(and(eq(reqDocs.project_id, projectId), eq(reqDocs.state, 'active')))
-      .orderBy(asc(reqDocs.code)).limit(MAX_MATERIALS_PER_KIND + 1),
+      .orderBy(asc(reqDocs.code)).limit(limit),
 
-    await tx.select({
+    architecture: tx.select({
       documentId: archDocs.id,
-      objectCode: archDocs.code,
+      objectCode: sql<string>`${archDocs.code}`.as('object_code'),
       title: archDocs.title,
       summary: archDocs.summary,
       excerpt: sql<string>`substring(${archDocRevs.notes_markdown} from 1 for 600)`,
       contentKind: archDocRevs.content_kind,
       revision: archDocs.current_revision,
-      revisionCode: archDocRevs.code,
+      revisionCode: sql<string>`${archDocRevs.code}`.as('revision_code'),
       updatedAt: archDocs.updated_at,
     }).from(archDocs)
       .innerJoin(archDocRevs, and(eq(archDocRevs.document_id, archDocs.id), eq(archDocRevs.revision, archDocs.current_revision)))
       .where(eq(archDocs.project_id, projectId))
-      .orderBy(asc(archDocs.code)).limit(MAX_MATERIALS_PER_KIND + 1),
+      .orderBy(asc(archDocs.code)).limit(limit),
 
-    await tx.select({
+    testing: tx.select({
       documentId: testAssets.id,
-      objectCode: testAssets.code,
+      objectCode: sql<string>`${testAssets.code}`.as('object_code'),
       title: testAssets.title,
       summary: testAssets.summary,
-      excerpt: sql<string>`substring(coalesce(${testAssetRevs.content_json}::jsonb ->> 'content', '') from 1 for 600)`,
+      excerpt: sql<string>`substring(${materialBodies.testing.text} from 1 for 600)`,
       purpose: sql<string>`coalesce(${testAssetRevs.content_json}::jsonb ->> 'purpose', '')`,
       revision: testAssets.current_revision,
-      revisionCode: testAssetRevs.code,
+      revisionCode: sql<string>`${testAssetRevs.code}`.as('revision_code'),
       updatedAt: testAssets.updated_at,
     }).from(testAssets)
       .innerJoin(testAssetRevs, and(eq(testAssetRevs.document_id, testAssets.id), eq(testAssetRevs.revision, testAssets.current_revision)))
@@ -210,17 +220,27 @@ async function loadActiveMaterials(tx: AccessDb, projectId: bigint) {
         eq(testAssets.project_id, projectId),
         inArray(sql<string>`${testAssetRevs.content_json}::jsonb ->> 'purpose'`, [...DOCUMENT_LIBRARY_TEST_PURPOSES]),
       ))
-      .orderBy(asc(testAssets.code)).limit(MAX_MATERIALS_PER_KIND + 1),
-  ];
+      .orderBy(asc(testAssets.code)).limit(limit),
+  };
+}
 
-  const truncated = [projectRows, reqRows, archRows, testRows].some(rows => rows.length > MAX_MATERIALS_PER_KIND);
-  const items: ActiveMaterialRecord[] = [];
+async function loadActiveMaterials(tx: AccessDb, projectId: bigint, previous?: { items: ActiveMaterialRecord[]; fixedTruncated: boolean }) {
+  const windows = activeMaterialWindows(tx, projectId, MAX_MATERIALS_PER_KIND + 1);
+  // The project lock and migration 0046 keep these two windows stable across a cache wait.
+  const projectRows = previous ? [] : await windows.project;
+  const reqRows = previous ? [] : await windows.requirement;
+  const archRows = await windows.architecture;
+  const testRows = await windows.testing;
+
+  const fixedTruncated = previous?.fixedTruncated ?? [projectRows, reqRows].some(rows => rows.length > MAX_MATERIALS_PER_KIND);
+  const truncated = fixedTruncated || [archRows, testRows].some(rows => rows.length > MAX_MATERIALS_PER_KIND);
+  const items = previous?.items.filter(item => item.sourceKind === 'project' || item.sourceKind === 'requirement') ?? [];
   for (const row of projectRows.slice(0, MAX_MATERIALS_PER_KIND)) {
     items.push({
       sourceKind: 'project', documentId: row.documentId, objectCode: row.objectCode,
       title: plainText(row.title, 256), summary: plainText(row.summary || row.excerpt || row.title, 600),
       revision: row.revision, revisionCode: row.revisionCode, updatedAt: row.updatedAt,
-      ...(row.folderCode ? { folderCode: row.folderCode } : {}), extractableText: null,
+      ...(row.folderCode ? { folderCode: row.folderCode } : {}),
     });
   }
   for (const row of reqRows.slice(0, MAX_MATERIALS_PER_KIND)) {
@@ -228,7 +248,7 @@ async function loadActiveMaterials(tx: AccessDb, projectId: bigint) {
       sourceKind: 'requirement', documentId: row.documentId, objectCode: row.objectCode,
       title: plainText(row.title, 256), summary: plainText(row.summary || row.excerpt || row.title, 600),
       revision: row.revision, revisionCode: row.revisionCode, updatedAt: row.updatedAt,
-      ...(row.moduleCode ? { moduleCode: row.moduleCode } : {}), keywords: parseKeywords(row.keywords), extractableText: null,
+      ...(row.moduleCode ? { moduleCode: row.moduleCode } : {}), keywords: parseKeywords(row.keywords),
     });
   }
   for (const row of archRows.slice(0, MAX_MATERIALS_PER_KIND)) {
@@ -236,7 +256,7 @@ async function loadActiveMaterials(tx: AccessDb, projectId: bigint) {
       sourceKind: 'architecture', documentId: row.documentId, objectCode: row.objectCode,
       title: plainText(row.title, 256), summary: plainText(row.summary || row.excerpt || row.title, 600),
       revision: row.revision, revisionCode: row.revisionCode, updatedAt: row.updatedAt,
-      contentKind: row.contentKind, extractableText: null,
+      contentKind: row.contentKind,
     });
   }
   for (const row of testRows.slice(0, MAX_MATERIALS_PER_KIND)) {
@@ -244,10 +264,10 @@ async function loadActiveMaterials(tx: AccessDb, projectId: bigint) {
       sourceKind: 'testing', documentId: row.documentId, objectCode: row.objectCode,
       title: plainText(row.title, 256), summary: plainText(row.summary || row.excerpt || row.title, 600),
       revision: row.revision, revisionCode: row.revisionCode, updatedAt: row.updatedAt,
-      ...(row.purpose ? { purpose: row.purpose } : {}), extractableText: null,
+      ...(row.purpose ? { purpose: row.purpose } : {}),
     });
   }
-  return { items, truncated };
+  return { items, truncated, fixedTruncated };
 }
 
 function fitCacheableReferences(refs: readonly ExtractedWikiReference[]): { refs: ExtractedWikiReference[]; truncated: boolean } {
@@ -264,61 +284,57 @@ function fitCacheableReferences(refs: readonly ExtractedWikiReference[]): { refs
   return { refs: current, truncated };
 }
 
-async function loadExtractionsForMaterials(tx: AccessDb, projectId: bigint, materials: readonly ActiveMaterialRecord[], persistCache: boolean) {
+async function loadGraphMaterials(tx: AccessDb, projectId: bigint, persistCache: boolean) {
+  let window = await loadActiveMaterials(tx, projectId);
   const byRevision = new Map<string, ExtractedWikiReference[]>();
   let truncated = false;
-  if (!materials.length) return { byRevision, truncated };
+  const result = () => ({ materials: window.items, materialsTruncated: window.truncated, extractedByRev: byRevision, extractionTruncated: truncated });
+  if (!window.items.length) return result();
+  const keyOf = (item: ActiveMaterialRecord) => `${item.sourceKind}:${item.revisionCode}`;
+  const missingFromCache = (item: ActiveMaterialRecord) => !byRevision.has(keyOf(item));
+  const cacheTruncated = (list: ExtractedWikiReference[]) => list.length >= 100 || list.some(item => item.truncated === true);
 
-  const revisionCodes = materials.map(item => item.revisionCode);
-  const cached = await tx.select({
-    sourceKind: extractions.source_kind,
-    revisionCode: extractions.revision_code,
-    linksJson: extractions.links_json,
-  }).from(extractions)
-    .where(and(eq(extractions.project_id, projectId), inArray(extractions.revision_code, revisionCodes)));
+  async function uncached(items: readonly ActiveMaterialRecord[]) {
+    const revisionCodes = items.map(item => item.revisionCode);
+    const requested = new Set(items.map(keyOf));
+    const cached = await tx.select({
+      sourceKind: extractions.source_kind,
+      revisionCode: extractions.revision_code,
+      linksJson: extractions.links_json,
+    }).from(extractions)
+      .where(and(eq(extractions.project_id, projectId), inArray(extractions.revision_code, revisionCodes)));
 
-  for (const row of cached) {
-    const list = Array.isArray(row.linksJson) ? row.linksJson : [];
-    if (list.length >= 100 || list.some(item => item.truncated === true)) truncated = true;
-    byRevision.set(`${row.sourceKind}:${row.revisionCode}`, list);
+    for (const row of cached) {
+      const key = `${row.sourceKind}:${row.revisionCode}`;
+      if (!requested.has(key)) continue;
+      const list = Array.isArray(row.linksJson) ? row.linksJson : [];
+      if (cacheTruncated(list)) truncated = true;
+      byRevision.set(key, list);
+    }
+    return items.filter(missingFromCache);
   }
 
-  const missing = materials.filter(item => !byRevision.has(`${item.sourceKind}:${item.revisionCode}`));
-  if (!missing.length) return { byRevision, truncated };
-
-  // Fetch textual bodies ONLY for uncached current revisions, then persist idempotently for active projects.
-  const bodyByKey = new Map<string, string>();
-  const missingByKind = (kind: ProjectMaterialSourceKind) => missing.filter(item => item.sourceKind === kind).map(item => item.revisionCode);
-
-  const missingProject = missingByKind('project');
-  if (missingProject.length) {
-    const rows = await tx.select({ code: projectDocRevs.code, content: sql<string>`substring(${projectDocRevs.content} from 1 for ${MAX_EXTRACT_BODY_CHARS})` })
-      .from(projectDocRevs).where(inArray(projectDocRevs.code, missingProject));
-    for (const row of rows) bodyByKey.set(`project:${row.code}`, row.content);
-  }
-  const missingReq = missingByKind('requirement');
-  if (missingReq.length) {
-    const rows = await tx.select({ code: reqDocRevs.code, content: sql<string>`substring(${reqDocRevs.content} from 1 for ${MAX_EXTRACT_BODY_CHARS})` })
-      .from(reqDocRevs).where(inArray(reqDocRevs.code, missingReq));
-    for (const row of rows) bodyByKey.set(`requirement:${row.code}`, row.content);
-  }
-  const missingArch = missingByKind('architecture');
-  if (missingArch.length) {
-    const rows = await tx.select({ code: archDocRevs.code, content: sql<string>`substring(${archDocRevs.notes_markdown} from 1 for ${MAX_EXTRACT_BODY_CHARS})` })
-      .from(archDocRevs).where(inArray(archDocRevs.code, missingArch));
-    for (const row of rows) bodyByKey.set(`architecture:${row.code}`, row.content);
-  }
-  const missingTest = missingByKind('testing');
-  if (missingTest.length) {
-    const rows = await tx.select({ code: testAssetRevs.code, content: sql<string>`substring(coalesce(${testAssetRevs.content_json}::jsonb ->> 'content', '') from 1 for ${MAX_EXTRACT_BODY_CHARS})` })
-      .from(testAssetRevs).where(inArray(testAssetRevs.code, missingTest));
-    for (const row of rows) bodyByKey.set(`testing:${row.code}`, row.content);
+  let missing = await uncached(window.items);
+  if (!missing.length) return result();
+  if (persistCache) {
+    // Only coordinate cache misses. Concurrent readers keep their own ACL and graph;
+    // after the first commit the others can reuse its immutable revision extractions.
+    const lock = await tx.execute(sql`select pg_try_advisory_xact_lock(${lockScope('project-wiki-extraction', projectId)}) as acquired`);
+    if (!lock.rows[0]?.acquired) {
+      await lockAggregate(tx, 'project-wiki-extraction', projectId);
+      // Test assets and architecture can change under the shared project lock.
+      // Refresh once after waiting, before extracting bodies or constructing any material nodes.
+      window = await loadActiveMaterials(tx, projectId, window);
+      const current = new Set(window.items.map(keyOf));
+      for (const key of byRevision.keys()) if (!current.has(key)) byRevision.delete(key);
+      truncated = [...byRevision.values()].some(cacheTruncated);
+      missing = window.items.filter(missingFromCache);
+      if (!missing.length) return result();
+    }
+    missing = await uncached(missing);
   }
 
-  const inserts: Array<typeof extractions.$inferInsert> = [];
-  for (const item of missing) {
-    const cacheKey = `${item.sourceKind}:${item.revisionCode}`;
-    const body = bodyByKey.get(cacheKey) ?? '';
+  function extract(item: ActiveMaterialRecord, body: string) {
     const extracted = extractMaterialWikiReferencesDetailed(body);
     const bounded = fitCacheableReferences(extracted.refs);
     const itemTruncated = extracted.truncated || bounded.truncated;
@@ -337,52 +353,63 @@ async function loadExtractionsForMaterials(tx: AccessDb, projectId: bigint, mate
         storedRefs = refitted;
       }
     }
-    byRevision.set(cacheKey, storedRefs);
-    if (persistCache) {
-      inserts.push({
-        project_id: projectId,
-        source_kind: item.sourceKind,
-        object_code: item.objectCode,
-        revision: item.revision,
-        revision_code: item.revisionCode,
-        links_json: storedRefs,
-      });
+    // V8 can keep the whole input string alive through short slices such as excerpts.
+    // Detach only the bounded references before retaining them beyond this batch.
+    if (storedRefs.length) storedRefs = structuredClone(storedRefs);
+    byRevision.set(keyOf(item), storedRefs);
+    return {
+      project_id: projectId,
+      source_kind: item.sourceKind,
+      object_code: item.objectCode,
+      revision: item.revision,
+      revision_code: item.revisionCode,
+      links_json: storedRefs,
+    };
+  }
+
+  for (const kind of ProjectMaterialSourceKind.options) {
+    const pending = missing.filter(item => item.sourceKind === kind);
+    const { table, text } = materialBodies[kind];
+    for (let start = 0; start < pending.length; start += EXTRACTION_BATCH_SIZE) {
+      const batch = pending.slice(start, start + EXTRACTION_BATCH_SIZE);
+      const rows = await tx.select({
+        code: table.code,
+        content: sql<string>`substring(${text} from 1 for ${MAX_EXTRACT_BODY_CHARS})`,
+      }).from(table).where(inArray(table.code, batch.map(item => item.revisionCode)));
+      const bodies = new Map(rows.map(row => [row.code, row.content]));
+      const inserts = batch.map(item => extract(item, bodies.get(item.revisionCode) ?? ''));
+      if (persistCache) await tx.insert(extractions).values(inserts).onConflictDoNothing();
     }
   }
-  if (inserts.length) {
-    await tx.insert(extractions).values(inserts).onConflictDoNothing();
-  }
-  return { byRevision, truncated };
+  return result();
 }
 
-async function resolveHistoricalRevisionMap(tx: AccessDb, projectId: bigint, unresolvedCodes: readonly string[]) {
-  const map = new Map<string, { sourceKind: ProjectMaterialSourceKind; objectCode: string; revision: number }>();
-  if (!unresolvedCodes.length) return { map, truncated: false };
-  const uniqueCodes = [...new Set(unresolvedCodes)];
-  const truncated = uniqueCodes.length > MAX_HISTORICAL_REVISIONS;
-  const codes = uniqueCodes.slice(0, MAX_HISTORICAL_REVISIONS);
+type MaterialCode = { code: string; sourceKind: ProjectMaterialSourceKind; objectCode: string; revision: number | null };
 
-  const pRows = await tx.select({ revCode: projectDocRevs.code, objectCode: projectDocs.code, revision: projectDocRevs.revision })
-    .from(projectDocRevs).innerJoin(projectDocs, eq(projectDocs.id, projectDocRevs.document_id))
-    .where(and(eq(projectDocs.project_id, projectId), eq(projectDocs.status, 'active'), inArray(projectDocRevs.code, codes)));
-  for (const row of pRows) map.set(row.revCode, { sourceKind: 'project', objectCode: row.objectCode, revision: row.revision });
+// A bare code can name an object or an immutable revision. Include inactive and historical matches
+// in ambiguity checks, but only nodes in the authorized window may become targets.
+async function materialCodeMatches(tx: AccessDb, projectId: bigint, codes: Set<string>) {
+  const matches = new Map<string, MaterialCode | null>();
+  if (!codes.size) return matches;
+  const values = sql.param([...codes]);
+  const queries = ProjectMaterialSourceKind.options.map(kind => {
+    const { document, table: revision } = materialBodies[kind];
+    return sql`select ${document.code} as code, ${kind}::text as "sourceKind", ${document.code} as "objectCode", null::integer as revision
+      from ${document} where ${document.project_id} = ${projectId} and ${document.code} = any(${values}::text[])
+      union all
+      select ${revision.code}, ${kind}::text, ${document.code}, ${revision.revision}
+      from ${document} join ${revision} on ${revision.document_id} = ${document.id}
+      where ${document.project_id} = ${projectId} and ${revision.code} = any(${values}::text[])`;
+  });
+  const { rows } = await tx.execute<MaterialCode>(sql.join(queries, sql` union all `));
+  for (const row of rows) matches.set(row.code, matches.has(row.code) ? null : row);
+  return matches;
+}
 
-  const rRows = await tx.select({ revCode: reqDocRevs.code, objectCode: reqDocs.code, revision: reqDocRevs.revision })
-    .from(reqDocRevs).innerJoin(reqDocs, eq(reqDocs.id, reqDocRevs.document_id))
-    .where(and(eq(reqDocs.project_id, projectId), eq(reqDocs.state, 'active'), inArray(reqDocRevs.code, codes)));
-  for (const row of rRows) map.set(row.revCode, { sourceKind: 'requirement', objectCode: row.objectCode, revision: row.revision });
-
-  const aRows = await tx.select({ revCode: archDocRevs.code, objectCode: archDocs.code, revision: archDocRevs.revision })
-    .from(archDocRevs).innerJoin(archDocs, eq(archDocs.id, archDocRevs.document_id))
-    .where(and(eq(archDocs.project_id, projectId), inArray(archDocRevs.code, codes)));
-  for (const row of aRows) map.set(row.revCode, { sourceKind: 'architecture', objectCode: row.objectCode, revision: row.revision });
-
-  const tRows = await tx.select({ revCode: testAssetRevs.code, objectCode: testAssets.code, revision: testAssetRevs.revision })
-    .from(testAssetRevs).innerJoin(testAssets, eq(testAssets.id, testAssetRevs.document_id))
-    .where(and(eq(testAssets.project_id, projectId), inArray(testAssetRevs.code, codes)));
-  for (const row of tRows) map.set(row.revCode, { sourceKind: 'testing', objectCode: row.objectCode, revision: row.revision });
-
-  return { map, truncated };
+function isCurrentCode(node: ProjectWikiNode, match: MaterialCode | null | undefined) {
+  if (match === undefined) return !node.sourceKind;
+  return match !== null && node.sourceKind === match.sourceKind && node.code === match.objectCode &&
+    (match.revision === null || node.revision === match.revision);
 }
 
 function edgeReferenceDetail(edge: ProjectWikiEdge): ProjectWikiEdgeReference | null {
@@ -405,7 +432,7 @@ async function buildProjectGraph(
   tx: Tx,
   actor: Actor,
   capability: 'read' | 'write' = 'read',
-  options: { respectExperienceRecallPolicy?: boolean; excludeSyntheticClusters?: boolean } = {},
+  options: { respectExperienceRecallPolicy?: boolean; excludeSyntheticClusters?: boolean; sourceCitation?: string } = {},
 ) {
   const { project, principal, canWrite } = await authorize(tx, actor, capability);
   const rootKey = `root:project:${project.code}`;
@@ -523,13 +550,13 @@ async function buildProjectGraph(
   }
 
   // L2 four project material kinds
-  const { items: materials, truncated: materialsTruncated } = await loadActiveMaterials(tx, project.id);
+  const { materials, materialsTruncated, extractedByRev, extractionTruncated } = await loadGraphMaterials(tx, project.id, project.status === 'active');
   const archFolderKey = systemFolderCode.get('architecture') ? `folder:${systemFolderCode.get('architecture')}` : rootKey;
   const testFolderKey = systemFolderCode.get('testing') ? `folder:${systemFolderCode.get('testing')}` : rootKey;
 
-  const materialByCode = new Map<string, ProjectWikiNode>();
+  const currentCodes = new Set<string>();
   const materialByKindCode = new Map<string, ProjectWikiNode>();
-  const nodeByCitation = new Map<string, ProjectWikiNode>();
+  const decisionByCode = new Map<string, ProjectWikiNode>();
   const materialByTitle = new Map<string, ProjectWikiNode | 'ambiguous'>();
   const reqDocNodeById = new Map<bigint, ProjectWikiNode>();
 
@@ -567,9 +594,9 @@ async function buildProjectGraph(
     });
     addEdge({ id: `h:${parentKey}->${key}`, source: parentKey, target: key, origin: 'hierarchy', relationType: 'contains' });
 
-    materialByCode.set(item.objectCode, node);
+    currentCodes.add(item.objectCode);
+    currentCodes.add(item.revisionCode);
     materialByKindCode.set(`${item.sourceKind}:${item.objectCode}`, node);
-    nodeByCitation.set(item.revisionCode, node);
     if (item.sourceKind === 'requirement') reqDocNodeById.set(item.documentId, node);
 
     const normTitle = normalizeTitle(item.title);
@@ -578,51 +605,9 @@ async function buildProjectGraph(
     }
   }
 
-  // L2 shared memory decisions / discussions (verified through authoritative readSources)
-  const decisionCandidates = await tx.select({
-    source: sql<string>`coalesce(${topicEntries.code}, ${fragments.code})`,
-    fragmentId: fragments.id,
-    adoptedFromId: fragments.adopted_from_id,
-    topicId: receipts.topic_id,
-  }).from(fragments)
-    .innerJoin(receipts, eq(receipts.id, fragments.receipt_id))
-    .leftJoin(topicEntries, eq(topicEntries.id, fragments.entry_id))
-    .where(and(
-      eq(receipts.project_id, project.id),
-      ne(fragments.state, 'preference'),
-      isNull(fragments.withdrawn_at),
-      sql`not exists(select 1 from memory_fragments next where next.supersedes_id = ${fragments.id})`,
-    ))
-    .orderBy(desc(fragments.id)).limit(MAX_SHARED_DECISIONS + 1);
-
-  const decisionsTruncated = decisionCandidates.length > MAX_SHARED_DECISIONS;
-  const candidateSlice = decisionCandidates.slice(0, MAX_SHARED_DECISIONS);
-  const candidateMeta = new Map(candidateSlice.map(row => [row.source, row]));
+  const { items: readableDecisions, truncated: decisionsTruncated } = await readCurrentSharedMemory(tx, project.id);
   const fragmentIdToDecisionKey = new Map<bigint, string>();
   const decisionTopicLinks: Array<{ decisionKey: string; state: 'discussed' | 'confirmed'; topicId: bigint }> = [];
-  const nestedDb = tx as unknown as Db;
-  const sourceReader = createMemorySliceUseCases(nestedDb);
-  const readableDecisions: Array<{
-    source: string; state: 'discussed' | 'confirmed'; text: string;
-    topicCode?: string; requirementCode?: string; sourceRevision?: number;
-  }> = [];
-
-  for (let offset = 0; offset < candidateSlice.length; offset += 40) {
-    const batch = candidateSlice.slice(offset, offset + 40).map(row => row.source);
-    if (!batch.length) continue;
-    for (const row of await sourceReader.readSources({ ...actor, scope: 'project', currentOnly: true, sources: batch })) {
-      if (row.scope === 'project' && (row.state === 'discussed' || row.state === 'confirmed')) {
-        readableDecisions.push({
-          source: row.source,
-          state: row.state,
-          text: row.text,
-          ...('topicCode' in row && row.topicCode ? { topicCode: row.topicCode } : {}),
-          ...('requirementCode' in row && row.requirementCode ? { requirementCode: row.requirementCode } : {}),
-          ...('sourceRevision' in row && row.sourceRevision !== null ? { sourceRevision: row.sourceRevision } : {}),
-        });
-      }
-    }
-  }
 
   if (readableDecisions.length) {
     const clusterKey = options.excludeSyntheticClusters ? rootKey : 'cluster:decisions';
@@ -634,7 +619,7 @@ async function buildProjectGraph(
       addEdge({ id: `h:${rootKey}->${clusterKey}`, source: rootKey, target: clusterKey, origin: 'hierarchy', relationType: 'contains' });
     }
 
-    for (const item of readableDecisions) {
+    for (const { data: item, fragmentId, topicId } of readableDecisions) {
       const key = `decision:${item.source}`;
       const labelPrefix = item.state === 'confirmed' ? '已确认方案' : '讨论记录';
       const node = addNode({
@@ -650,18 +635,16 @@ async function buildProjectGraph(
         ...(item.requirementCode ? { requirementCode: item.requirementCode } : {}),
         ...(item.sourceRevision !== undefined ? { revision: item.sourceRevision } : {}),
       });
-      nodeByCitation.set(item.source, node);
+      decisionByCode.set(item.source, node);
+      currentCodes.add(item.source);
       addEdge({ id: `h:${clusterKey}->${key}`, source: clusterKey, target: key, origin: 'hierarchy', relationType: 'contains' });
 
-      const meta = candidateMeta.get(item.source);
-      if (meta) {
-        fragmentIdToDecisionKey.set(meta.fragmentId, key);
-        if (meta.topicId !== null) decisionTopicLinks.push({ decisionKey: key, state: item.state, topicId: meta.topicId });
-      }
+      fragmentIdToDecisionKey.set(fragmentId, key);
+      if (topicId !== null) decisionTopicLinks.push({ decisionKey: key, state: item.state, topicId });
     }
 
     // Adopted-from links between confirmed & discussed fragments
-    for (const row of candidateSlice) {
+    for (const row of readableDecisions) {
       if (!row.adoptedFromId) continue;
       const confirmedKey = fragmentIdToDecisionKey.get(row.fragmentId);
       const sourceKey = fragmentIdToDecisionKey.get(row.adoptedFromId);
@@ -693,28 +676,47 @@ async function buildProjectGraph(
     }
   }
 
-  // L2 project-scoped troubleshooting experiences (live evidence & state verified via createMemoryExperienceUseCases)
   // Agent graph queries honor the project's experience_recall_enabled pause toggle before edge/neighbor computation.
   const includeExperiences = !options.respectExperienceRecallPolicy || project.experienceRecallEnabled;
-  const experienceReader = createMemoryExperienceUseCases(nestedDb);
-  const rawExps = includeExperiences
-    ? await experienceReader.list({ ...actor, scope: 'project' })
-    : [];
+  const rawExps = includeExperiences ? await projectGraphExperiences(tx, { principalCode: principal.code, projectCode: project.code }) : [];
   const experiencesTruncated = rawExps.length >= MAX_EXPERIENCES_LIST_LIMIT;
-  // Prune withdrawn experiences and any experience without live readable supporting evidence (authoritative source-reverification rule).
-  const activeExps: typeof rawExps = [];
-  for (const exp of rawExps) {
-    if (exp.state === 'withdrawn' || !exp.recommendation || exp.evidence.length === 0) continue;
-    if (!exp.canManage || exp.evidence.some(ev => ev.outcome === 'support' && !ev.requiresReview)) {
-      activeExps.push(exp);
-      continue;
-    }
-    if (exp.evidence.some(ev => ev.outcome === 'context' && !ev.requiresReview)) {
-      const verified = await experienceReader.read({ ...actor, scope: 'project', experience: exp.experience });
-      if (verified && verified.state !== 'withdrawn' && Boolean(verified.recommendation)) {
-        activeExps.push(verified);
+  const activeExps = rawExps.filter(exp => exp.state !== 'withdrawn' && exp.recommendation && exp.evidence.length);
+  const verifiedDigests = await projectDigestMemoryEvidence(tx, project.id);
+
+  // Batch only bare references. Typed paths and titles need no cross-table lookup.
+  const bareCodes = new Set<string>();
+  const historicalCodes = new Set<string>();
+  // Digests and experiences are not Markdown material targets, but a colliding code is still ambiguous.
+  const otherSources = new Set(verifiedDigests.map(row => row.data.source));
+  let historicalTruncated = false;
+  if (options.sourceCitation) bareCodes.add(options.sourceCitation);
+  for (const exp of activeExps) {
+    otherSources.add(exp.experience);
+    otherSources.add(exp.source);
+    for (const item of exp.evidence) if (item.kind === 'memory') bareCodes.add(item.source);
+  }
+  for (const digest of verifiedDigests) for (const code of digest.data.citedSources) bareCodes.add(code);
+  for (const item of materials) {
+    for (const ref of extractedByRev.get(`${item.sourceKind}:${item.revisionCode}`) ?? []) {
+      if (ref.targetKind !== 'code') continue;
+      if (!currentCodes.has(ref.target) && !historicalCodes.has(ref.target)) {
+        if (historicalCodes.size >= MAX_HISTORICAL_REVISIONS) {
+          historicalTruncated = true;
+          continue;
+        }
+        historicalCodes.add(ref.target);
       }
+      bareCodes.add(ref.target);
     }
+  }
+  const codeMatches = await materialCodeMatches(tx, project.id, bareCodes);
+  function bareTarget(code: string, historical = false) {
+    if (otherSources.has(code)) return undefined;
+    const match = codeMatches.get(code), decision = decisionByCode.get(code);
+    if (match === undefined) return decision;
+    if (!match || decision) return undefined;
+    const node = materialByKindCode.get(`${match.sourceKind}:${match.objectCode}`);
+    return node && (historical || isCurrentCode(node, match)) ? node : undefined;
   }
 
   if (activeExps.length) {
@@ -748,9 +750,10 @@ async function buildProjectGraph(
 
       for (const ev of row.evidence) {
         if (ev.kind !== 'memory') continue;
-        const targetNode = nodeByCitation.get(ev.source) ?? materialByCode.get(ev.source);
+        const targetNode = bareTarget(ev.source);
         if (targetNode) {
-          const relationType: ProjectWikiRelationType = ev.outcome === 'contradict' ? 'contradicts' : 'supports';
+          const relationType: ProjectWikiRelationType = ev.outcome === 'context' || ev.requiresReview
+            ? 'references' : ev.outcome === 'contradict' ? 'contradicts' : 'supports';
           addEdge({
             id: `e:ev:${key}->${targetNode.key}:${relationType}`,
             source: key,
@@ -765,7 +768,6 @@ async function buildProjectGraph(
   }
 
   // L2 active evolution digests (re-verified via projectDigestMemoryEvidence so every cited source is currently live)
-  const verifiedDigests = await projectDigestMemoryEvidence(tx, project.id);
   const digestsTruncated = false;
   if (verifiedDigests.length) {
     const clusterKey = options.excludeSyntheticClusters ? rootKey : 'cluster:digests';
@@ -794,7 +796,7 @@ async function buildProjectGraph(
       });
       addEdge({ id: `h:${clusterKey}->${key}`, source: clusterKey, target: key, origin: 'hierarchy', relationType: 'contains' });
       for (const cited of row.data.citedSources) {
-        const targetNode = nodeByCitation.get(cited) ?? materialByCode.get(cited);
+        const targetNode = bareTarget(cited);
         if (targetNode) {
           addEdge({ id: `e:digest:${key}->${targetNode.key}`, source: key, target: targetNode.key, origin: 'extracted', relationType: 'summarizes' });
         }
@@ -803,18 +805,6 @@ async function buildProjectGraph(
   }
 
   // Resolve extracted markdown Wiki links & citations (cached per immutable revision)
-  const { byRevision: extractedByRev, truncated: extractionTruncated } = await loadExtractionsForMaterials(tx, project.id, materials, project.status === 'active');
-  const unresolvedRevCodes: string[] = [];
-  for (const item of materials) {
-    const refs = extractedByRev.get(`${item.sourceKind}:${item.revisionCode}`) ?? [];
-    for (const ref of refs) {
-      if (ref.targetKind === 'code' && !nodeByCitation.has(ref.target) && !materialByCode.has(ref.target)) {
-        unresolvedRevCodes.push(ref.target);
-      }
-    }
-  }
-  const { map: historicalMap, truncated: historicalTruncated } = await resolveHistoricalRevisionMap(tx, project.id, unresolvedRevCodes);
-
   for (const item of materials) {
     const sourceKey = `material:${item.sourceKind}:${item.objectCode}`;
     const refs = extractedByRev.get(`${item.sourceKind}:${item.revisionCode}`) ?? [];
@@ -829,14 +819,9 @@ async function buildProjectGraph(
           targetNode = materialByKindCode.get(`${ref.materialSourceKind}:${ref.target}`);
         }
       } else if (ref.targetKind === 'code') {
-        targetNode = nodeByCitation.get(ref.target) ?? materialByCode.get(ref.target);
-        if (!targetNode) {
-          const hist = historicalMap.get(ref.target);
-          if (hist) {
-            targetNode = materialByKindCode.get(`${hist.sourceKind}:${hist.objectCode}`);
-            historicalRevision = hist.revision;
-          }
-        }
+        const historical = historicalCodes.has(ref.target);
+        targetNode = bareTarget(ref.target, historical);
+        if (targetNode && historical) historicalRevision = codeMatches.get(ref.target)?.revision ?? undefined;
       } else if (ref.targetKind === 'title') {
         const matched = materialByTitle.get(normalizeTitle(ref.target));
         if (matched && matched !== 'ambiguous') targetNode = matched;
@@ -927,7 +912,7 @@ async function buildProjectGraph(
     observedAt: new Date().toISOString(),
   };
 
-  return { view, project, principal, nodeMap };
+  return { view, project, principal, nodeMap, codeMatches };
 }
 
 function formatLinkView(
@@ -965,7 +950,7 @@ export function createProjectWikiGraphUseCases(db: Db) {
     return db.transaction(async tx => (await buildProjectGraph(tx, actor, 'read')).view);
   }
 
-  async function queryProjectGraph(cmd: Actor & ProjectWikiGraphQueryInput): Promise<ProjectWikiGraphQueryView> {
+  async function queryProjectGraph(cmd: Actor & ProjectWikiGraphQueryInput, { excludeClues = false } = {}): Promise<ProjectWikiGraphQueryView> {
     const parsed = ProjectWikiGraphQueryInput.safeParse({
       path: cmd.path,
       sourceCitation: cmd.sourceCitation,
@@ -981,16 +966,17 @@ export function createProjectWikiGraphUseCases(db: Db) {
     const input = parsed.data;
 
     return db.transaction(async tx => {
-      const { view, nodeMap } = await buildProjectGraph(
+      const { view, nodeMap, codeMatches } = await buildProjectGraph(
         tx,
         { principalCode: cmd.principalCode, projectCode: cmd.projectCode },
         'read',
-        { respectExperienceRecallPolicy: true, excludeSyntheticClusters: true },
+        { respectExperienceRecallPolicy: true, excludeSyntheticClusters: true, sourceCitation: input.sourceCitation },
       );
 
       // Locate seed nodes strictly inside the ACL-filtered visible set.
       // When includeHierarchy=false (default), keep folder/module/root structure nodes out of both seeds and neighbors.
-      const allowNode = (node: ProjectWikiNode) => input.includeHierarchy || !isStructureNode(node);
+      const allowNode = (node: ProjectWikiNode) => (input.includeHierarchy || !isStructureNode(node)) &&
+        (!excludeClues || node.state !== 'clue');
       let seeds: ProjectWikiNode[] = [];
       if (input.nodeKey) {
         const hit = nodeMap.get(input.nodeKey);
@@ -999,8 +985,8 @@ export function createProjectWikiGraphUseCases(db: Db) {
         const hit = view.nodes.find(node => node.path === input.path && allowNode(node));
         if (hit) seeds = [hit];
       } else if (input.sourceCitation) {
-        const hit = view.nodes.find(node => (node.sourceCitation === input.sourceCitation || node.code === input.sourceCitation) && allowNode(node));
-        if (hit) seeds = [hit];
+        const hits = view.nodes.filter(node => (node.sourceCitation === input.sourceCitation || node.code === input.sourceCitation) && allowNode(node));
+        if (hits.length === 1 && hits[0] && isCurrentCode(hits[0], codeMatches.get(input.sourceCitation))) seeds = hits;
       } else if (input.query) {
         const needle = input.query.toLowerCase();
         seeds = view.nodes
@@ -1274,7 +1260,7 @@ export function createProjectWikiGraphUseCases(db: Db) {
           eq(users.status, 'active'),
           eq(users.pending_deletion, false),
           isNull(users.deleted_at),
-        )).limit(1).for('share');
+        )).limit(1);
       if (!principal) throw new DomainError('memory_forbidden', '当前账号无权读取个人记忆图谱');
 
       const visibleIds = new Set(await visibleProjectIds(tx, principal.id));
@@ -1339,20 +1325,11 @@ export function createProjectWikiGraphUseCases(db: Db) {
 
       // Load active personal troubleshooting experiences (scope='personal', owner=principal, not withdrawn)
       const pExpRows = await tx.select({
-        experienceId: experiences.id,
-        experienceCode: experiences.code,
-        projectId: projects.id,
+        root: experiences,
+        revision: expRevs,
         projectCode: projects.code,
         projectName: projects.name,
         projectStatus: projects.status,
-        revisionId: expRevs.id,
-        revision: expRevs.revision,
-        revisionCode: expRevs.code,
-        state: expRevs.state,
-        conditions: expRevs.conditions,
-        recommendation: expRevs.recommendation,
-        observation: expRevs.observation,
-        createdAt: expRevs.created_at,
       }).from(experiences)
         .innerJoin(projects, eq(projects.id, experiences.project_id))
         .innerJoin(expRevs, and(
@@ -1363,93 +1340,26 @@ export function createProjectWikiGraphUseCases(db: Db) {
         .orderBy(desc(experiences.id)).limit(MAX_PERSONAL_ITEMS + 1);
 
       const expTruncated = pExpRows.length > MAX_PERSONAL_ITEMS;
-      const activePersonalExps = pExpRows.slice(0, MAX_PERSONAL_ITEMS);
+      const personalExps = await personalGraphEvidence(tx, principal.code, visibleIds, pExpRows.slice(0, MAX_PERSONAL_ITEMS));
 
-      // Resolve one-way project reference jump targets ONLY for projects where principal still has active read access
-      const pEvRows = activePersonalExps.length
-        ? await tx.select({
-          revisionId: expEvidence.revision_id,
-          kind: expEvidence.kind,
-          source: expEvidence.source,
-          quote: expEvidence.quote,
-          outcome: expEvidence.outcome,
-        }).from(expEvidence).where(inArray(expEvidence.revision_id, activePersonalExps.map(r => r.revisionId)))
-        : [];
-
-      const evByRev = new Map<bigint, typeof pEvRows>();
-      for (const ev of pEvRows) {
-        const list = evByRev.get(ev.revisionId) ?? [];
-        list.push(ev);
-        evByRev.set(ev.revisionId, list);
-      }
-
-      // Cache per-project lookup maps for readable projects referenced by personal experiences
-      // Re-verify shared memory citations through authoritative readSources(currentOnly: true).
-      const projectTargetLookup = new Map<bigint, Map<string, { nodeKey: string; title: string; path?: string; sourceKind?: ProjectMaterialSourceKind }>>();
-      const readableProjectCodeById = new Map<bigint, string>();
-      const memorySourcesByProject = new Map<bigint, Set<string>>();
-      for (const exp of activePersonalExps) {
-        if (!visibleIds.has(exp.projectId) || exp.projectStatus !== 'active') continue;
-        readableProjectCodeById.set(exp.projectId, exp.projectCode);
-        const set = memorySourcesByProject.get(exp.projectId) ?? new Set<string>();
-        for (const ev of evByRev.get(exp.revisionId) ?? []) {
-          if (ev.kind === 'memory') set.add(ev.source);
-        }
-        memorySourcesByProject.set(exp.projectId, set);
-      }
-      const personalSourceReader = createMemorySliceUseCases(tx as unknown as Db);
-      for (const [pid, pCode] of readableProjectCodeById.entries()) {
-        const { items } = await loadActiveMaterials(tx, pid);
-        const lookup = new Map<string, { nodeKey: string; title: string; path?: string; sourceKind?: ProjectMaterialSourceKind }>();
-        for (const m of items) {
-          const entry = { nodeKey: `material:${m.sourceKind}:${m.objectCode}`, title: m.title, path: `${m.sourceKind}/${m.objectCode}.md`, sourceKind: m.sourceKind };
-          lookup.set(m.revisionCode, entry);
-          lookup.set(m.objectCode, entry);
-        }
-        const unresolved = [...(memorySourcesByProject.get(pid) ?? [])].filter(src => !lookup.has(src));
-        for (let offset = 0; offset < unresolved.length; offset += 40) {
-          const batch = unresolved.slice(offset, offset + 40);
-          if (!batch.length) continue;
-          const rows = await personalSourceReader.readSources({
-            principalCode: principal.code,
-            projectCode: pCode,
-            scope: 'project',
-            currentOnly: true,
-            sources: batch,
-          });
-          for (const row of rows) {
-            if (row.scope === 'project' && (row.state === 'discussed' || row.state === 'confirmed')) {
-              lookup.set(row.source, {
-                nodeKey: `decision:${row.source}`,
-                title: `${row.state === 'confirmed' ? '已确认方案' : '讨论记录'} · ${plainText(row.text, 64)}`,
-              });
-            }
-          }
-        }
-        projectTargetLookup.set(pid, lookup);
-      }
-
-      const projectGroups = new Map<string, { projectCode: string; projectName: string; key: string }>();
-      const safeProjectDisplayName = (projectId: bigint, liveName: string) => visibleIds.has(projectId) ? liveName : '历史项目';
-      const ensureProjectGroup = (projectId: bigint, projectCode: string, liveProjectName: string) => {
+      const projectGroups = new Map<string, string>();
+      const ensureProjectGroup = (projectCode: string, display: ReturnType<typeof personalProjectDisplay>) => {
         const existing = projectGroups.get(projectCode);
-        if (existing) return existing.key;
-        const canSeeProject = visibleIds.has(projectId);
-        const displayName = canSeeProject ? liveProjectName : '历史项目';
+        if (existing) return existing;
         const key = `personal-group:project:${projectCode}`;
-        projectGroups.set(projectCode, { projectCode, projectName: displayName, key });
+        projectGroups.set(projectCode, key);
         addNode({
           key,
           kind: 'personal_group_project',
           code: projectCode,
-          title: displayName,
-          summary: canSeeProject
-            ? `项目「${displayName}」下的个人偏好与个人排障经验`
+          title: display.projectName,
+          summary: !display.historicalProject
+            ? `项目「${display.projectName}」下的个人偏好与个人排障经验`
             : '当前无访问权限的历史项目个人记忆分组（仅保留本人记录，不展示项目实时元数据）',
           parentKey: rootKey,
           state: 'structure',
           projectCode,
-          projectName: displayName,
+          ...display,
         });
         addEdge(rootKey, key);
         return key;
@@ -1485,7 +1395,7 @@ export function createProjectWikiGraphUseCases(db: Db) {
             state: 'active',
             applicability: 'account',
             projectCode: pref.projectCode,
-            projectName: safeProjectDisplayName(pref.projectId, pref.projectName),
+            ...personalProjectDisplay(visibleIds, pref.projectId, pref.projectName),
             revision: pref.revision,
             sourceCitation: pref.code,
             reviewNeeded: isMemoryReviewNeeded(pref.lastVerifiedAt),
@@ -1496,8 +1406,8 @@ export function createProjectWikiGraphUseCases(db: Db) {
       }
 
       for (const pref of projectPrefs) {
-        const displayName = safeProjectDisplayName(pref.projectId, pref.projectName);
-        const groupKey = ensureProjectGroup(pref.projectId, pref.projectCode, pref.projectName);
+        const display = personalProjectDisplay(visibleIds, pref.projectId, pref.projectName);
+        const groupKey = ensureProjectGroup(pref.projectCode, display);
         const stableCode = pref.rootId ? (rootCodeById.get(pref.rootId) ?? pref.code) : pref.code;
         const key = `personal_preference:${stableCode}`;
         addNode({
@@ -1510,7 +1420,7 @@ export function createProjectWikiGraphUseCases(db: Db) {
           state: 'active',
           applicability: 'project',
           projectCode: pref.projectCode,
-          projectName: displayName,
+          ...display,
           revision: pref.revision,
           sourceCitation: pref.code,
           reviewNeeded: isMemoryReviewNeeded(pref.lastVerifiedAt),
@@ -1519,98 +1429,35 @@ export function createProjectWikiGraphUseCases(db: Db) {
         addEdge(groupKey, key);
       }
 
-      const personalExpReader = createMemoryExperienceUseCases(tx as unknown as Db);
-      for (const exp of activePersonalExps) {
-        const displayName = safeProjectDisplayName(exp.projectId, exp.projectName);
-        const groupKey = ensureProjectGroup(exp.projectId, exp.projectCode, exp.projectName);
-        const key = `personal_experience:${exp.experienceCode}`;
-        const canReadProject = visibleIds.has(exp.projectId) && exp.projectStatus === 'active';
-        const lookup = projectTargetLookup.get(exp.projectId);
-        const refs: PersonalExperienceProjectRef[] = [];
+      for (const { root, revision, projectCode, projectName, state, observation, evidence } of personalExps) {
+        const display = personalProjectDisplay(visibleIds, root.project_id, projectName);
+        const groupKey = ensureProjectGroup(projectCode, display);
+        const key = `personal_experience:${root.code}`;
+        const refs = evidence.map(({ target, ...item }): PersonalExperienceProjectRef => {
+          const ref = { ...item, projectCode, ...display, quote: plainText(item.quote, 200), readable: Boolean(target) };
+          if (!target) return ref;
+          if (target.kind === 'test_result') return { ...ref, title: `${target.title} (${target.caseCode})` };
+          if (target.kind === 'decision') return { ...ref, nodeKey: `decision:${item.source}`,
+            title: `${target.state === 'confirmed' ? '已确认方案' : '讨论记录'} · ${plainText(target.text, 64)}` };
+          return { ...ref, nodeKey: `material:${target.sourceKind}:${target.objectCode}`,
+            title: target.title, path: `${target.sourceKind}/${target.objectCode}.md`, sourceKind: target.sourceKind };
+        });
 
-        for (const ev of evByRev.get(exp.revisionId) ?? []) {
-          if (!canReadProject) {
-            refs.push({
-              projectCode: exp.projectCode,
-              projectName: displayName,
-              source: ev.source,
-              kind: ev.kind,
-              outcome: ev.outcome,
-              quote: '',
-              readable: false,
-            });
-            continue;
-          }
-          if (ev.kind === 'memory') {
-            const target = lookup?.get(ev.source);
-            refs.push({
-              projectCode: exp.projectCode,
-              projectName: displayName,
-              source: ev.source,
-              kind: 'memory',
-              outcome: ev.outcome,
-              quote: target ? plainText(ev.quote, 200) : '',
-              readable: Boolean(target),
-              ...(target ? {
-                nodeKey: target.nodeKey,
-                title: target.title,
-                ...(target.path ? { path: target.path } : {}),
-                ...(target.sourceKind ? { sourceKind: target.sourceKind } : {}),
-              } : {}),
-            });
-          } else {
-            const [res] = await tx.select({ title: testExecutions.title, caseCode: testExecutionResults.case_code })
-              .from(testExecutionResults)
-              .innerJoin(testExecutions, eq(testExecutions.id, testExecutionResults.execution_id))
-              .innerJoin(testCases, and(
-                eq(testCases.project_id, exp.projectId),
-                eq(testCases.code, testExecutionResults.case_code),
-                eq(testCases.current_revision, testExecutionResults.case_revision),
-              ))
-              .where(and(eq(testExecutions.project_id, exp.projectId), eq(testExecutionResults.code, ev.source)))
-              .limit(1);
-            refs.push({
-              projectCode: exp.projectCode,
-              projectName: displayName,
-              source: ev.source,
-              kind: 'test_result',
-              outcome: ev.outcome,
-              quote: res ? plainText(ev.quote, 200) : '',
-              readable: Boolean(res),
-              ...(res ? { title: `${res.title} (${res.caseCode})` } : {}),
-            });
-          }
-        }
-
-        // Re-evaluate live personal experience state & observation against authoritative evidence rules;
-        // suppress observation whenever the project is revoked/archived or any referenced source is no longer live.
-        const liveExp = canReadProject
-          ? await personalExpReader.read({
-            principalCode: principal.code,
-            projectCode: exp.projectCode,
-            scope: 'personal',
-            experience: exp.experienceCode,
-          }).catch(() => null)
-          : null;
-        const allRefsReadable = canReadProject && refs.every(ref => ref.readable);
-        const safeObservation = liveExp && allRefsReadable ? liveExp.observation : '';
-        const safeState = liveExp && liveExp.state !== 'withdrawn' ? liveExp.state : 'needs_review';
-
-        const cond = exp.conditions;
+        const cond = revision.conditions;
         addNode({
           key,
           kind: 'personal_experience',
-          code: exp.experienceCode,
+          code: root.code,
           title: plainText(`${cond.system} (${cond.version}): ${cond.symptom}`, 256),
-          summary: plainText(`建议：${exp.recommendation}${safeObservation ? ` 观察：${safeObservation}` : ''}`, 600),
+          summary: plainText(`建议：${revision.recommendation}${observation ? ` 观察：${observation}` : ''}`, 600),
           parentKey: groupKey,
-          state: safeState,
+          state: state === 'withdrawn' ? 'needs_review' : state,
           applicability: 'project',
-          projectCode: exp.projectCode,
-          projectName: displayName,
-          revision: exp.revision,
-          sourceCitation: exp.revisionCode,
-          updatedAt: exp.createdAt.toISOString(),
+          projectCode,
+          ...display,
+          revision: revision.revision,
+          sourceCitation: revision.code,
+          updatedAt: revision.created_at.toISOString(),
           ...(refs.length ? { projectRefs: refs } : {}),
         });
         addEdge(groupKey, key);
@@ -1623,13 +1470,13 @@ export function createProjectWikiGraphUseCases(db: Db) {
         counts: {
           globalPreferences: globalPrefs.length,
           projectPreferences: projectPrefs.length,
-          personalExperiences: activePersonalExps.length,
+          personalExperiences: personalExps.length,
           projects: projectGroups.size,
         },
         truncated: prefTruncated || expTruncated,
         observedAt: new Date().toISOString(),
       };
-    });
+    }, memoryReadSnapshot);
   }
 
   async function readNodeSource(cmd: Actor & ProjectWikiNodeSourceInput): Promise<ProjectWikiNodeSourceView> {
@@ -1637,24 +1484,44 @@ export function createProjectWikiGraphUseCases(db: Db) {
     if (!parsed.success) throw new DomainError('wiki_graph_invalid', parsed.error.issues[0]?.message ?? '节点标识无效');
 
     return db.transaction(async tx => {
-      const { project, nodeMap } = await buildProjectGraph(tx, { principalCode: cmd.principalCode, projectCode: cmd.projectCode }, 'read');
-      const node = nodeMap.get(parsed.data.nodeKey);
-      if (!node || isStructureNode(node)) {
-        throw new DomainError('wiki_link_endpoint_unavailable', '目标节点在当前项目中不可读取或已失效');
-      }
-      const nestedDb = tx as unknown as Db;
-      const observedAt = new Date().toISOString();
-
+      const { nodeKey } = parsed.data;
+      const unavailable = () => new DomainError('wiki_link_endpoint_unavailable', '目标节点在当前项目中不可读取或已失效');
       const boundText = (raw: string) => {
         const truncated = raw.length > MAX_READBACK_CHARS;
         const body = truncated ? raw.slice(0, MAX_READBACK_CHARS).replace(/[\uD800-\uDBFF]$/u, '') : raw;
         return { body, truncated };
       };
 
+      if (nodeKey.startsWith('material:')) {
+        const { project } = await authorize(tx, cmd, 'read');
+        const [, kind, objectCode, extra] = nodeKey.split(':');
+        const source = ProjectMaterialSourceKind.safeParse(kind);
+        if (!source.success || !objectCode || extra !== undefined || !PublicCodeSchema.safeParse(objectCode).success) throw unavailable();
+        // Filter outside the ordered window. Filtering first would also expose the 501st document.
+        const visible = activeMaterialWindows(tx, project.id, MAX_MATERIALS_PER_KIND)[source.data].as('visible');
+        const { table, text } = materialBodies[source.data];
+        const [row] = await tx.select({
+          title: visible.title, revision: visible.revision, sourceCitation: visible.revisionCode,
+          content: sql<string>`substring(${text} from 1 for ${MAX_READBACK_CHARS + 1})`,
+        }).from(visible).innerJoin(table, eq(table.code, visible.revisionCode))
+          .where(eq(visible.objectCode, objectCode)).limit(1);
+        if (!row) throw unavailable();
+        return {
+          nodeKey, kind: materialNodeKind(source.data), state: 'documented' as const, title: plainText(row.title, 256),
+          revision: row.revision, sourceCitation: row.sourceCitation, ...boundText(row.content), observedAt: new Date().toISOString(),
+        };
+      }
+
+      const { project, principal, nodeMap } = await buildProjectGraph(tx, cmd, 'read');
+      const node = nodeMap.get(nodeKey);
+      if (!node || isStructureNode(node)) throw unavailable();
+      const nestedDb = tx as unknown as Db;
+      const observedAt = new Date().toISOString();
+
       if (node.kind === 'topic_decision' && node.sourceCitation) {
         const rows = await createMemorySliceUseCases(nestedDb).readSources({
-          principalCode: cmd.principalCode,
-          projectCode: cmd.projectCode,
+          principalCode: principal.code,
+          projectCode: project.code,
           scope: 'project',
           currentOnly: true,
           sources: [node.sourceCitation],
@@ -1679,8 +1546,8 @@ export function createProjectWikiGraphUseCases(db: Db) {
 
       if (node.kind === 'project_experience') {
         const hit = await createMemoryExperienceUseCases(nestedDb).read({
-          principalCode: cmd.principalCode,
-          projectCode: cmd.projectCode,
+          principalCode: principal.code,
+          projectCode: project.code,
           scope: 'project',
           experience: node.code,
         });
@@ -1690,7 +1557,7 @@ export function createProjectWikiGraphUseCases(db: Db) {
         const full = [
           `适用条件：${hit.conditions.system} (${hit.conditions.version}) — ${hit.conditions.symptom}`,
           `建议做法：${hit.recommendation}`,
-          ...(hit.observation ? [`实测观察：${hit.observation}`] : []),
+          ...(hit.observation ? [`观察记录：${hit.observation}`] : []),
         ].join('\n\n');
         const { body, truncated } = boundText(full);
         return {
@@ -1701,7 +1568,7 @@ export function createProjectWikiGraphUseCases(db: Db) {
           sourceCitation: hit.source,
           revision: hit.revision,
           body,
-          evidence: hit.evidence.map(ev => ({ kind: ev.kind, source: ev.source, outcome: ev.outcome, quote: ev.quote })),
+          evidence: hit.evidence.map(({ executionCode: _executionCode, ...item }) => item),
           truncated,
           observedAt,
         };
@@ -1725,37 +1592,7 @@ export function createProjectWikiGraphUseCases(db: Db) {
         };
       }
 
-      // Material nodes: read bounded current revision text directly from PG
-      let raw = node.summary;
-      if (node.kind === 'material_project' && node.sourceCitation) {
-        const [row] = await tx.select({ content: sql<string>`substring(${projectDocRevs.content} from 1 for ${MAX_READBACK_CHARS + 1})` })
-          .from(projectDocRevs).where(eq(projectDocRevs.code, node.sourceCitation)).limit(1);
-        if (row) raw = row.content;
-      } else if (node.kind === 'material_requirement' && node.sourceCitation) {
-        const [row] = await tx.select({ content: sql<string>`substring(${reqDocRevs.content} from 1 for ${MAX_READBACK_CHARS + 1})` })
-          .from(reqDocRevs).where(eq(reqDocRevs.code, node.sourceCitation)).limit(1);
-        if (row) raw = row.content;
-      } else if (node.kind === 'material_architecture' && node.sourceCitation) {
-        const [row] = await tx.select({ content: sql<string>`substring(${archDocRevs.notes_markdown} from 1 for ${MAX_READBACK_CHARS + 1})` })
-          .from(archDocRevs).where(eq(archDocRevs.code, node.sourceCitation)).limit(1);
-        if (row) raw = row.content;
-      } else if (node.kind === 'material_testing' && node.sourceCitation) {
-        const [row] = await tx.select({ content: sql<string>`substring(coalesce(${testAssetRevs.content_json}::jsonb ->> 'content', '') from 1 for ${MAX_READBACK_CHARS + 1})` })
-          .from(testAssetRevs).where(eq(testAssetRevs.code, node.sourceCitation)).limit(1);
-        if (row) raw = row.content;
-      }
-      const { body, truncated } = boundText(raw);
-      return {
-        nodeKey: node.key,
-        kind: node.kind,
-        title: node.title,
-        state: node.state,
-        ...(node.sourceCitation ? { sourceCitation: node.sourceCitation } : {}),
-        ...(node.revision !== undefined ? { revision: node.revision } : {}),
-        body,
-        truncated,
-        observedAt,
-      };
+      throw unavailable();
     });
   }
 

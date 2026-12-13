@@ -38,6 +38,68 @@ async function fixture() {
 
 afterEach(async () => { for (const { db, app } of fixtures.splice(0)) { await app.close(); await closeTestDb(db); } });
 
+test('a specific document revision returns one read-only body and leaves the unscoped history response intact', async t => {
+  const { db, app, project, owner, member, outsider, createRequirement, created_at } = await fixture();
+  const { document_code } = await createRequirement();
+  const [document] = await db.select().from(schema.requirementDocuments).where(eq(schema.requirementDocuments.code, document_code));
+  const rows = Array.from({ length: 49 }, (_, index) => {
+    const number = index + 2;
+    return { document_id: document.id, revision: number, summary: 'Summary ' + number,
+      content: '# Release ' + number + '\n\n' + 'Body'.repeat(4096), change_summary: 'Change ' + number,
+      keywords: JSON.stringify(['v' + number]), created_by: number === 7 ? member.id : owner.id, created_at };
+  });
+  await db.insert(schema.requirementDocumentRevisions).values(rows);
+  await db.update(schema.requirementDocuments).set({ current_revision: 50 }).where(eq(schema.requirementDocuments.id, document.id));
+  const read = (query, user = owner) => app.inject({ method: 'GET', headers: user.headers,
+    url: `/requirement-documents/${document_code}?${query}` });
+  const scoped = 'project=' + project.code;
+  const latest = await read(scoped);
+  const pinned = await read(scoped + '&revision=7');
+  const bytes = response => response.rawPayload.byteLength;
+  t.diagnostic(`50 revision HTTP JSON bytes: full=${bytes(latest)}, selected=${bytes(pinned)}`);
+  const head = latest.json().data;
+  assert.equal(head.revisions.length, 50);
+  assert.equal(head.can_edit, true);
+  assert.equal(head.selected_revision, undefined);
+  assert.equal(head.content, rows.at(-1).content);
+  assert.equal(pinned.statusCode, 200);
+  const selected = pinned.json().data;
+  assert.equal(selected.selected_revision, 7);
+  assert.equal(selected.current_revision, 50);
+  assert.equal(selected.can_edit, false);
+  assert.equal(selected.content, rows[5].content);
+  assert.equal(selected.summary, 'Summary 7');
+  assert.deepEqual(selected.keywords, ['v7']);
+  assert.equal(selected.change_summary, 'Change 7');
+  assert.deepEqual(selected.outline, [{ level: 1, title: 'Release 7', anchor: 'release-7' }]);
+  assert.deepEqual(selected.revisions, [head.revisions.find(row => row.revision === 7)]);
+  assert.equal(selected.revisions[0].created_by_user_code, member.code);
+  assert.doesNotMatch(pinned.body, /Release 50|First body/);
+  assert.ok(bytes(pinned) < bytes(latest) / 20);
+  const denied = await read('revision=7', outsider);
+  assert.equal(denied.statusCode, 403);
+  assert.doesNotMatch(denied.body, /Release 7/);
+  for (const [query, expected] of [['project=' + owner.code + '&revision=7', 'requirement_document_not_found'],
+    ['revision=51', 'requirement_document_revision_not_found']]) {
+    const response = await read(query);
+    assert.equal(response.statusCode, 404, response.body);
+    assert.equal(response.json().error.code, expected);
+    assert.doesNotMatch(response.body, /Release|First body/);
+  }
+});
+
+test('document revision query rejects ambiguous, duplicate, non-integer and out-of-range requests', async () => {
+  const { app, owner, createRequirement } = await fixture();
+  const { document_code } = await createRequirement();
+  for (const query of ['revision', 'revision=', 'revision=0', 'revision=01', 'revision=1.0', 'revision=-1', 'revision=1e0',
+    'revision=2147483648', 'revision=1%20', 'revision=1&revision=1', 'revision=2&revision=1', 'revision=1,2']) {
+    const response = await app.inject({ method: 'GET', url: `/requirement-documents/${document_code}?${query}`, headers: owner.headers });
+    assert.equal(response.statusCode, 422, query);
+    assert.equal(response.json().error.code, 'validation_failed');
+    assert.doesNotMatch(response.body, /First body/);
+  }
+});
+
 test('requirement library projections share source identity, current content and immutable revisions after original API edits', async () => {
   const { db, root, project, owner, member, request, createRequirement } = await fixture();
   const created = await createRequirement();
@@ -80,7 +142,11 @@ test('requirement library projections share source identity, current content and
   assert.equal(projection.source_can_edit, true);
   assert.deepEqual(projection.outline, source.outline);
   assert.deepEqual(projection.linked_requirements, source.linked_requirements);
-  assert.deepEqual(projection.revisions.map(({ title, ...revision }) => revision), source.revisions);
+  assert.deepEqual(projection.revisions, source.revisions);
+  assert.deepEqual(source.revisions.map(revision => revision.title), ['Revised sign-in', 'Sign-in requirements']);
+  const original = await request('GET', sourceUrl + '?revision=1');
+  assert.equal(original.revisions[0].title, 'Sign-in requirements');
+  assert.equal(original.content, before.content);
   assert.deepEqual(source.revisions.map(item => item.revision), [2, 1]);
   assert.deepEqual(source.revisions[1], before.revisions[0], 'The original revision must retain its code and full content');
   assert.notEqual(source.revisions[0].revision_code, source.revisions[1].revision_code);
@@ -94,6 +160,37 @@ test('requirement library projections share source identity, current content and
   assert.equal(ordinaryCopies.length, 0, 'A library projection must not create a second project-document body');
   const repeated = await request('GET', `${root}/handoff`);
   assert.equal(repeated.folders.find(item => item.system_role === 'requirements').folder_code, folder.folder_code);
+});
+
+test('older requirement documents do not claim the current title is an unknown historical title', async () => {
+  const { db, request, createRequirement, owner, created_at } = await fixture();
+  const created = await createRequirement();
+  const [document] = await db.select().from(schema.requirementDocuments).where(eq(schema.requirementDocuments.code, created.document_code));
+  await db.insert(schema.requirementDocumentRevisions).values([2, 3].map(revision => ({
+    document_id: document.id, revision, summary: 'Summary', content: 'Body ' + revision, change_summary: 'Update', created_by: owner.id, created_at,
+  })));
+  await db.update(schema.requirementDocuments).set({ title: 'Current name', current_revision: 3 }).where(eq(schema.requirementDocuments.id, document.id));
+  const source = await request('GET', '/requirement-documents/' + created.document_code);
+  assert.deepEqual(source.revisions.map(row => row.title), ['Current name', undefined, 'Sign-in requirements']);
+  const library = await request('GET', '/handoff-documents/' + created.document_code);
+  assert.deepEqual(library.revisions.map(row => [row.title, row.historical_title_unknown]),
+    [['Current name', undefined], ['Current name', true], ['Sign-in requirements', undefined]]);
+});
+
+test('PATCH rejects invalid or stale document bases without writing a new revision or creating a module', async () => {
+  const { app, request, owner, createRequirement } = await fixture();
+  const { document_code } = await createRequirement();
+  const url = '/requirement-documents/' + document_code;
+  const patch = { title: 'Edited', summary: 'Scope', content: 'Edited body', change_summary: 'Rename' };
+  const first = await request('PATCH', url, owner, { ...patch, base_revision: 1 });
+  assert.equal(first.current_revision, 2);
+  for (const base_revision of [null, 0, false, 1.2, -1, '2', 2147483648, 1]) {
+    const response = await app.inject({ method: 'PATCH', url, headers: owner.headers,
+      payload: { ...patch, base_revision, module_key: 'FORBIDDEN' } });
+    assert.equal(response.statusCode, base_revision === 1 ? 409 : 422, response.body);
+    assert.equal(response.json().error.code, base_revision === 1 ? 'requirement_document_revision_conflict' : 'validation_failed');
+  }
+  assert.equal((await request('GET', url)).current_revision, 2);
 });
 
 test('requirement projections preserve original edit permissions and never cross project membership boundaries', async () => {
@@ -190,4 +287,101 @@ test('fixed requirement directory and projected sources reject generic writes wi
   assert.equal(finalLibrary.documents.length, 3);
   assert.equal(finalLibrary.folders.find(item => item.folder_code === folder.folder_code).name, '需求文档');
   assert.equal(finalLibrary.folders.find(item => item.folder_code === ordinaryFolder.folder_code).parent_folder_code, null);
+});
+
+for (const kind of ['project', 'requirement']) {
+  test('HTTP metadata library history reads one body out of 1/50 ' + kind + ' versions', async t => {
+    const { db, app, owner, member, project, root, module, request, created_at } = await fixture();
+    const native = kind === 'project';
+    const body = '# Details\n\n' + 'x'.repeat(64 * 1024);
+    const created = await request('POST', root + (native ? '/handoff/documents' : '/requirement-documents'), owner,
+      { kind: 'doc', module_code: module.code, title: 'Guide', summary: 'Summary', content: body });
+    const tables = native ? [schema.projectDocuments, schema.projectDocumentRevisions]
+      : [schema.requirementDocuments, schema.requirementDocumentRevisions];
+    const [documents, versions] = tables;
+    const [row] = await db.select().from(documents).where(eq(documents.code, created.document_code));
+    const url = '/handoff-documents/' + row.code;
+    const read = async endpoint => {
+      const response = await app.inject({ method: 'GET', url: endpoint, headers: owner.headers });
+      assert.equal(response.statusCode, 200);
+      return { data: response.json().data, bytes: response.rawPayload.length };
+    };
+    const compare = async endpoint => {
+      const full = await read(endpoint);
+      const compact = await read(endpoint + (endpoint.includes('?') ? '&' : '?') + 'history=metadata');
+      t.diagnostic(kind + ' HTTP bytes at ' + full.data.current_revision + ' revisions: ' +
+        JSON.stringify({ full: full.bytes, metadata: compact.bytes }));
+      return { full, compact };
+    };
+    const first = await compare(url);
+    const rows = Array.from({ length: 49 }, (_, i) => ({
+      document_id: row.id, revision: i + 2, title: !native && i === 0 ? null : 'Guide', summary: 'Summary',
+      content: body + i, change_summary: 'Change ' + i, created_at, created_by: member.id,
+    }));
+    await db.insert(versions).values(rows);
+    await db.update(documents).set(native ? { revision: 50, content: rows.at(-1).content, updated_by: member.id } : { current_revision: 50 })
+      .where(eq(documents.id, row.id));
+    const last = await compare(url);
+    assert.ok(last.compact.bytes < first.compact.bytes * 1.5);
+    const responses = [first, last];
+    if (!native) {
+      const direct = '/requirement-documents/' + row.code + '?project=' + project.code;
+      responses.push(await compare(direct));
+      const version = (await read(direct + '&revision=2')).data;
+      assert.deepEqual((await read(direct + '&revision=2&history=metadata')).data, version);
+      assert.equal(version.revisions[0].content, rows[0].content);
+      const wrong = await app.inject({ method: 'GET', headers: owner.headers,
+        url: '/requirement-documents/' + row.code + '?project=' + owner.code + '&history=metadata' });
+      assert.equal(wrong.statusCode, 404);
+    }
+    for (const { full, compact } of responses) {
+      const revisions = full.data.revisions.map(({ content, ...metadata }) => metadata);
+      assert.deepEqual(compact.data, { ...full.data, revisions });
+    }
+    const selected = await read(url + '/revisions/2');
+    assert.deepEqual(selected.data, { ...last.full.data.revisions.at(-2), source_kind: kind, project_code: project.code, document_code: row.code });
+    assert.ok(selected.bytes < first.compact.bytes * 1.1);
+  });
+}
+
+test('library single-version HTTP authenticates before resolving version and never creates folders', async () => {
+  const { app, root, owner, member, outsider, db, createRequirement, request } = await fixture();
+  const doc = await request('POST', root + '/handoff/documents', owner, { title: 'Ordinary', content: 'Private body' });
+  const requirement = await createRequirement();
+  const design = await request('POST', root + '/architecture-documents', owner,
+    { title: 'Architecture', content_kind: 'mermaid', source_content: 'flowchart LR\n A --> B', notes_markdown: 'Original' });
+  const asset = await request('POST', root + '/test-assets', owner, { title: 'Test guide', content: 'Run checks' });
+  await db.delete(schema.projectDocumentFolders);
+  for (const [source, kind] of [[doc, 'project'], [requirement, 'requirement']]) {
+    const url = '/handoff-documents/' + source.document_code;
+    const read = (number, user = member) => app.inject({ method: 'GET',
+      url: url + '/revisions/' + number + '?principal_code=' + owner.code, headers: user?.headers });
+    for (const version of ['0', '1.5', '1e0', '-1', '1x', '9007199254740992']) {
+      const invalid = await read(version);
+      assert.equal(invalid.statusCode, 422, invalid.body);
+      assert.equal(invalid.json().error.code, 'project_document_revision_invalid');
+    }
+    for (const version of [0, 1, 2]) {
+      assert.equal((await read(version, null)).statusCode, 401);
+      assert.equal((await read(version, outsider)).statusCode, 403);
+    }
+    const missing = await read(2);
+    assert.equal(missing.statusCode, 404, missing.body);
+    assert.equal(missing.json().error.code, kind + '_document_revision_not_found');
+    assert.equal((await read(1)).json().data.source_kind, kind);
+    assert.equal((await request('GET', url + '?history=metadata', member)).source_kind, kind);
+  }
+  const path = '/handoff-documents/' + design.document_code;
+  const embedded = await request('GET', path + '?history=metadata', member);
+  assert.deepEqual(embedded.architecture_document, await request('GET', '/architecture-documents/' + design.document_code + '?history=metadata', member));
+  assert.equal(embedded.content, 'Original');
+  assert.ok(!('content' in embedded.revisions[0]));
+  const testing = await request('GET', '/handoff-documents/' + asset.code + '?history=metadata', member);
+  assert.equal(testing.source_kind, 'testing');
+  assert.equal(testing.content, 'Run checks');
+  assert.equal(testing.revisions[0].content, 'Run checks');
+  const unsupported = await app.inject({ method: 'GET', url: path + '/revisions/1', headers: owner.headers });
+  assert.equal(unsupported.statusCode, 404);
+  assert.equal(unsupported.json().error.code, 'project_document_not_found');
+  assert.deepEqual(await db.select().from(schema.projectDocumentFolders), []);
 });

@@ -2,7 +2,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { DomainError } from '@team-synergy/domain';
 
 type Row = Record<string, unknown>;
-type KnownSource = { version: string; state?: string; scope?: string };
+export type MemorySourceScope = 'project' | 'personal';
+type KnownSource = { version: string; state?: string; scope?: MemorySourceScope };
 export type MemoryReadBase = {
   owner: string;
   epoch?: string;
@@ -28,7 +29,7 @@ function describe(row: Row): KnownSource {
   return {
     version: createHash('sha256').update(JSON.stringify(evidence)).digest('hex'),
     ...(typeof row.state === 'string' ? { state: row.state } : {}),
-    ...(typeof row.scope === 'string' ? { scope: row.scope } : {}),
+    ...(row.scope === 'project' || row.scope === 'personal' ? { scope: row.scope } : {}),
   };
 }
 
@@ -50,13 +51,19 @@ export class MemoryContextReceipts {
   }
 
   finish(base: MemoryReadBase, rows: unknown[], verifiedRows: Row[], options: {
-    full: boolean; forceSource?: string; restoreBudget?: { textChars: number; rows: number };
+    full: boolean; scope?: MemorySourceScope; forceSource?: string; restoreBudget?: { textChars: number; rows: number };
   }) {
     const verified = new Map(verifiedRows.map(row => [sourceOf(row), row]));
-    if (verified.has(undefined) || [...verified.keys()].some(source => !base.sources.has(String(source)))) {
+    if (verified.has(undefined) || [...verified].some(([source, row]) => {
+      const known = base.sources.get(String(source));
+      return !known || (options.scope && (options.scope !== row.scope || (known.scope && known.scope !== options.scope)));
+    })) {
       throw new DomainError('memory_invalid_sources', '来源校验返回了不属于当前上下文的记录。');
     }
-    const unavailable = [...base.sources.keys()].filter(source => !verified.has(source));
+    // Legacy checkpoints did not record scope. A miss in one scope does not
+    // establish that an unknown reference has been withdrawn in the other.
+    const unavailable = [...base.sources.keys()].filter(source =>
+      !verified.has(source) && (!options.scope || base.sources.get(source)?.scope === options.scope));
     const current = new Map<string, Row>();
     const unkeyed: unknown[] = [];
     for (const row of rows) {
@@ -117,6 +124,7 @@ export class MemoryContextReceipts {
   }
 
   references(token: string) {
-    return [...(this.receipts.get(token)?.sources ?? [])].map(([source, value]) => ({ source, version: value.version }));
+    return [...(this.receipts.get(token)?.sources ?? [])].map(([source, { version, scope }]) =>
+      ({ source, version, ...(scope ? { scope } : {}) }));
   }
 }

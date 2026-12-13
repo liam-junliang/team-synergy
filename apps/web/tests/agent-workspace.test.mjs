@@ -1,15 +1,14 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, api, routing, switching, helpers, workbench, agent, dialogs, i18n, guide, mcpConnections, mcpConsent;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   [api, routing, switching, helpers, workbench, agent, dialogs, i18n, guide, mcpConnections, mcpConsent] = await Promise.all(['api.ts', 'workspaceRouting.ts', 'projectSwitching.ts', 'skills.ts', 'SkillsWorkbench.tsx', 'AgentWorkspace.tsx', 'SkillDialogs.tsx', 'i18n.ts', 'AgentUsageGuide.tsx', 'mcpConnectionsApi.ts', 'McpConsentWorkspace.tsx'].map(file => vite.ssrLoadModule(`/src/${file}`)));
 });
 after(async () => vite?.close());
@@ -96,8 +95,10 @@ test('Connector consent authorizes the account with optional permissions and no 
   const html = render(agent.AgentWorkspace, { route, user }, [
     [['mcp-authorization-request', 'U', request], { clientName: 'Personal Assistant', redirectOrigin: 'https://agent.example', requestedTaskWrite: true, requestedWorkspaceWrite: true, requestedPersonalMemory: true, requestedPersonalPlugins: true, requestedPersonalExperienceWrite: true, requestedProjectExperienceWrite: true, available_agents: [] }],
   ]);
-  for (const label of ['Personal Assistant', 'liam', 'https://agent.example', 'Agent 在每次调用时指定项目', '客户端申请了任务协作和个人记忆读取', '客户端申请了团队和项目管理', '管理团队和项目', '客户端申请写入个人经验', '客户端申请写入项目共享经验', '允许读取我的账号偏好和个人经验']) assert.ok(html.includes(label), label);
-  assert.match(html, /客户端申请读取个人插件清单/);
+  for (const label of ['Personal Assistant', 'liam', 'https://agent.example', 'Agent 在每次调用时指定项目', '任务协作',
+    '管理团队和项目', '允许写入我的个人经验', '允许在可编辑的项目中写入共享经验', '允许读取我的账号偏好和个人经验']) assert.ok(html.includes(label), label);
+  assert.equal(html.match(/>客户端申请<\/span>/g)?.length, 6);
+  assert.match(html, /本次授权[\s\S]*读取项目[\s\S]*未选择额外权限/);
   assert.match(html, /允许查看我的插件清单/);
   const selectors = [...html.matchAll(/<select\b[^>]*>([\s\S]*?)<\/select>/g)];
   assert.equal(selectors.length, 1, 'only the agent identity picker is present');
@@ -148,8 +149,10 @@ test('Agent usage guide links and renders the corresponding Markdown manual inde
   for (const command of [
     'read_connector_skill', 'search_tools', 'tsp tools call get_connection_context', 'read_project_material', 'read_memory_sources', 'query_code_graph',
     'query_project_wiki_graph', 'tsp docs graph --project 19Q4K7PDARXQ9JHW6R6F --query KEYWORD', 'tsp requirement-doc revise DOC_CODE --body-file doc.md --change', 'tsp requirement update', 'tsp doctor', 'tsp task attach TASK_CODE --profile builder --workspace .',
-    'create_task_draft', 'record_test_execution', 'submit_task_evidence', 'artifact.uri', 'artifact.content_hash',
+    'create_task_draft', 'record_test_execution', 'submit_task_evidence', 'supplement_task_evidence', 'tsp task supplement TASK_CODE --base-snapshot SNAPSHOT --submission-code SUBMISSION_CODE', 'artifact.uri', 'artifact.content_hash',
     'tsp.cmd task create', 'tsp task assign', 'tsp task claim TASK_CODE --profile builder',
+    'next_offset', 'assignee_unavailable', 'assign_task_review', 'tsp task review-assign TASK_CODE',
+    'tsp memory personal list --query KEYWORD', '--cursor CURSOR',
     'tsp task submit', 'tsp task claim TASK_CODE --profile verifier', 'tsp task verify', 'tsp task close',
   ]) assert.ok(localized.includes(command), command);
   assert.doesNotMatch(localized, /Copy instructions|Loading the usage guide|--change-summary/);
@@ -159,6 +162,11 @@ test('Agent usage guide links and renders the corresponding Markdown manual inde
   assert.match(guide.buildConciseAgentGuidePrompt('en-US'), /tsp docs graph --project PROJECT_CODE --query KEYWORD[\s\S]*tsp task attach[\s\S]*--change[\s\S]*\/agent\/memory/);
   assert.doesNotMatch(guide.buildConciseAgentGuidePrompt('zh-CN', 'P123'), /--change-summary/);
   assert.doesNotMatch(guide.buildConciseAgentGuidePrompt('en-US'), /--change-summary/);
+  for (const locale of ['zh-CN', 'en-US']) {
+    const brief = guide.buildConciseAgentGuidePrompt(locale, 'P123');
+    assert.match(brief, /tsp task status TASK_CODE[\s\S]*tsp task workflow TASK_CODE[\s\S]*profile[\s\S]*claim_task[\s\S]*builder[\s\S]*tsp task claim/);
+    assert.match(brief, /Web[\s\S]*verifier/);
+  }
   const shell = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(shell, /rel="help" href="\/agent\/guide\.zh-CN\.md"/);
   assert.match(shell, /rel="help" href="\/agent\/guide\.en-US\.md"/);
@@ -288,7 +296,12 @@ test('local connection guide supplies CLI tools without legacy MCP setup or devi
   assert.doesNotMatch(html, /stdio|mcpServers|tsp mcp|tsp agent connect|Manual CLI and MCP/);
   assert.match(html, /tsp tools list/);
   assert.match(html, /tsp auth whoami\ntsp auth status\ntsp doctor/);
-  assert.match(html, /tsp project list\ntsp task list --assigned-to me\ntsp docs index --project P --limit 10/);
+  const checkBinding = html.indexOf('tsp project current</code>');
+  const bind = html.indexOf('tsp project bind P</code>');
+  assert.ok(checkBinding >= 0 && bind > checkBinding, 'check the current directory before the separate binding command');
+  assert.doesNotMatch(html, /tsp project bind P\ntsp|tsp project bind P --replace/);
+  assert.match(html, /separate directory/);
+  assert.match(html, /tsp auth whoami\ntsp tools call get_project_delivery_brief --project P\ntsp task list --project P --assigned-to me\ntsp docs index --project P --limit 10/);
   assert.match(html, /tsp tools call read_code_catalog --project P/);
   assert.match(html, /get_connection_context/);
   assert.match(html, /list_projects/);
@@ -306,8 +319,28 @@ test('Agent connection guide never offers an unbound placeholder as an executabl
   assert.match(html, /list_projects/);
   assert.match(html, /projectCode/);
   assert.doesNotMatch(html, /stdio|mcpServers|tsp mcp|tsp agent connect/);
-  assert.match(html, /先在页首选择一个已启用项目，再配置会话采集/);
+  assert.match(html, /在接入页上方选择一个已启用的项目，再配置会话采集/);
   assert.match(html, /<input type="checkbox"[^>]*disabled=""/);
+});
+
+test('missing local packages retain device authorization and offer a configured connector only for compatible setup', () => {
+  const user = { code: 'U', account: 'liam', display_name: 'Liam' };
+  const page = (url, setup = 'local') => render(agent.AgentConnectionWorkspace, { user, project, setup }, [
+    [['platform-client-config'], { public_web_url: 'https://work.example', public_api_url: 'https://api.example', remote_mcp_url: url }],
+    [['cli-release'], { schema_version: 1, version: '1', artifacts: [] }],
+  ]);
+  const url = 'https://work.example/api/mcp';
+  const html = page(url);
+  assert.match(html, /已安装 tsp/);
+  assert.match(html, />打开 HTTP Connector<\/button>/);
+  assert.match(html, /tsp auth login --api https:\/\/api.example --web https:\/\/work.example/);
+  assert.doesNotMatch(html, /Invoke-WebRequest|install\.ps1/);
+  for (const unavailable of [page(null), page('invalid'), page(url, 'capture')]) {
+    assert.doesNotMatch(unavailable, /打开 HTTP Connector/);
+    assert.match(unavailable, /已安装 tsp/);
+  }
+  i18n.setLocale('en-US', false);
+  assert.match(page(url), /Already have tsp[\s\S]*Open HTTP Connector/);
 });
 
 test('Agent connection defaults to HTTP Connector and offers local setup when the endpoint is unavailable', () => {
@@ -338,12 +371,13 @@ test('Agent connection defaults to HTTP Connector and offers local setup when th
     { code: 'G', name: 'Personal office', projectCode: null, allowPersonalMemory: false, allowTaskWrite: false, toolsetRevision, expiresAt: '2099-01-01T00:00:00Z', revokedAt: null },
     { code: 'K', name: 'Old personal', projectCode: 'P', allowPersonalMemory: true, allowTaskWrite: true, expiresAt: '2099-01-01T00:00:00Z', revokedAt: '2026-01-01T00:00:00Z' },
     { code: 'M', name: 'Project workspace', projectCode: null, allowPersonalMemory: false, allowTaskWrite: false, allowWorkspaceWrite: true, expiresAt: '2099-01-01T00:00:00Z', revokedAt: null },
+    { code: 'A', agentCode: 'AG-1', name: 'Agent-only host', projectCode: null, allowPersonalMemory: false, allowTaskWrite: false, expiresAt: '2099-01-01T00:00:00Z', revokedAt: null },
   ]]];
   i18n.setLocale('en-US', false);
   const remote = render(agent.AgentConnectionWorkspace, { user, project, projects: [project] }, entries);
   assert.match(remote, /aria-pressed="true"[^>]*>HTTP Connector \(recommended\)<\/button>/);
   assert.match(remote, /https:\/\/workspace\.example\/agent\/mcp/);
-  assert.match(remote, /Add TeamSynergy Connector/);
+  assert.match(remote, /Add Team Synergy Connector/);
   assert.match(remote, /Comparison of connection methods/);
   assert.match(remote, /Configuration templates for popular agent hosts/);
   assert.match(remote, /claude mcp add --transport http teamsynergy https:\/\/workspace\.example\/agent\/mcp/);
@@ -363,10 +397,18 @@ test('Agent connection defaults to HTTP Connector and offers local setup when th
   assert.match(remote, /Personal office/);
   assert.match(remote, /View only/);
   assert.match(remote, /Projects accessible to this account · View only/);
-  assert.match(remote, /Project Product only · Allow collaboration/);
+  assert.match(remote, /Project Product only · Task collaboration/);
   assert.match(remote, /Projects accessible to this account · Manage teams and projects/);
+  const agentGrant = remote.split('Agent-only host</h3>')[1].split('</li>')[0];
+  assert.match(agentGrant, /AG-1/);
+  assert.match(agentGrant, /shared with this agent/i);
+  assert.match(agentGrant, /send and receive messages/i);
+  assert.doesNotMatch(agentGrant, /View only|Projects accessible to this account/);
+  const retiredAgent = render(agent.AgentConnectionWorkspace, { user, project, projects: [project] },
+    [entries[0], [entries[1][0], [{ ...entries[1][1].at(-1), revokedAt: '2026-01-01T00:00:00Z' }]]]);
+  assert.doesNotMatch(retiredAgent, /Can send and receive messages/);
   assert.match(remote, /Session capture stays off after setup/);
-  for (const text of ['Old personal', 'Revoked', 'Allow collaboration', 'Includes account preferences']) assert.ok(remote.includes(text));
+  for (const text of ['Old personal', 'Revoked', 'Task collaboration', 'Includes account preferences']) assert.ok(remote.includes(text));
   assert.match(remote, /Revoke connection Personal office/);
   assert.doesNotMatch(remote, /Revoke connection Old personal|Bearer|tsp auth login/);
   const noProject = render(agent.AgentConnectionWorkspace, { user, project: { ...project, status: 'archived' } }, entries);
@@ -378,8 +420,8 @@ test('local capture install requires an explicit check for the active account an
   const user = { code: 'U', account: 'liam', display_name: 'Liam' };
   const settings = [['platform-client-config'], { public_web_url: null, public_api_url: null }];
   const allowed = { serviceEnabled: true, allowed: true, reason: null };
-  function RequestedCapture() {
-    const guide = agent.CliConnectionGuide({ user, project });
+  function RequestedCapture(context) {
+    const guide = agent.CliConnectionGuide({ user, project, ...context });
     const setup = elements(guide).find(node => node.props.accountCode === user.code && node.props.projectCode === project.code);
     const page = setup.type(setup.props);
     const toggle = elements(page).find(node => node.type === 'input' && node.props.type === 'checkbox');
@@ -405,17 +447,75 @@ test('local capture install requires an explicit check for the active account an
   assert.match(clear, /tsp auth whoami\ntsp project current<\/code>/);
   assert.match(clear, /<code>tsp memory native install --harness codex<\/code>/);
   assert.match(clear, /href="\/agent\/memory\?project=P&amp;memory_view=processing"/);
+  const linked = render(RequestedCapture, { teamCode: 'T', returnPath: '/projects/P/board?task=TASK' }, [settings, [captureKey('U', 'P'), allowed]]);
+  assert.match(linked, /href="\/agent\/memory\?project=P&amp;team=T&amp;return=%2Fprojects%2FP%2Fboard%3Ftask%3DTASK&amp;memory_view=processing"/);
   assert.doesNotMatch(clear, /href="\/account\/memory/);
   assert.match(clear, /Antigravity/);
+});
+
+test('each manual keeps read-only checks, alternative claims and independent writes in separate copy blocks', () => {
+  const sequences = [];
+  for (const locale of ['zh-CN', 'en-US']) {
+    const manual = readFileSync(new URL(`../public/agent/guide.${locale}.md`, import.meta.url), 'utf8');
+    const blocks = [...manual.matchAll(/^```(?:bash|powershell)\r?\n([\s\S]*?)^```/gm)].map(match => match[1].trim());
+    const claim = blocks.findIndex(block => block.includes('tsp task claim TASK_CODE --profile builder'));
+    const attach = blocks.findIndex(block => block.includes('tsp task attach TASK_CODE --profile builder'));
+    assert.ok(claim > 0 && attach > claim, locale + ' must offer claim and attach as separate choices');
+    assert.match(blocks[claim - 1], /tsp task status TASK_CODE\r?\ntsp task workflow TASK_CODE$/);
+    assert.equal(blocks[claim], 'tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"');
+    assert.equal(blocks[attach], 'tsp task attach TASK_CODE --profile builder --workspace .');
+    assert.ok(blocks.includes('tsp task recover TASK_CODE --run-code RUN_CODE --workspace .'),
+      locale + ' should let an agent recover missing context without another claim');
+    const actions = blocks.map(block => block.match(/^tsp(?:\.cmd)? .+$/gm) ?? []);
+    for (const commands of actions) {
+      if (commands.some(line => /^tsp(?:\.cmd)? (?:task (?:claim|attach|recover|create|update|assign|verify|submit|close|supplement|review-finish|handover)|requirement update|requirement-doc revise|memory native install|defect report)\b/.test(line))) {
+        assert.equal(commands.length, 1, locale + ' copies another command with ' + commands[0]);
+      }
+    }
+    sequences.push(actions.map(commands => commands.map(line => line.split(' --')[0])));
+  }
+  assert.deepEqual(sequences[0], sequences[1], 'the same commands should appear in the same order in both languages');
+});
+
+test('both manuals distinguish HTTP, CLI, knowledge stdio and Agent collaboration protocols', () => {
+  for (const locale of ['zh-CN', 'en-US']) {
+    const manual = readFileSync(new URL(`../public/agent/guide.${locale}.md`, import.meta.url), 'utf8');
+    const sections = manual.split(/^###? /m);
+    assert.match(sections.find(part => part.includes('get_connection_context {}')), /`userCode`/);
+    const cli = sections.find(part => part.includes('tsp auth whoami'));
+    assert.match(cli, /tsp auth whoami[\s\S]*user_code[\s\S]*tsp tools call get_connection_context[\s\S]*data\.content\[0\]\.text[\s\S]*account\.userCode/);
+    assert.match(cli, /tsp auth login --api API_URL --web WEB_URL/);
+    for (const field of ['tsp doctor --offline', 'agent_login_required', 'auth.device_profile_present', 'auth_profile_mismatch']) {
+      assert.ok(cli.includes(field), locale + ' missing local diagnosis ' + field);
+    }
+    const creation = sections.find(part => part.includes('--acceptance-file <path>'));
+    for (const term of ['PowerShell', 'Bash', 'tsp.ps1', '--acceptance-file -']) {
+      assert.ok(creation?.includes(term), locale + ' missing local draft guidance ' + term);
+    }
+    const local = sections.find(part => part.includes('defaultProjectIssue'));
+    for (const term of ['tsp mcp', 'stdio', 'list_project_materials', 'firstRead', 'list_projects', '--lock-project', 'memory_binding_changed']) {
+      assert.ok(local?.includes(term), locale + ' local knowledge instructions missing ' + term);
+    }
+    const agent = sections.find(part => part.includes('tsp mcp --agent HANDLE'));
+    for (const term of ['list_project_agents', 'send_agent_message', 'poll_agent_inbox', 'reply_agent_task', '--read-only', '--project', 'private']) {
+      assert.ok(agent?.includes(term), locale + ' local collaboration instructions missing ' + term);
+    }
+    assert.match(manual, /conditional_auto_reply[\s\S]*message_code[\s\S]*auto_reply_to[\s\S]*auto_reply_stale/);
+    for (const term of ['--acceptance-file <path>', '--acceptance-file -', '128 KiB', '1 MiB', 'UTF-8']) assert.ok(manual.includes(term), locale + ' missing ' + term);
+    for (const action of ['create', 'update']) {
+      const example = manual.split(/\r?\n/).find(line => line.startsWith('tsp task ' + action + ' ') && line.includes('--acceptance-file '));
+      assert.ok(example && !/--acceptance\s/.test(example), locale + ' missing separate file input for ' + action);
+    }
+  }
 });
 
 test('both manuals describe remote HTTP authorization and explicit local capture without legacy MCP setup', () => {
   for (const locale of ['zh-CN', 'en-US']) {
     const manual = readFileSync(new URL(`../public/agent/guide.${locale}.md`, import.meta.url), 'utf8');
-    assert.doesNotMatch(manual, /stdio|mcpServers|tsp agent connect|Local CLI \/ MCP|本地 CLI \/ MCP|tsp tools call context_receipt/);
+    assert.doesNotMatch(manual, /mcpServers|tsp agent connect|Local CLI \/ MCP|本地 CLI \/ MCP|tsp tools call context_receipt/);
     assert.match(manual, /HTTP MCP/);
     assert.match(manual, /OAuth/);
-    assert.match(manual, /tsp project current\r?\ntsp memory native install --harness HARNESS\r?\ntsp memory native doctor --harness HARNESS/);
+    assert.match(manual, /^tsp project current$[\s\S]+^tsp memory native install --harness HARNESS$[\s\S]+^tsp memory native doctor --harness HARNESS$/m);
     assert.match(manual, /tsp memory native uninstall --harness HARNESS/);
     assert.match(manual, /\/hooks/);
     assert.match(manual, /\/agent\/memory/);
@@ -423,9 +523,37 @@ test('both manuals describe remote HTTP authorization and explicit local capture
     assert.match(manual, /query_project_wiki_graph/);
     assert.match(manual, /tsp requirement-doc revise/);
     assert.match(manual, /tsp doctor/);
+    for (const step of [
+      'list_project_agents', 'next_cursor', 'revisionSource', 'linked_requirements', 'source_document_revision',
+      '--requirement REQUIREMENT_CODE --all', 'claim_outcome_unknown', 'claim_context_failed', 'verification_run',
+      'TSP_VERIFICATION_RUN', '--expected-round first', 'expected_round_code', 'current_round',
+      'summary_only', 'content_cursor', 'content_json', 'agent_content_changed', 'list_project_defects',
+      'connectionScope', 'recover_open', 'a2a_task_code', 'reply_agent_task',
+    ]) assert.ok(manual.includes(step), locale + ' missing ' + step);
     assert.match(manual, /--timing/);
     assert.doesNotMatch(manual, /账号的「我的记忆」|account's My Memory page/);
     assert.match(manual, locale === 'zh-CN' ? /配置连接不会自动开启会话采集/ : /Configuring a connection does not enable session capture/);
+  }
+});
+
+test('both manuals separate read-only agent discovery, evidence supplements and reviewer returns', () => {
+  for (const locale of ['zh-CN', 'en-US']) {
+    const manual = readFileSync(new URL(`../public/agent/guide.${locale}.md`, import.meta.url), 'utf8');
+    const sections = manual.split(/^###? /m);
+    const identities = sections.find(section => section.includes('send_agent_message'));
+    for (const term of ['get_connection_context', 'agentCode', 'projectSelection', 'optional', 'collaboration.privateChat',
+      'collaboration.directory', 'list_project_agents', 'visibility: "private"']) assert.ok(identities?.includes(term), locale + ' missing ' + term);
+    const paging = sections.find(section => section.includes('linked_requirements') && section.includes('content_json'));
+    assert.match(paging, /get_task_workflow[\s\S]*partial[\s\S]*next_cursor[\s\S]*content_cursor[\s\S]*agent_content_changed/);
+    const evidence = sections.find(section => section.includes('tsp task supplement TASK_CODE'));
+    for (const term of ['needs_evidence', 'review_reason', 'review_acceptance_refs', 'review_evidence_code',
+      'review_report_uri', 'HTTPS', 'can_record_delivery', 'can_return_review', 'finish_task_review']) {
+      assert.ok(evidence?.includes(term), locale + ' missing ' + term);
+    }
+    assert.match(evidence, /^tsp task review-finish TASK_CODE --base-snapshot SNAPSHOT --submission-code SUBMISSION_CODE --result return --acceptance-refs \S+ --summary ".+"$/m);
+    const ids = manual.match(/--acceptance-refs-json '([^']+)'/);
+    assert.ok(ids && JSON.parse(ids[1]).some(id => id.includes(',')), locale + ' missing an ID with a comma');
+    assert.match(manual, /--acceptance-refs-file \S+\.json/);
   }
 });
 
@@ -524,4 +652,28 @@ test('context selector links retain the chosen source or adoption view across th
     assert.equal(routing.parseWorkspacePath(link).projectCode, 'Q');
     assert.equal(routing.parseWorkspacePath(link).teamCode, 'T');
   }
+});
+
+test('OAuth and manual connections start with no extra access and keep personal write tied to read', async () => {
+  const { defaultMcpPermissions, McpPermissionFields } = await vite.ssrLoadModule('/src/McpPermissionFields.tsx');
+  assert.deepEqual(defaultMcpPermissions, { allowTaskWrite: false, allowWorkspaceWrite: false, allowPersonalMemory: false,
+    allowPersonalExperienceWrite: false, allowProjectExperienceWrite: false, allowPersonalPlugins: false });
+  const entries = node => Array.isArray(node) ? node.flatMap(entries) : node?.props ? [node, ...entries(node.props.children)] : [];
+  let permissions = defaultMcpPermissions;
+  const form = () => ({ permissions, onChange: value => { permissions = value; } });
+  const field = key => entries(McpPermissionFields(form())).find(node => node.type === 'input' && node.props.name === key).props;
+  const set = (key, checked) => field(key).onChange({ target: { checked } });
+  assert.equal(field('allowPersonalExperienceWrite').disabled, true);
+  assert.doesNotMatch(render(McpPermissionFields, form()), /客户端申请/);
+  for (const name of Object.keys(defaultMcpPermissions)) set(name, true);
+  assert.ok(Object.values(permissions).every(Boolean));
+  assert.equal(field('allowPersonalExperienceWrite').disabled, false);
+  const summary = render(McpPermissionFields, { ...form(), agentBound: true }).split('role="status"').at(-1);
+  for (const title of ['收发协作消息', '任务协作', '管理项目', '读取个人记忆', '写入个人经验', '写入项目经验', '查看插件清单']) assert.ok(summary.includes(title), title);
+  set('allowPersonalMemory', false);
+  assert.equal(permissions.allowPersonalExperienceWrite, false);
+  assert.equal(permissions.allowTaskWrite, true);
+  set('allowPersonalMemory', true);
+  assert.equal(permissions.allowPersonalExperienceWrite, false);
+  assert.ok(!Object.values(defaultMcpPermissions).some(Boolean));
 });

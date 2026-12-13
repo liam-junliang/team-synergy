@@ -1,3 +1,4 @@
+import type { z } from 'zod';
 import { code, type AgentActionDefinition, type AgentProjectRole } from './agent-action-definition.js';
 import { governanceActions } from './agent-governance-actions.js';
 import { projectActions } from './agent-project-actions.js';
@@ -8,10 +9,24 @@ export const agentWorkspaceActions: readonly AgentActionDefinition[] = [...gover
 export const agentWorkspaceActionByName = (name: string) => agentWorkspaceActions.find(action => action.name === name);
 export const agentWorkspaceRoleAllows = (action: AgentActionDefinition, role: AgentProjectRole) =>
   (action.method === 'GET' || role !== 'viewer') && (!action.roles || action.roles.includes(role));
+
+/** Share only immutable Zod definitions. Each fixed set of extra fields has its own cache. */
+export function extendAgentInputWith(fields: z.ZodRawShape) {
+  const definitions = new WeakMap<z.ZodObject, z.ZodObject>();
+  return (base: z.ZodObject) => {
+    let extended = definitions.get(base);
+    if (!extended) {
+      extended = base.safeExtend(fields);
+      definitions.set(base, extended);
+    }
+    return extended;
+  };
+}
+
+const explicitProject = extendAgentInputWith({ projectCode: code.describe('使用 list_projects 返回的目标项目编码') });
+const optionalProject = extendAgentInputWith({ projectCode: code.optional() });
 export const agentWorkspaceInputSchema = (action: AgentActionDefinition, fixedProject?: string | null) =>
-  action.scope === 'account' ? action.schema : action.schema.safeExtend({
-    projectCode: fixedProject ? code.optional() : code.describe('使用 list_projects 返回的目标项目编码'),
-  });
+  action.scope === 'account' ? action.schema : (fixedProject ? optionalProject : explicitProject)(action.schema);
 
 export function agentWorkspaceRequest(action: AgentActionDefinition, input: Record<string, unknown>) {
   const data = { ...input };

@@ -10,8 +10,8 @@ import { collaborationTools, DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { assertCollabCitations } from './agent-collab-citations.js';
 import { agentProjectAccess } from './agent-identity.js';
-import { accessibleAgentTasks, checkJsonBudget, checkTextBudget, refreshThreadStatus, sendAgentMessage, taskQuery } from './a2a-messaging.js';
-import { appState, messageText, projectTask, protocolOf, taskMetadata, wireParts, type ProtocolData, type TaskRow } from './a2a-task-projection.js';
+import { accessibleAgentTasks, checkJsonBudget, checkTextBudget, lockAgentTask, refreshThreadStatus, sendAgentMessage, taskQuery } from './a2a-messaging.js';
+import { appState, messageText, projectTask, protocolOf, taskMetadata, wireParts, wireStatus, type ProtocolData, type TaskRow } from './a2a-task-projection.js';
 import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
 
 const { a2aTasks: tasks, a2aThreads: threads, a2aMessages: messages } = schema;
@@ -29,8 +29,8 @@ function checkMessage(message: Message, task: Task, role: Role) {
   }
 }
 
-function header(message: Message) {
-  const { kind: _kind, citations: _citations, ...metadata } = message.metadata ?? {};
+function header(message: Message, row: TaskRow) {
+  const { kind: _kind, citations: _citations, ...metadata } = taskMetadata(message.metadata, row);
   return { role: message.role, metadata, extensions: message.extensions, referenceTaskIds: message.referenceTaskIds };
 }
 
@@ -60,7 +60,7 @@ async function appendMessage(db: AccessDb, row: TaskRow, agent: Agent, task: Tas
     idempotency_key: message.messageId, protocol_meta: role === Role.ROLE_AGENT ? 'a2a.reply' : null,
     content, parts_json: parts, citations_json: citations }).onConflictDoNothing().returning({ code: messages.code });
   if (!saved) throw conflict('Message ID is already in use');
-  (protocol.headers ??= {})[saved.code] = header(message);
+  (protocol.headers ??= {})[saved.code] = header(message, row);
 }
 
 // Request-scoped, with all authority derived from the verified credential.
@@ -119,19 +119,17 @@ export class PgAgentTaskStore implements TaskStore {
     const state = appState(input.status?.state);
     await this.db.transaction(async tx => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${'a2a-task:' + input.id}, 0))`);
-      const { agent, predicate } = await accessibleAgentTasks(tx, this.grant, this.target);
-      const where = and(predicate, eq(tasks.a2a_task_id, input.id));
-      // A waiting thread lock may have an old task snapshot; re-read the task in a separate statement.
-      await taskQuery(tx).where(where).for('update', { of: threads });
-      const currentAccess = await accessibleAgentTasks(tx, this.grant, this.target);
-      const [row] = await taskQuery(tx).where(and(currentAccess.predicate, eq(tasks.a2a_task_id, input.id))).for('update', { of: tasks });
-      if (!row) {
+      const initial = await accessibleAgentTasks(tx, this.grant, this.target);
+      const locked = await lockAgentTask(tx, this.grant, and(initial.predicate, eq(tasks.a2a_task_id, input.id)));
+      if (!locked) {
         const [taken] = await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.a2a_task_id, input.id));
         if (taken || state !== 'submitted') throw new DomainError('not_found', 'Task not found');
-        await this.create(tx, agent, input);
+        await this.create(tx, initial.agent, input);
         return;
       }
-      if (row.thread.a2a_context_id !== input.contextId) throw new DomainError('not_found', 'Task not found');
+      const { agent, predicate } = await accessibleAgentTasks(tx, this.grant, this.target);
+      const [row] = await taskQuery(tx).where(and(predicate, eq(tasks.id, locked.id)));
+      if (!row || row.thread.a2a_context_id !== input.contextId) throw new DomainError('not_found', 'Task not found');
       if (state === 'canceled') {
         if (row.task.requester_agent_id !== agent.id) throw forbidden();
         if (row.task.a2a_state === 'canceled') return;
@@ -172,10 +170,10 @@ export class PgAgentTaskStore implements TaskStore {
         } else artifacts.set(artifact.artifactId, Artifact.toJSON(artifact));
       }
       protocol.artifacts = [...artifacts.values()];
-      protocol.metadata = { ...protocol.metadata, ...taskMetadata(input.metadata) };
+      protocol.metadata = taskMetadata({ ...protocol.metadata, ...input.metadata });
       protocol.statusState = state;
       if (input.status?.message) checkMessage(input.status.message, input, Role.ROLE_AGENT);
-      protocol.statusMessage = input.status?.message && Message.toJSON(input.status.message);
+      protocol.statusMessage = input.status?.message && wireStatus(input.status.message);
       protocol.saveHash = hash;
       const payload = { ...row.task.task_payload_json, protocol };
       await checkJsonBudget(tx, payload);
@@ -186,7 +184,7 @@ export class PgAgentTaskStore implements TaskStore {
   }
 
   private async create(tx: AccessDb, agent: Agent, input: Task) {
-    const meta = taskMetadata(input.metadata);
+    const meta = input.metadata ?? {};
     if (this.target && meta.target_agent_code && meta.target_agent_code !== this.target) throw forbidden();
     for (const message of input.history) checkMessage(message, input, Role.ROLE_USER);
     if (new Set(input.history.map(message => message.messageId)).size !== input.history.length) throw invalid('Duplicate message ID');
@@ -197,13 +195,13 @@ export class PgAgentTaskStore implements TaskStore {
       projectCode: meta.projectCode ?? meta.project_code, visibility: meta.visibility, task_kind: meta.task_kind, title: meta.title,
       task_code: meta.task_code, topic_code: meta.topic_code, content: first ? messageText(first) : '协作任务已创建。',
       idempotency_key: first?.messageId ?? input.id, citations: first?.metadata?.citations ?? [] });
-    const protocol: ProtocolData = { metadata: meta, artifacts: input.artifacts.map(a => Artifact.toJSON(a)), statusState: 'submitted',
-      statusMessage: statusMessage && Message.toJSON(statusMessage), initialHash: createHash('sha256').update(JSON.stringify(Task.toJSON(input))).digest('hex') };
+    const protocol: ProtocolData = { metadata: taskMetadata(meta), artifacts: input.artifacts.map(a => Artifact.toJSON(a)), statusState: 'submitted',
+      statusMessage: statusMessage && wireStatus(statusMessage), initialHash: createHash('sha256').update(JSON.stringify(Task.toJSON(input))).digest('hex') };
     const receipt = await sendAgentMessage(tx, this.grant, args, first && wireParts(first), { taskId: input.id, newContextId: input.contextId, payload: protocol });
     if (receipt.a2a_task_id !== input.id || receipt.context_id !== input.contextId) throw conflict('Task ID is already in use');
     const [row] = await taskQuery(tx).where(eq(tasks.a2a_task_id, input.id));
     if (!row) throw conflict('Could not save task');
-    if (first) protocol.headers = { [receipt.message_code]: header(first) };
+    if (first) protocol.headers = { [receipt.message_code]: header(first, row) };
     else protocol.bootstrap = receipt.message_code;
     for (const message of input.history.slice(1)) await appendMessage(tx, row, agent, input, message, Role.ROLE_USER, protocol);
     const payload = { ...row.task.task_payload_json, protocol };
