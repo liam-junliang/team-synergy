@@ -203,13 +203,13 @@ async function loadRequirementRelations(db: Db, requirement: RequirementRow) {
       ? Promise.resolve(undefined)
       : db.select().from(schema.requirementDocuments).where(eq(schema.requirementDocuments.id, requirement.document_id)).limit(1).then((rows) => rows[0]),
   ]);
-  const projectIds = [...new Set([
+  const [projectId, otherProjectId] = new Set([
     feature?.project_id,
     module?.project_id,
     document?.project_id,
-  ].filter((value): value is bigint => value !== undefined))];
-  const project = projectIds.length === 1
-    ? await db.select().from(schema.projects).where(eq(schema.projects.id, projectIds[0]!)).limit(1).then((rows) => rows[0])
+  ].filter((value): value is bigint => value !== undefined));
+  const project = projectId !== undefined && otherProjectId === undefined
+    ? await db.select().from(schema.projects).where(eq(schema.projects.id, projectId)).limit(1).then((rows) => rows[0])
     : undefined;
   return { feature, module, document, project };
 }

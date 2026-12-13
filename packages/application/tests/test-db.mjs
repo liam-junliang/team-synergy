@@ -1,4 +1,6 @@
 import { after, before, beforeEach } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Client } from 'pg';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sql } from 'drizzle-orm';
@@ -13,7 +15,6 @@ function quoteIdentifier(value) {
 }
 
 async function ensureTestDatabase(databaseUrl) {
-  const { Client } = await import('pg');
   assertDisposableTestDatabase(databaseUrl);
   const client = new Client({ connectionString: databaseUrl });
   await client.connect();
@@ -40,6 +41,39 @@ async function truncateAllTables(db) {
   await db.execute(sql.raw(`TRUNCATE TABLE ${tableList} CASCADE`));
 }
 
+// A separate connection observes the real lock graph, even with a single application pool client.
+export async function waitForBlockedQuery(holder, blockerPid, settled) {
+  const deadline = Date.now() + 5000;
+  while (!settled()) {
+    const { rows } = await holder.query(
+      'select pid from pg_locks where not granted and coalesce($1::int, pg_backend_pid()) = any(pg_blocking_pids(pid)) limit 1',
+      [blockerPid]);
+    if (rows.length) return rows[0].pid;
+    if (Date.now() >= deadline) throw new Error('The second operation never reached the transaction barrier');
+    await delay(10);
+  }
+}
+
+// Hold the first real transaction until the second has finished or PostgreSQL confirms it is waiting.
+async function overlapTransactions(databaseUrl, prepare, invoke, beforeCommit) {
+  const holder = new Client({ connectionString: databaseUrl });
+  await holder.connect();
+  let pending;
+  try {
+    await holder.query('begin');
+    await prepare(holder);
+    let done = false;
+    pending = invoke().finally(() => { done = true; });
+    const blocked = await waitForBlockedQuery(holder, null, () => done);
+    await beforeCommit?.(holder, blocked);
+    await holder.query('commit');
+    return await pending;
+  } finally {
+    await holder.end();
+    await pending;
+  }
+}
+
 export function useTestDb(metaUrl) {
   const here = path.dirname(fileURLToPath(metaUrl));
   const migrationsFolder = path.resolve(here, '../../persistence/drizzle');
@@ -63,6 +97,7 @@ export function useTestDb(metaUrl) {
   });
 
   return {
+    overlap: overlapTransactions.bind(null, databaseUrl),
     get db() {
       if (!db) {
         throw new Error('test database is not ready');

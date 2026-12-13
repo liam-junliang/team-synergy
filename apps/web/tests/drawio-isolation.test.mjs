@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -66,6 +66,22 @@ function connectCdp(input, output, remaining, observe) {
   };
 }
 
+// Keep the temporary browser profile and Windows known folders on the same root.
+// The CLI test runner's home can be on a different drive. Chrome does not need
+// CLI settings, database credentials or Node preload hooks.
+async function browserEnvironment(profile) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(?:PATH|SystemRoot|WINDIR|ComSpec|TEMP|TMP|TMPDIR|LANG|LC_ALL|TZ|LD_LIBRARY_PATH|XDG_RUNTIME_DIR)$/i.test(key)));
+  env.HOME = profile;
+  if (process.platform === 'win32') {
+    env.USERPROFILE = profile;
+    env.APPDATA = join(profile, 'AppData', 'Roaming');
+    env.LOCALAPPDATA = join(profile, 'AppData', 'Local');
+    await Promise.all([env.APPDATA, env.LOCALAPPDATA].map(folder => mkdir(folder, { recursive: true })));
+  }
+  return env;
+}
+
 // Uses an existing Chromium binary; no browser package, download or model service.
 async function isolationFixture({ postResult = true, resultTimeout } = {}) {
     const profile = await mkdtemp(join(tmpdir(), 'team-synergy-drawio-browser-'));
@@ -118,8 +134,8 @@ async function isolationFixture({ postResult = true, resultTimeout } = {}) {
       }
       diagnostics.phase = 'browser-start';
       chrome = spawn(browserBin, ['--headless=new', '--disable-gpu', '--disable-extensions', '--disable-background-networking',
-        '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, '--remote-debugging-pipe', 'about:blank'],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'] });
+        '--no-first-run', '--no-default-browser-check', `--user-data-dir=${join(profile, 'browser')}`, '--remote-debugging-pipe', 'about:blank'],
+      { env: await browserEnvironment(profile), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'] });
       exited = new Promise(resolve => {
         chrome.once('exit', (code, signal) => resolve({ code, signal }));
         chrome.once('error', error => resolve({ spawnError: error.code }));

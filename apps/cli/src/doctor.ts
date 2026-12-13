@@ -4,7 +4,8 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { createApiClient } from './api-client.js';
-import { authDirectory, authFilePath, readAuthConfig } from './auth-store.js';
+import { authDirectory, authFilePath, interactiveProfileIssue, readAuthConfig } from './auth-store.js';
+import { deviceLoginHelp } from './browser-auth.js';
 import { cliVersion } from './cli-update.js';
 import { normalizeApiUrl } from './device-identity.js';
 import {
@@ -170,7 +171,7 @@ export function registerDoctorCommand(
             code: 'api_url_missing',
             severity: 'error',
             message: '未配置平台 API 地址（TSP_API_URL / auth.json / 工作区绑定均为空）',
-            hint: '执行 `tsp auth login --api <API_URL>` 或设置 TSP_API_URL 环境变量。',
+            hint: '请设置 TSP_API_URL，或在网页「接入 Agent → 本地 CLI」复制并执行完整授权命令。',
           });
         }
         if (!authConfig && !explicitToken && !explicitPrincipal) {
@@ -178,7 +179,22 @@ export function registerDoctorCommand(
             code: 'auth_not_logged_in',
             severity: 'error',
             message: '当前未检测到登录凭据或令牌',
-            hint: '执行 `tsp auth login --api <API_URL>` 完成浏览器设备授权。',
+            hint: deviceLoginHelp,
+          });
+        } else if (!authConfig && effectiveApiUrl) {
+          issues.push({
+            code: 'agent_login_required',
+            severity: 'warn',
+            message: '当前终端使用环境变量。本机 Agent 工具还需要设备登录档案。',
+            hint: deviceLoginHelp,
+          });
+        } else if (authConfig) {
+          const issue = interactiveProfileIssue(authConfig);
+          if (issue) issues.push({
+            code: issue.code,
+            severity: 'warn',
+            message: '本机 Agent 工具无法使用当前终端身份。',
+            hint: issue.message,
           });
         }
         if (apiUrlMismatch) {
@@ -194,7 +210,7 @@ export function registerDoctorCommand(
             code: 'project_binding_invalid',
             severity: 'warn',
             message: `工作区项目绑定文件解析失败：${bindingError}`,
-            hint: '可在项目根目录重新执行 `tsp project bind <PROJECT_CODE>` 修复绑定。',
+            hint: '请先备份 .agent/bound-project.yaml，从原始备份恢复绑定，再执行 `tsp project current` 核对。没有备份时请使用独立目录，避免丢失工作空间编码。',
           });
         }
         if (legacyEnvVars.length > 0) {
@@ -308,7 +324,7 @@ export function registerDoctorCommand(
                 code: 'auth_check_failed',
                 severity: 'error',
                 message: `身份校验失败：${connectivity.auth_error}`,
-                hint: '可重新执行 `tsp auth login --api ' + effectiveApiUrl + '` 刷新设备授权。',
+                hint: deviceLoginHelp,
               });
             }
           }
@@ -340,6 +356,7 @@ export function registerDoctorCommand(
               config_dir: authDirectory(),
               auth_file: authFilePath(),
               logged_in: Boolean(authConfig || explicitToken || explicitPrincipal),
+              device_profile_present: Boolean(authConfig?.device_token),
               credential_source: effectiveCredentialSource,
               api_url: authApiUrl,
               user_code: explicitPrincipal || authConfig?.user_code || null,

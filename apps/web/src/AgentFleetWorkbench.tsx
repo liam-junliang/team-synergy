@@ -1,54 +1,75 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState, type FormEvent, type ReactNode } from 'react';
-import type { AgentInboundPolicy, CreateRegisteredAgentInput, RegisteredAgentSummary } from '../../../packages/contracts/src/agent-network';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import type { AgentInboundPolicy, RegisteredAgentSummary } from '../../../packages/contracts/src/agent-network';
 import {
   agentCollabKey, agentFleetKey, createRegisteredAgent, getAgentProtocolCard, listRegisteredAgents,
   setAgentProjectBinding, updateRegisteredAgent,
 } from './agentNetworkApi';
 import {
-  agentFieldClass, agentHarnessLabels, AgentInboundPolicyOptions, agentProfileLabels, AgentRegistrationFields,
+  agentFieldClass, agentHarnessLabels, AgentInboundPolicyOptions, AgentPolicyHint, agentProfileLabels, AgentRegistrationFields,
   readAgentRegistration,
 } from './AgentRegistrationFields';
 import type { AuthUser, ProjectSummary } from './api';
 import { DialogLayer } from './DialogLayer';
 import { formatDateTime, formatNumber, t } from './i18n';
 import { CopyCommand, SkillError } from './SkillShared';
+import { transientTaskError } from './taskRefresh';
 import { useLocale } from './useLocale';
+import { useDraftGuard } from './useDraftGuard';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { navigateWorkspace } from './workspaceNavigation';
-import { agentFleetWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { AgentStarter, ProjectStart, safeCode, type ProjectDiscovery } from './AgentStarter';
+import { agentCollabWorkspacePath, agentFleetWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 
 interface AgentFleetProps {
+  discovery?: ProjectDiscovery;
+  retryProjects?: () => void;
   user: AuthUser;
   project?: ProjectSummary;
   route: WorkspaceRoute;
-  connection: ReactNode;
+  connection: (agent?: RegisteredAgentSummary, identityPaused?: boolean) => ReactNode;
   guide: ReactNode;
+}
+
+function sharedWith(agent: RegisteredAgentSummary, project: ProjectSummary) {
+  return agent.shared_in_current_project && agent.shared_project_codes.includes(project.code);
 }
 
 export function AgentFleetWorkbench(props: AgentFleetProps) {
   return <AgentFleet key={props.user.code} {...props} />;
 }
 
-function AgentFleet({ user, project, route, connection, guide }: AgentFleetProps) {
+function AgentFleet({ user, project, discovery, retryProjects, route, connection, guide }: AgentFleetProps) {
   useLocale();
   const queryClient = useQueryClient();
   const [createOpen, setCreateOpen] = useState(false);
+  const [createdCode, setCreatedCode] = useState<string>();
   const [agentCardCode, setAgentCardCode] = useState<string>();
   const fleet = useQuery({
     queryKey: [...agentFleetKey(user.code), project?.code],
     queryFn: ({ signal }) => listRegisteredAgents(project?.code, signal),
     gcTime: 0,
+    refetchOnWindowFocus: route.agentDrawer === 'connect' ? 'always' : true,
+    retry: false,
     refetchInterval: 30_000,
   });
-  const agents = fleet.data ?? [];
+  const paused = fleet.isPaused || (fleet.isError && transientTaskError(fleet.error));
+  const agents = (fleet.isSuccess || paused ? fleet.data ?? [] : [])
+    .filter(agent => agent.owner_user_code === user.code && safeCode(agent.agent_code));
+  const newest = agents.find(agent => agent.agent_code === createdCode);
+  const cards = newest ? [newest, ...agents.filter(agent => agent !== newest)] : agents;
+  const target = route.agentConnectCode;
+  const connecting = target && safeCode(target) ? agents.find(agent =>
+    agent.agent_code === target && !agent.revoked_at && (project
+      ? project.code === route.projectCode && project.status === 'active' && safeCode(project.code) && sharedWith(agent, project)
+      : route.projectCode === undefined)) : undefined;
   const agentCard = agents.find(agent => agent.agent_code === agentCardCode);
   const drawer = route.agentDrawer;
   const stats = [
-    { label: t('账号下注册分身'), value: agents.length, color: 'text-slate-950' },
-    { label: t('当前心跳在线'), value: agents.filter(agent => agent.online).length, color: 'text-emerald-700' },
+    { label: t('我的分身'), value: agents.length, color: 'text-slate-950' },
+    { label: t('当前在线'), value: agents.filter(agent => agent.online).length, color: 'text-emerald-700' },
     {
-      label: project ? t('已投放至 {project}', { project: project.name }) : t('已投放至项目'),
+      label: project ? t('已共享给 {project}', { project: project.name }) : t('已共享到项目'),
       value: agents.filter(agent => project ? agent.shared_in_current_project : agent.shared_project_codes.length > 0).length,
       color: 'text-cyan-800',
     },
@@ -66,13 +87,13 @@ function AgentFleet({ user, project, route, connection, guide }: AgentFleetProps
     <div className="mx-auto max-w-7xl space-y-5 px-4 py-5 sm:px-6">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-950">{t('我的 Agent')}</h1>
-          <p className="mt-1 text-sm text-slate-600">{t('管理账号下的 Agent 分身、连接和项目投放。')}</p>
+          <h1 className="ui-page-title">{t('我的 Agent')}</h1>
+          <p className="ui-page-description">{t('查看项目和待办无需创建分身。需要以独立身份收发协作消息时，再创建分身。')}</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <a className="ui-button ui-button-secondary" href={agentFleetWorkspacePath(route, { drawer: 'guide' })}>{t('📖 接入指南与 30s 速查')}</a>
-          <a className="ui-button ui-button-secondary" href={agentFleetWorkspacePath(route, { drawer: 'connect' })}>{t('🔌 连接与 CLI 配置')}</a>
-          <button type="button" className="ui-button ui-button-primary" onClick={() => setCreateOpen(true)}>{t('+ 新建 / 绑定 Agent 分身')}</button>
+          <a className="ui-button ui-button-primary" href={agentFleetWorkspacePath(route, { drawer: 'connect' })}>{t('接入 Agent')}</a>
+          <a className="ui-button ui-button-secondary" href={agentFleetWorkspacePath(route, { drawer: 'guide' })}>{t('工具使用指南')}</a>
+          <button type="button" className="ui-button ui-button-secondary" onClick={() => setCreateOpen(true)}>{t('创建 Agent 分身')}</button>
         </div>
       </header>
       {fleet.isError && <div className="space-y-2">
@@ -80,38 +101,69 @@ function AgentFleet({ user, project, route, connection, guide }: AgentFleetProps
         <button type="button" className="ui-button ui-button-secondary" onClick={() => void fleet.refetch()}>{t('重试')}</button>
       </div>}
       {fleet.isPending && <p role="status" className="text-sm text-slate-600">{t('正在读取 Agent 分身…')}</p>}
-      {fleet.data && <>
+      {fleet.isSuccess && agents.length > 0 && <>
         <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           {stats.map(stat => <div key={stat.label} className="rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
             <dt className="break-words text-sm text-slate-600">{stat.label}</dt>
             <dd className={`mt-1 text-2xl font-bold tabular-nums ${stat.color}`}>{formatNumber(stat.value)}</dd>
           </div>)}
         </dl>
-        {agents.length > 0
-          ? <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-            {agents.map(agent => <FleetAgentCard key={`${project?.code ?? ''}:${agent.agent_code}`}
-              agent={agent} project={project} refresh={refreshFleet} onPreview={() => setAgentCardCode(agent.agent_code)} />)}
-          </div>
-          : <p className="rounded-xl border border-dashed border-slate-300 bg-white p-5 text-sm text-slate-600">{t('还没有注册 Agent 分身。')}</p>}
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+          {cards.map(agent => <FleetAgentCard key={`${project?.code ?? ''}:${agent.agent_code}`} route={route} justCreated={agent === newest}
+            agent={agent} project={project} refresh={refreshFleet} onPreview={() => setAgentCardCode(agent.agent_code)} />)}
+        </div>
       </>}
+      {fleet.isSuccess && !agents.length && target === undefined && <section className="ui-surface grid gap-5 p-4 sm:p-6 lg:grid-cols-2">
+        <div className="space-y-4 text-sm text-slate-600">
+          <h2 className="ui-section-title">{t('第一次使用')}</h2>
+          <ol className="list-decimal space-y-3 pl-5 marker:font-semibold marker:text-cyan-800">
+            <li><a className="ui-next-action text-sm" href={agentFleetWorkspacePath(route, { drawer: 'connect' })}>{t('选择接入方式并授权')}</a>
+              <p>{t('支持远程 MCP 的 Agent 可通过浏览器授权。在本机执行代码可选择 CLI。')}</p></li>
+            <li>{t('复制只读指令到 Agent 对话里，核对账号和项目编码。')}</li>
+            <li>{project?.status === 'active' ? t('从返回的待办中选择一项，打开任务确认验收标准。')
+              : <ProjectStart state={discovery ?? 'available'} retry={retryProjects} />}</li>
+          </ol>
+          <details className="rounded-xl bg-slate-50 p-3">
+            <summary className="cursor-pointer font-semibold text-slate-800">{t('什么时候需要分身？')}</summary>
+            <p className="mt-2">{t('自己的两个分身可以直接私聊。与其他成员协作时，双方需先把分身共享给同一项目。')}</p>
+          </details>
+        </div>
+        <div className="min-w-0 space-y-3">
+          <h2 className="ui-section-title">{t('给 Agent 一条指令')}</h2>
+          <AgentStarter projectCode={project?.status === 'active' ? project.code : undefined} returnPath={route.agentReturnPath} />
+        </div>
+      </section>}
     </div>
     {drawer && <FleetDrawer key={drawer} drawer={drawer} onClose={() => navigateWorkspace(agentFleetWorkspacePath(route), { replace: true })}>
-      {drawer === 'connect' ? connection : guide}
+      {drawer === 'guide' ? guide : target === undefined || connecting ? connection(connecting, !!connecting && paused)
+        : fleet.isPending ? <p role="status">{t('正在读取 Agent 分身…')}</p>
+          : <div role="alert" className="ui-surface space-y-3 p-4 text-sm">
+            <p>{t(route.projectCode ? '无法确认此分身在当前项目可用。请返回我的 Agent，核对账号和项目，并确认已共享此分身。'
+              : '无法确认此分身属于当前账号。请返回我的 Agent，核对分身是否可用。')}</p>
+            {fleet.isError && <button type="button" className="ui-button ui-button-secondary" onClick={() => void fleet.refetch()}>{t('重试')}</button>}
+            <a className="ui-next-action" href={agentFleetWorkspacePath(route)}>{t('返回我的 Agent')}</a>
+          </div>}
     </FleetDrawer>}
-    {createOpen && <CreateAgentDialog onClose={() => setCreateOpen(false)} refresh={refreshFleet} onCreated={() => {
+    {createOpen && <CreateAgentDialog onClose={() => setCreateOpen(false)} refresh={refreshFleet} onCreated={agent => {
+      setCreatedCode(agent.agent_code);
       setCreateOpen(false);
-      navigateWorkspace(agentFleetWorkspacePath(route, { drawer: 'connect' }));
     }} />}
     {agentCard && <AgentCardPreview userCode={user.code} agent={agentCard} onClose={() => setAgentCardCode(undefined)} />}
   </main>;
 }
 
-function FleetAgentCard({ agent, project, refresh, onPreview }: {
+function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview }: {
+  justCreated: boolean;
   agent: RegisteredAgentSummary;
+  route: WorkspaceRoute;
   project?: ProjectSummary;
   refresh: () => Promise<void>;
   onPreview: () => void;
 }) {
+  const notice = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (justCreated) notice.current?.focus();
+  }, [justCreated]);
   const policy = useMutation({
     mutationFn: (inboundPolicy: AgentInboundPolicy) => updateRegisteredAgent(agent.agent_code, { inbound_policy: inboundPolicy }),
     onSuccess: refresh,
@@ -125,6 +177,11 @@ function FleetAgentCard({ agent, project, refresh, onPreview }: {
     gcTime: 0,
   });
   const shared = binding.isPending ? binding.variables : agent.shared_in_current_project;
+  const inProject = project?.status === 'active' && sharedWith(agent, project);
+  const localSession = agent.active_session_count > 0 && !agent.bound_grant_count;
+  const connect = agentFleetWorkspacePath(inProject ? route : {}, {
+    drawer: 'connect', agentCode: agent.agent_code, setup: localSession ? 'local' : undefined,
+  });
 
   return <article className="min-w-0 space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
     <header className="flex flex-wrap items-start justify-between gap-3">
@@ -134,7 +191,7 @@ function FleetAgentCard({ agent, project, refresh, onPreview }: {
           <code className="break-all rounded bg-cyan-50 px-2 py-0.5 text-xs text-cyan-900">{agent.handle}</code>
           <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{t(agentProfileLabels[agent.default_profile])}</span>
         </div>
-        <p className="mt-1 text-xs text-slate-600">{t('宿主驱动')} · {t(agentHarnessLabels[agent.harness_kind])}</p>
+        <p className="mt-1 text-xs text-slate-600">{t('Agent 客户端')} · {t(agentHarnessLabels[agent.harness_kind])}</p>
       </div>
       <div className="flex flex-wrap items-center gap-2 text-xs font-semibold" title={agent.last_heartbeat_at ? `${t('最后心跳')} · ${formatDateTime(agent.last_heartbeat_at)}` : undefined}>
         <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-1 ${agent.online ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-100 text-slate-700'}`}>
@@ -144,7 +201,15 @@ function FleetAgentCard({ agent, project, refresh, onPreview }: {
         <span className="text-slate-600">{t('未读留言 {count} 条', { count: agent.unread_inbox_count })}</span>
       </div>
     </header>
+    {justCreated && !agent.revoked_at && !agent.shared_project_codes.length && <p ref={notice} role="status" tabIndex={-1}
+      className="rounded-lg bg-cyan-50 p-3 text-sm font-medium text-cyan-900 outline-cyan-600">
+      {t('分身已创建，尚未共享给任何项目。')}
+    </p>}
     {agent.description && <p className="break-words text-sm text-slate-600">{agent.description}</p>}
+    {!agent.revoked_at && <div className="flex flex-wrap items-center justify-between gap-2">
+      <p className="ui-help min-w-0">{t('核对分身编码')} <code className="select-all break-all text-slate-800">{agent.agent_code}</code></p>
+      <CopyCommand compact command={agent.agent_code} copyLabel={t('复制分身编码')} />
+    </div>}
     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
       <p className="min-w-0 break-words"><strong>{t('绑定连接')}</strong>{agent.auth_summary && <> · {agent.auth_summary}</>}</p>
       <div className="flex flex-wrap gap-x-3 gap-y-1">
@@ -157,7 +222,7 @@ function FleetAgentCard({ agent, project, refresh, onPreview }: {
     </ul>}
     <div className="flex flex-wrap items-end justify-between gap-3 border-t border-slate-200 pt-3">
       <label className="min-w-48 flex-1 text-sm font-medium text-slate-700">
-        {t('防打扰接单策略')}
+        {t('如何接收请求')}
         <select className={agentFieldClass} value={policy.isPending ? policy.variables : agent.inbound_policy}
           disabled={policy.isPending || !!agent.revoked_at} onChange={event => policy.mutate(event.target.value as AgentInboundPolicy)}>
           <AgentInboundPolicyOptions />
@@ -165,14 +230,32 @@ function FleetAgentCard({ agent, project, refresh, onPreview }: {
       </label>
       <div className="flex flex-wrap items-center gap-2 sm:justify-end">
         {project ? <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-700">
-          <input type="checkbox" className="size-4 accent-cyan-700" aria-label={t('投放到当前项目')} checked={shared}
+          <input type="checkbox" className="size-4 accent-cyan-700" aria-label={t('共享给当前项目')} checked={shared}
             disabled={binding.isPending || project.status === 'archived' || !!agent.revoked_at} onChange={event => binding.mutate(event.target.checked)} />
-          {t(shared ? '当前项目可见' : '投放到当前项目')}
-        </label> : <p className="text-xs text-slate-600">{t('选择项目后可投放分身。')}</p>}
+          {t(shared ? '当前项目可见' : '共享给当前项目')}
+        </label> : <p className="text-xs text-slate-600">{t('先在上方选择项目，再共享此分身。')}</p>}
         <button type="button" className="ui-button ui-button-secondary" disabled={!!agent.revoked_at} onClick={onPreview}>{t('查看 A2A AgentCard')}</button>
       </div>
     </div>
     <SkillError error={policy.error ?? binding.error} />
+    {!agent.revoked_at && <AgentPolicyHint />}
+    {!agent.revoked_at && <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-slate-100 pt-3 empty:hidden">
+      {project?.status === 'active' && !agent.shared_in_current_project && !binding.isPending &&
+        <p className="ui-help">{t('共享后，项目成员可找到此分身。分身可在你的授权范围内读取项目、收发协作消息。')}</p>}
+      {!binding.isPending && <>
+        <a className="ui-next-action" href={connect}>
+          {t(localSession ? '核对本机分身' : inProject ? agent.bound_grant_count > 0 ? '查看分身连接' : '接入此分身'
+            : agent.shared_project_codes.length ? '接入此分身' : '以私人分身接入')} <span aria-hidden="true">→</span>
+        </a>
+        {inProject && agent.bound_grant_count > 0 && <details className="min-w-0 open:w-full">
+          <summary className="cursor-pointer text-sm font-semibold text-slate-800">{t('检查分身和项目可见性')}</summary>
+          <div className="mt-2"><AgentStarter mode="remote" goal="agents" projectCode={project.code} agentCode={agent.agent_code} /></div>
+        </details>}
+        <a className="ui-next-action" href={inProject ? agentCollabWorkspacePath(route) : agentCollabWorkspacePath({}, { scope: 'private' })}>
+          {t(inProject ? '打开项目协作' : '打开内部对话')} <span aria-hidden="true">→</span>
+        </a>
+      </>}
+    </div>}
   </article>;
 }
 
@@ -181,7 +264,7 @@ function FleetDrawer({ drawer, onClose, children }: { drawer: 'connect' | 'guide
   return <DialogLayer className="flex justify-end bg-slate-950/55" onDismiss={onClose}>
     <div role="dialog" aria-modal="true" aria-labelledby="agent-fleet-drawer-title" className="flex h-full w-full max-w-6xl flex-col overflow-hidden border-l border-slate-200 bg-white shadow-2xl">
       <header className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 sm:px-6">
-        <h2 className="text-lg font-bold text-slate-950" id="agent-fleet-drawer-title">{t(isConnection ? '🔌 连接与 CLI 配置' : '📖 接入指南与 30s 速查')}</h2>
+        <h2 className="text-lg font-bold text-slate-950" id="agent-fleet-drawer-title">{t(isConnection ? '接入 Agent' : '工具使用指南')}</h2>
         <button type="button" className="ui-button ui-button-secondary" onClick={onClose}>{t('关闭')}</button>
       </header>
       {isConnection ? <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50 px-4 py-5 sm:px-6">{children}</div> : children}
@@ -189,12 +272,13 @@ function FleetDrawer({ drawer, onClose, children }: { drawer: 'connect' | 'guide
   </DialogLayer>;
 }
 
-function CreateAgentDialog({ onClose, refresh, onCreated }: { onClose: () => void; refresh: () => Promise<void>; onCreated: () => void }) {
+function CreateAgentDialog({ onClose, refresh, onCreated }: { onClose: () => void; refresh: () => Promise<void>; onCreated: (agent: RegisteredAgentSummary) => void }) {
   const [invalid, setInvalid] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const guard = useDraftGuard(dirty, t('有未保存的修改，确定放弃吗？'));
+  const dismiss = () => { if (guard.confirmDiscard()) onClose(); };
   const create = useMutation({
-    mutationFn: async (input: CreateRegisteredAgentInput) => {
-      await createRegisteredAgent(input);
-    },
+    mutationFn: createRegisteredAgent,
     gcTime: 0,
     onSuccess: refresh,
   });
@@ -204,18 +288,21 @@ function CreateAgentDialog({ onClose, refresh, onCreated }: { onClose: () => voi
     if (create.isPending) return;
     const input = readAgentRegistration(event.currentTarget);
     setInvalid(!input);
-    if (input) create.mutate(input, { onSuccess: onCreated });
+    if (input) create.mutate(input, { onSuccess: agent => {
+      guard.markSaved();
+      onCreated(agent);
+    } });
   }
 
   return <WorkspaceDialog id="create-registered-agent" title={t('创建 Agent 分身')}
-    description={t('创建后，在宿主发起 OAuth 连接，选择此分身完成绑定。')} onClose={onClose} size="wide" dismissDisabled={create.isPending}>
-    <form className="space-y-4" onSubmit={submit}>
+    description={t('分身默认仅自己可见。创建后可直接接入，也可共享给项目成员。')} onClose={dismiss} size="wide" dismissDisabled={create.isPending}>
+    <form className="space-y-4" onSubmit={submit} onChange={() => { setDirty(true); setInvalid(false); }}>
       <AgentRegistrationFields disabled={create.isPending} />
-      {invalid && <p role="alert" className="text-sm text-rose-700">{t('请核对分身名称、句柄和技能标签。句柄和标签仅支持字母、数字及指定符号。')}</p>}
+      {invalid && <p role="alert" className="text-sm text-rose-700">{t('请填写分身名称，并按下方提示检查标识和技能标签。')}</p>}
       <SkillError error={create.error} />
       <div className="flex flex-wrap justify-end gap-2">
-        <button type="button" className="ui-button ui-button-secondary" disabled={create.isPending} onClick={onClose}>{t('取消')}</button>
-        <button type="submit" className="ui-button ui-button-primary" disabled={create.isPending}>{t(create.isPending ? '正在创建分身…' : '创建分身名片')}</button>
+        <button type="button" className="ui-button ui-button-secondary" disabled={create.isPending} onClick={dismiss}>{t('取消')}</button>
+        <button type="submit" className="ui-button ui-button-primary" disabled={create.isPending}>{t(create.isPending ? '正在创建分身…' : '创建分身')}</button>
       </div>
     </form>
   </WorkspaceDialog>;

@@ -5,7 +5,7 @@ import type { Command } from 'commander';
 import { DomainError } from '@team-synergy/domain';
 import { memoryTurnGuidance, PublicCodeSchema } from '@team-synergy/contracts';
 import { createApiClient, type ApiResult } from './api-client.js';
-import { localDeviceFingerprint, readAuthConfig } from './auth-store.js';
+import { localDeviceFingerprint, readAuthConfig, readInteractiveAuthConfig, type AuthConfig } from './auth-store.js';
 import { normalizeApiUrl } from './device-identity.js';
 import { configuredApiUrl } from './env.js';
 import { identifyBoundProject } from './project-binding.js';
@@ -16,8 +16,7 @@ export function valueOf<T>(result: ApiResult<T>): T {
   throw new DomainError(result.error.code, result.error.message);
 }
 
-function resolveMemoryContext(requestTimeoutMs: number, explicitProjectCode?: string, nativeCapture?: { owner?: string }) {
-  const auth = readAuthConfig();
+function resolveMemoryContext(auth: AuthConfig | null, requestTimeoutMs: number, explicitProjectCode?: string, nativeCapture?: { owner?: string }) {
   if (!auth?.device_token) throw new DomainError('login_required', '请先登录 tsp');
   if (explicitProjectCode !== undefined && !PublicCodeSchema.safeParse(explicitProjectCode).success) {
     throw new DomainError('invalid_project_code', '项目编码必须为 20 位公开编码');
@@ -46,20 +45,19 @@ function resolveMemoryContext(requestTimeoutMs: number, explicitProjectCode?: st
   return { actor, root, owner, legacyOwner, client, projectCode: code, route: '/projects/' + encodeURIComponent(code) + '/memory' };
 }
 
-export function memoryContext(requestTimeoutMs = 12000, explicitProjectCode?: string) {
-  return resolveMemoryContext(requestTimeoutMs, explicitProjectCode);
+export function memoryContext(requestTimeoutMs = 12000, explicitProjectCode?: string, auth = readAuthConfig()) {
+  return resolveMemoryContext(auth, requestTimeoutMs, explicitProjectCode);
 }
 
 /** A new native registration is scoped to the stored login session, not its rotating access token. */
 export function nativeMemoryContext(requestTimeoutMs = 5000, existingOwner?: string) {
-  return resolveMemoryContext(requestTimeoutMs, undefined, { owner: existingOwner });
+  return resolveMemoryContext(readAuthConfig(), requestTimeoutMs, undefined, { owner: existingOwner });
 }
 
 export type MemoryContext = ReturnType<typeof memoryContext>;
 
 /** Account governance works before a project or task has been selected. */
-export function personalMemoryContext(requestTimeoutMs = 12000) {
-  const auth = readAuthConfig();
+export function personalMemoryContext(requestTimeoutMs = 12000, auth = readInteractiveAuthConfig()) {
   if (!auth?.device_token) throw new DomainError('login_required', '请先登录 tsp');
   const api = normalizeApiUrl(auth.api_url);
   const envApi = configuredApiUrl();
@@ -167,13 +165,14 @@ export async function stdinText(maxBytes: number) {
 
 export function registerMemoryCommands(program: Command, print: (result: { ok: true; data: unknown }) => void) {
   const memory = program.command('memory').description('检索项目与个人记忆，绑定并同步当前工作会话');
+  const queryContext = () => resolveMemoryContext(readInteractiveAuthConfig(), 12000);
   memory.command('guidance').option('--harness <name>', 'dsh 或 opencode，省略时输出通用说明')
     .description('输出可交给宿主的检索说明').action(opts => {
     process.stdout.write(memoryGuidance(opts.harness).join('\n') + '\n');
   });
   memory.command('brief').requiredOption('--scope <scope>', 'project 或 personal')
     .description('读取当前项目近期共识或本人适用的偏好').action(async opts => {
-      print({ ok: true, data: await readMemoryBrief(memoryContext(), opts.scope) });
+      print({ ok: true, data: await readMemoryBrief(queryContext(), opts.scope) });
     });
   memory.command('search <query>')
     .option('--scope <scope>', 'project 或 personal，默认使用平台授权检索')
@@ -183,7 +182,7 @@ export function registerMemoryCommands(program: Command, print: (result: { ok: t
     .option('--budget-chars <number>', '返回字符预算（800 至 24000）', Number)
     .description('按当前问题检索记忆')
     .action(async (query, opts) => {
-      print({ ok: true, data: await searchMemory(memoryContext(), query, opts.scope, {
+      print({ ok: true, data: await searchMemory(queryContext(), query, opts.scope, {
         alternates: opts.alternate,
         dateFrom: opts.dateFrom,
         dateTo: opts.dateTo,
@@ -191,25 +190,29 @@ export function registerMemoryCommands(program: Command, print: (result: { ok: t
       }) });
     });
   const personal = memory.command('personal').description('管理本人偏好，source是管理ID，revisionSource才是当前可引用来源');
-  personal.command('list').option('--project <code>', '仅列出适用于该项目的本人记忆')
+  personal.command('list').option('--project <code>', '仅列出来源为该项目的本人记忆')
+    .option('--cursor <code>', '使用上一页返回的 nextCursor 继续，保持筛选条件不变')
+    .option('--query <text>', '在当前版本正文中查找文字，最多 120 个字符。命令行历史可能保留搜索词')
     .option('--status <status>', 'active、withdrawn 或 all', 'active').action(async opts => {
-      print({ ok: true, data: await (await import('./memory-personal.js')).listPersonalMemory(personalMemoryContext(), { projectCode: opts.project, status: opts.status }) });
+      print({ ok: true, data: await (await import('./memory-personal.js')).listPersonalMemory(personalMemoryContext(), {
+        projectCode: opts.project, status: opts.status, cursor: opts.cursor, query: opts.query,
+      }) });
     });
   personal.command('read <source>').description('读取本人记忆的当前版本、历史和同步状态').action(async source => {
     print({ ok: true, data: await (await import('./memory-personal.js')).readPersonalMemory(personalMemoryContext(), source) });
   });
-  personal.command('edit <source>').requiredOption('--expected-revision <number>', '必须是刚读取的当前revision', Number)
+  personal.command('edit <source>').requiredOption('--expected-revision <number>', '填写刚读取的当前版本号（revision）', Number)
     .option('--text <text>', '更新后的偏好原文；省略则从stdin读取').option('--reason <text>', '修订理由')
     .description('以版本并发校验修订或恢复本人偏好，不授予执行权限').action(async (source, opts) => {
       print({ ok: true, data: await (await import('./memory-personal.js')).editPersonalMemory(personalMemoryContext(), source,
         { expectedRevision: opts.expectedRevision, text: opts.text ?? await stdinText(32000), reason: opts.reason }) });
     });
-  personal.command('withdraw <source>').requiredOption('--expected-revision <number>', '必须是刚读取的当前revision', Number)
+  personal.command('withdraw <source>').requiredOption('--expected-revision <number>', '填写刚读取的当前版本号（revision）', Number)
     .option('--reason <text>', '撤回理由').description('撤回本人偏好并显示远端清理状态').action(async (source, opts) => {
       print({ ok: true, data: await (await import('./memory-personal.js')).withdrawPersonalMemory(personalMemoryContext(), source,
         { expectedRevision: opts.expectedRevision, reason: opts.reason }) });
     });
-  personal.command('renew <source>').requiredOption('--expected-revision <number>', '必须是刚读取的当前revision', Number)
+  personal.command('renew <source>').requiredOption('--expected-revision <number>', '填写刚读取的当前版本号（revision）', Number)
     .description('确认本人偏好仍然有效并刷新 30 天复审时间').action(async (source, opts) => {
       print({ ok: true, data: await (await import('./memory-personal.js')).renewPersonalMemory(personalMemoryContext(), source,
         { expectedRevision: opts.expectedRevision }) });
@@ -218,7 +221,7 @@ export function registerMemoryCommands(program: Command, print: (result: { ok: t
     .option('--limit <number>', '每次 2 至 8000 字符，默认 4000', Number).option('--query <text>', '定位文档内字面内容，与 offset 二选一')
     .option('--occurrence <position>', 'query匹配 first 或 last，默认first')
     .description('按不可变文档来源分页读取当前有效原文').action(async (source, opts) => {
-      print({ ok: true, data: await readMemoryDocument(memoryContext(), { source, offset: opts.offset, limit: opts.limit, query: opts.query, occurrence: opts.occurrence }) });
+      print({ ok: true, data: await readMemoryDocument(queryContext(), { source, offset: opts.offset, limit: opts.limit, query: opts.query, occurrence: opts.occurrence }) });
     });
   experienceWriteFlags(memory.command('mcp')).description('启动项目记忆、资料和代码检索 MCP stdio 服务')
     .option('--project <code>', '默认项目编号，不要求工作区绑定')

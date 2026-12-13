@@ -31,7 +31,7 @@ const toolError = (reply, pattern) => {
   assert.match(reply.result.content.map(block => block.text).join('\n'), pattern);
 };
 
-async function fixture(t, { auth = true, bound } = {}) {
+async function fixture(t, { auth = true, bound, detail, onDetail } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'tsp-mcp-connection-'));
   const cwd = path.join(root, 'unbound-startup'), account = path.join(root, 'account');
   mkdirSync(cwd); mkdirSync(account);
@@ -52,6 +52,10 @@ async function fixture(t, { auth = true, bound } = {}) {
     const body = raw ? JSON.parse(raw) : undefined;
     requests.push({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body });
     const answer = data => res.end(JSON.stringify({ ok: true, data }));
+    if (req.headers.authorization === 'Bearer environment-token') {
+      if (url.pathname === '/auth/whoami') return answer({ user_code: 'other-user', account: 'other-user' });
+      if (url.pathname === '/projects') return answer([{ project_code: projectB, name: 'Environment project' }]);
+    }
     if (!['Bearer device-token-1', 'Bearer device-token-2'].includes(req.headers.authorization)) {
       res.statusCode = 401; res.end(JSON.stringify({ ok: false, error: { code: 'login_required', message: 'Login required' } })); return;
     }
@@ -60,22 +64,39 @@ async function fixture(t, { auth = true, bound } = {}) {
         : { items: [{ skill_code: sourceA, revision: 1, scope_type: 'platform' }], total: 1, nextOffset: null }); return;
     }
     if (url.pathname === '/auth/whoami') { answer({ user_code: 'member', account: 'member', display_name: 'Member', status: 'active' }); return; }
+    if (url.pathname === '/auth/password-change') return answer({ user_code: 'member', revoked_devices: 0 });
+    if (url.pathname === '/auth/logout') return answer({ logged_out: true, device_code: 'device' });
     if (url.pathname === '/memory/personal') {
       const origin = url.searchParams.get('projectCode'), status = url.searchParams.get('status') ?? 'active';
       answer({ items: ownedPersonal().filter(row => (!origin || row.projectCode === origin) && (status === 'all' || row.status === status)), truncated: false }); return;
+    }
+    if (url.pathname === '/memory/personal/applicable') {
+      const owned = ownedPersonal().filter(row => !body.source || row.source === body.source);
+      const items = owned.filter(row => row.status === 'active' && (row.applicability === 'account' || row.projectCode === body.projectCode))
+        .map(({ history: _history, ...item }) => item);
+      if (body.source && owned.length && !items.length) {
+        res.end(JSON.stringify({ ok: false, error: { code: 'memory_scope_mismatch', message: 'Scope mismatch' } })); return;
+      }
+      if (owned.length) {
+        answer({ projectCode: body.projectCode ?? null, currentSourcesVerified: true, items, truncated: false }); return;
+      }
     }
     if (url.pathname.startsWith('/memory/personal/')) {
       const row = ownedPersonal().find(row => url.pathname === '/memory/personal/' + row.source);
       if (row) { answer(row); return; }
     }
     if (url.pathname === '/projects') {
-      answer([{ project_code: projectA, name: 'Alpha', team_code: 'D'.repeat(20), status: 'active' },
+      answer([{ project_code: projectA, name: 'Alpha', team_code: 'D'.repeat(20), status: 'active', role: 'viewer' },
         { project_code: projectB, name: 'Beta', team_code: 'D'.repeat(20), status: 'active' }]); return;
     }
     const match = url.pathname.match(/^\/projects\/([^/]+)(.*)$/u);
     if (match && [projectA, projectB].includes(match[1])) {
       const code = match[1], suffix = match[2];
-      if (suffix === '') { answer({ project_code: code, name: code === projectA ? 'Alpha' : 'Beta', status: 'active' }); return; }
+      if (suffix === '') {
+        onDetail?.();
+        answer(detail ?? { project_code: code, name: code === projectA ? 'Alpha' : 'Beta', status: 'active' });
+        return;
+      }
       if (suffix === '/code-understanding/context') {
         answer({ project_code: code, repositories: [{ code: 'R'.repeat(20), name: code === projectA ? 'alpha-repo' : 'beta-repo' }], runs: [] }); return;
       }
@@ -101,7 +122,8 @@ async function fixture(t, { auth = true, bound } = {}) {
   }
   if (auth) writeAuth();
   if (bound) bind(bound);
-  const env = { ...process.env, TSP_HOME: account, TSP_API_URL: api };
+  const env = { ...process.env, HOME: root, USERPROFILE: root, TSP_HOME: account, TSP_API_URL: api,
+    TSP_DEVICE_TOKEN: '', TSP_TOKEN: '', TSP_PRINCIPAL_CODE: '', TSP_AGENT_SESSION_TOKEN: '', TSP_ARGV_JSON: '' };
   delete env.TSP_MEMORY_SESSION; delete env.TSP_MEMORY_CONTEXT_MODE;
   t.after(async () => {
     const closing = [...children].map(child => once(child, 'close'));
@@ -112,8 +134,8 @@ async function fixture(t, { auth = true, bound } = {}) {
     assert.ok(path.basename(root).startsWith('tsp-mcp-connection-'));
     rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   });
-  async function command(args) {
-    const child = spawn(process.execPath, [cli, ...args], { cwd, env, windowsHide: true });
+  async function command(args, overrides) {
+    const child = spawn(process.execPath, [cli, ...args], { cwd, env: { ...env, ...overrides }, windowsHide: true });
     children.add(child);
     let out = '', err = '';
     child.stdout.setEncoding('utf8').on('data', data => out += data);
@@ -122,8 +144,9 @@ async function fixture(t, { auth = true, bound } = {}) {
     const [code] = await closing; children.delete(child);
     return { code, out, err, json: () => JSON.parse(out) };
   }
-  async function mcp(flags = [], alias = false) {
-    const child = spawn(process.execPath, [cli, ...(alias ? ['memory', 'mcp'] : ['mcp']), ...flags], { cwd, env, windowsHide: true });
+  async function mcp(flags = [], alias = false, overrides) {
+    const child = spawn(process.execPath, [cli, ...(alias ? ['memory', 'mcp'] : ['mcp']), ...flags],
+      { cwd, env: { ...env, ...overrides }, windowsHide: true });
     children.add(child);
     const pending = new Map(); let nextId = 0, err = '';
     child.stderr.setEncoding('utf8').on('data', data => err += data);
@@ -154,6 +177,201 @@ async function fixture(t, { auth = true, bound } = {}) {
     assertUnbound: () => assert.equal(existsSync(path.join(cwd, '.agent')), false) };
 }
 
+test('first use of tsp and tsp tools shows a runnable read-only path without login or internal errors', async t => {
+  const f = await fixture(t, { auth: false });
+  for (const prefix of [[], ['tools']]) {
+    const bare = await f.command(prefix);
+    assert.equal(bare.code, 0, bare.out + bare.err);
+    const help = await f.command([...prefix, '--help']);
+    assert.equal(bare.out, help.out);
+    assert.match(help.out, /^ +tsp auth login --api API_URL --web WEB_URL$/m);
+    assert.match(help.out, /tsp tools call get_connection_context/);
+    assert.match(help.out, /tsp project list/);
+    assert.match(help.out, /tsp tools call get_project_delivery_brief --project CODE/);
+    assert.match(help.out, /stdio/);
+    assert.doesNotMatch(bare.out + bare.err, /internal_error/);
+  }
+  const unknown = await f.command(['tools', 'not-a-command']);
+  assert.notEqual(unknown.code, 0);
+  assert.equal(unknown.json().ok, false);
+  assert.equal(f.requests.length, 0);
+  f.assertUnbound();
+});
+
+test('delivery brief errors retain their codes and explain project selection, permissions and stdio limits', async t => {
+  const f = await fixture(t);
+  const name = 'get_project_delivery_brief';
+  for (const flags of [[], ['--project', 'CODE']]) {
+    const reply = await f.command(['tools', 'call', name, ...flags]);
+    const { error } = reply.json();
+    assert.equal(error.code, 'agent_invalid_input');
+    assert.match(error.message, /tsp project list.*--project CODE/);
+  }
+  const local = await f.mcp();
+  const missing = await local.call(name, { projectCode: projectA });
+  assert.equal(missing.error.code, -32602);
+  assert.match(missing.error.message, /stdio.*HTTP Connector.*tsp tools call get_project_delivery_brief/);
+  assert.equal(f.requests.length, 0);
+  const denied = await f.command(['tools', 'call', name, '--project', forbidden]);
+  assert.equal(denied.json().error.code, 'project_forbidden');
+  assert.match(denied.json().error.message, /tsp project list/);
+  assert.deepEqual(f.requests.map(request => request.path), ['/agent/workspace-actions/' + name]);
+  f.assertUnbound();
+});
+
+test('first read for local stdio uses its current knowledge tools and never assumes a project', async t => {
+  const f = await fixture(t);
+  for (const fixed of [false, true]) {
+    const client = await f.mcp(fixed ? ['--read-only', '--project', projectA, '--lock-project', '--require-memory-turn'] : []);
+    const ctx = parseContent(await client.call('get_connection_context', {}))[0];
+    assert.equal(ctx.firstRead.name, fixed ? 'list_project_materials' : 'list_projects');
+    const local = (await client.rpc('tools/list')).result.tools;
+    assert.ok(local.some(tool => tool.name === ctx.firstRead.name && tool.annotations.readOnlyHint));
+    assert.ok(!local.some(tool => tool.name === 'get_project_delivery_brief'));
+    const [result] = parseContent(await client.call(ctx.firstRead.name, ctx.firstRead.arguments));
+    assert.match(JSON.stringify(result), fixed ? /Alpha guide/ : /Alpha/);
+    assert.match(ctx.nextStep, /stdio/);
+    assert.match(ctx.nextStep, /HTTP Connector/);
+  }
+  f.assertUnbound();
+});
+
+test('context checks the default project and explains how to recover from revoked or archived access', async t => {
+  const f = await fixture(t);
+  for (const locked of [false, true]) {
+    const client = await f.mcp(['--project', forbidden, ...(locked ? ['--read-only', '--lock-project'] : [])]);
+    const [ctx] = parseContent(await client.call('get_connection_context', {}));
+    assert.equal(ctx.connected, true);
+    assert.equal(ctx.defaultProjectIssue, 'project_forbidden');
+    assert.equal(ctx.projectCode, null);
+    assert.doesNotMatch(ctx.nextStep, /list_project_materials/);
+    if (locked) {
+      assert.equal(ctx.firstRead, undefined);
+      assert.match(ctx.nextStep, /重启/);
+      toolError(await client.call('list_project_materials', { projectCode: projectA }), /agent_project_scope_mismatch/);
+    } else {
+      assert.equal(ctx.firstRead.name, 'list_projects');
+      const [result] = parseContent(await client.call(ctx.firstRead.name, ctx.firstRead.arguments));
+      assert.match(JSON.stringify(result), /Alpha/);
+    }
+  }
+  const archived = await fixture(t, { bound: projectB, detail: { project_code: projectB, status: 'archived' } });
+  const [ctx] = parseContent(await (await archived.mcp()).call('get_connection_context', {}));
+  assert.equal(ctx.defaultProjectIssue, 'project_archived');
+  assert.equal(ctx.projectCode, null);
+  assert.equal(ctx.firstRead.name, 'list_projects');
+  assert.equal(f.requests.some(r => r.path.includes('/materials/')), false);
+});
+
+test('context pins a workspace before recommending its first read and rejects silent replacement', async t => {
+  const f = await fixture(t, { bound: projectA }), client = await f.mcp();
+  const [first] = parseContent(await client.call('get_connection_context', {}));
+  assert.equal(first.projectCode, projectA);
+  f.bind(projectB);
+  toolError(await client.call('get_connection_context', {}), /memory_binding_changed/);
+  toolError(await client.call(first.firstRead.name, first.firstRead.arguments), /memory_binding_changed/);
+  assert.equal(f.requests.some(r => r.path.includes(projectB)), false);
+  assert.match(JSON.stringify(parseContent(await client.call('list_project_materials', { projectCode: projectA }))), /Alpha guide/);
+});
+
+test('context rechecks the same project after the request and rejects an unrelated project response', async t => {
+  const wrong = await fixture(t, { bound: projectA, detail: { project_code: projectB, status: 'active' } });
+  toolError(await (await wrong.mcp()).call('get_connection_context', {}), /api_bad_response/);
+  const moved = await fixture(t, { bound: projectA, onDetail: () => moved.bind(projectB) });
+  toolError(await (await moved.mcp()).call('get_connection_context', {}), /memory_binding_changed/);
+});
+
+test('interactive tools reject conflicting CLI credentials before any profile read or write reaches the server', async t => {
+  const f = await fixture(t);
+  const override = { TSP_DEVICE_TOKEN: 'environment-token', TSP_TOKEN: 'device-token-1' };
+  assert.equal((await f.command(['auth', 'whoami'], override)).json().data.user_code, 'other-user');
+  assert.equal((await f.command(['project', 'list'], override)).json().data[0].name, 'Environment project');
+  const before = f.requests.length;
+  const results = [];
+  for (const [args, env = override] of [
+    [['tools', 'call', 'get_connection_context']],
+    [['tools', 'call', 'list_projects'], { TSP_TOKEN: 'environment-token' }],
+    [['tools', 'call', 'get_project_delivery_brief', '--project', projectA]],
+    [['tools', 'call', 'update_project', '--project', projectA, '--input', '{"name":"Renamed"}']],
+    [['docs', 'index', '--project', projectA], { TSP_PRINCIPAL_CODE: 'other-user' }],
+    [['agent', 'connect', '--harness', 'opencode', '--host-home', f.account, '--project', projectA]],
+    [['memory', 'search', 'example']],
+    [['memory', 'personal', 'withdraw', personalAccount.source, '--expected-revision', '1']],
+  ]) {
+    const result = await f.command(args, env);
+    assert.doesNotMatch(result.out + result.err, /environment-token|device-token-1/);
+    results.push([args.slice(0, 3).join(' '), result.code, result.json().error]);
+  }
+  assert.deepEqual(f.requests.slice(before).map(r => r.path), []);
+  for (const [label, code, error] of results) {
+    assert.equal(code, 1, label);
+    assert.equal(error?.code, 'auth_profile_mismatch', label);
+    assert.match(error.message, /TSP_HOME/, label);
+  }
+  assert.equal(existsSync(path.join(f.account, 'opencode.json')), false);
+  assert.equal((await f.command(['tools', 'call', 'search_tools'], override)).code, 0);
+  const pinned = await f.mcp([], false, override);
+  assert.equal(parseContent(await pinned.call('get_connection_context', {}))[0].account.userCode, 'member');
+  assert.equal(parseContent(await pinned.call('list_platform_skills', {}))[0].items.length, 1);
+  f.assertUnbound();
+});
+
+test('interactive tools keep matching overrides and environment-only CLI commands keep working', async t => {
+  const f = await fixture(t);
+  const same = { TSP_DEVICE_TOKEN: ' device-token-1 ', TSP_TOKEN: 'environment-token', TSP_PRINCIPAL_CODE: 'member' };
+  const profile = await f.command(['tools', 'call', 'get_connection_context'], same);
+  assert.equal(JSON.parse(profile.json().data.content[0].text).account.userCode, 'member');
+  const matching = (await f.command(['doctor', '--offline'], same)).json().data;
+  assert.equal(matching.auth.device_profile_present, true);
+  assert.ok(!matching.issues.some(issue => ['agent_login_required', 'auth_profile_mismatch'].includes(issue.code)));
+  const conflict = await f.command(['doctor', '--offline'], { TSP_TOKEN: 'environment-token' });
+  assert.equal(conflict.json().data.healthy, true);
+  assert.ok(conflict.json().data.issues.some(issue => issue.code === 'auth_profile_mismatch' && issue.hint.includes('TSP_HOME')));
+  assert.doesNotMatch(conflict.out + conflict.err, /environment-token|device-token-1/);
+  const materials = await f.command(['docs', 'index', '--project', projectA], { TSP_TOKEN: 'device-token-1' });
+  assert.match(materials.out, /Alpha guide/);
+  const noProfile = await fixture(t, { auth: false });
+  const env = { TSP_TOKEN: 'environment-token' };
+  assert.equal((await noProfile.command(['auth', 'status'], env)).json().data.credential_source, 'TSP_TOKEN');
+  assert.equal((await noProfile.command(['project', 'list'], env)).json().data[0].name, 'Environment project');
+  const missing = await noProfile.command(['tools', 'call', 'get_connection_context'], env);
+  const context = JSON.parse(missing.json().data.content[0].text);
+  assert.equal(context.loginRequired, true);
+  assert.match(context.nextStep, /设备登录档案.*--web WEB_URL/);
+  const offline = await noProfile.command(['doctor', '--offline'], env);
+  const check = offline.json().data;
+  assert.equal(check.healthy, true);
+  assert.equal(check.auth.logged_in, true);
+  assert.equal(check.auth.device_profile_present, false);
+  assert.equal(check.auth.credential_source, 'TSP_TOKEN');
+  assert.ok(check.issues.some(issue => issue.code === 'agent_login_required' && issue.severity === 'warn'
+    && issue.hint.includes('--web WEB_URL')));
+  assert.doesNotMatch(offline.out + offline.err, /environment-token/);
+  assert.equal(noProfile.requests.length, 2);
+});
+
+test('profile changes cannot log out or change the password of a different CLI account', async t => {
+  const f = await fixture(t);
+  const config = path.join(f.account, 'auth.json');
+  const original = readFileSync(config, 'utf8');
+  const replies = [
+    await f.command(['auth', 'passwd', '--current', 'old-password', '--new', 'new-password'], { TSP_TOKEN: 'environment-token' }),
+    await f.command(['auth', 'logout'], { TSP_DEVICE_TOKEN: 'environment-token' }),
+    await f.command(['auth', 'logout'], { TSP_API_URL: f.api + '/other-api' }),
+  ];
+  assert.deepEqual(f.requests.map(r => r.path), []);
+  assert.equal(readFileSync(config, 'utf8'), original);
+  for (const reply of replies) {
+    assert.equal(reply.json().error.code, 'auth_profile_mismatch');
+    assert.doesNotMatch(reply.out + reply.err, /environment-token|device-token-1|old-password|new-password/);
+  }
+  const matching = { TSP_TOKEN: 'device-token-1', TSP_API_URL: f.api + '/' };
+  const change = await f.command(['auth', 'passwd', '--current', 'old-password', '--new', 'new-password'], matching);
+  assert.equal(change.json().data.user_code, 'member');
+  assert.equal((await f.command(['auth', 'logout'])).json().data.logged_out, true);
+  assert.equal(existsSync(config), false);
+});
+
 test('unbound and unauthenticated MCP initializes, discovers tools and provides login guidance without filesystem writes', async t => {
   const f = await fixture(t, { auth: false });
   const client = await f.mcp();
@@ -163,6 +381,64 @@ test('unbound and unauthenticated MCP initializes, discovers tools and provides 
   toolError(await client.call('list_platform_skills', {}), /login_required/u);
   const context = parseContent(await client.call('get_connection_context', {}));
   assert.match(JSON.stringify(context), /login|登录/iu);
+  assert.match(context[0].nextStep, /设备登录档案.*tsp auth login --api API_URL --web WEB_URL/);
+  const offline = (await f.command(['doctor', '--offline'])).json().data;
+  assert.equal(offline.healthy, false);
+  assert.ok(offline.issues.some(issue => issue.code === 'auth_not_logged_in' && issue.hint.includes('--web WEB_URL')));
+  assert.ok(!offline.issues.some(issue => issue.code === 'agent_login_required'));
+  const whoami = await f.command(['auth', 'whoami']);
+  assert.equal(whoami.json().error.code, 'auth_not_logged_in');
+  assert.match(whoami.json().error.message, /--web WEB_URL/);
+  assert.equal(context[0].firstRead, undefined);
+  assert.equal(f.requests.length, 0);
+  f.assertUnbound();
+});
+
+test('stdio search_tools discovers only the current session and reuses its exact schema without login', async t => {
+  const f = await fixture(t, { auth: false });
+  const client = await f.mcp(['--read-only', '--require-memory-turn', '--lock-project', '--project', projectA]);
+  const tools = (await client.rpc('tools/list')).result.tools;
+  const search = async args => parseContent(await client.call('search_tools', args))[0];
+  const modules = (await search({})).modules;
+  assert.equal(modules.reduce((sum, item) => sum + item.toolCount, 0), tools.length);
+  assert.deepEqual((await search({ access: 'write' })).modules, []);
+  for (const query of ['my tasks', '分身', '查看收件箱', '回复消息']) {
+    assert.deepEqual((await search({ query })).tools, [], query);
+  }
+  for (const name of ['create_team', 'edit_personal_memory', 'read_memory_document', 'request_code_analysis']) {
+    assert.deepEqual((await search({ query: name, includeSchema: true })).tools, [], name);
+  }
+  for (const name of ['query_local_code', 'search_memory']) {
+    const result = await search({ query: name, module: name === 'query_local_code' ? 'code' : 'memory', includeSchema: true });
+    assert.deepEqual(result.tools[0].inputSchema, tools.find(tool => tool.name === name).inputSchema);
+  }
+  for (const args of [{ projectCode: projectB }, { includeSchema: true, query: 'memory' }, { limit: 21 }]) {
+    assert.equal((await client.call('search_tools', args)).error.code, -32602);
+  }
+  assert.equal(f.requests.length, 0);
+  f.assertUnbound();
+});
+
+test('CLI tool discovery pages the installed workspace catalog and opts into individual schemas and governance', async t => {
+  const f = await fixture(t, { auth: false });
+  const command = async (...args) => {
+    const result = await f.command(['tools', ...args]);
+    assert.equal(result.code, 0, result.out + result.err);
+    return result.json().data;
+  };
+  const local = await command('search', 'query_local_code', '--module', 'code', '--access', 'read', '--schema');
+  assert.ok(local.tools[0].inputSchema.required.includes('run'));
+  const page = await command('search', '--module', 'requirements', '--offset', '20', '--limit', '20');
+  assert.equal(page.tools.length, page.total - 20);
+  assert.ok(page.tools.length > 0 && page.tools.every(tool => !tool.inputSchema));
+  assert.equal(page.nextOffset, null);
+  const workspace = await command('call', 'search_tools', '--input', JSON.stringify({ query: 'create_team', includeSchema: true }));
+  assert.deepEqual(workspace.tools[0].inputSchema.required, ['name']);
+  const mine = await command('search', 'my tasks', '--access', 'read');
+  assert.equal(mine.tools[0]?.name, 'get_project_delivery_brief');
+  assert.deepEqual((await command('search', '分身收件箱')).tools, []);
+  const managed = await command('search', 'edit_personal_memory', '--allow-personal-management', '--access', 'write');
+  assert.equal(managed.tools[0].name, 'edit_personal_memory');
   assert.equal(f.requests.length, 0);
   f.assertUnbound();
 });
@@ -177,6 +453,31 @@ test('authenticated unbound discovery lists authorized projects without selectin
   toolError(await client.call('read_code_catalog', {}), /project_selection_required/u);
   assert.ok(f.requests.some(request => request.path === '/projects'));
   assert.equal(f.requests.some(request => request.path.includes('/code-understanding/')), false);
+  f.assertUnbound();
+});
+
+test('list_projects pages after matching the query and locked scope, without binding a project', async t => {
+  const f = await fixture(t), client = await f.mcp();
+  const list = async (connection, args) => parseContent(await connection.call('list_projects', args))[0];
+  const first = await list(client, { limit: 1 });
+  assert.equal(first.nextOffset, 1);
+  assert.equal(first.items[0].role, 'viewer');
+  const last = await list(client, { offset: first.nextOffset, limit: 1 });
+  assert.equal(last.nextOffset, null);
+  assert.equal(last.truncated, false);
+  assert.equal(last.items[0].projectCode, projectB);
+  const filtered = await list(client, { query: 'Beta', limit: 1 });
+  assert.deepEqual(filtered.items, last.items);
+  assert.equal(filtered.total, 1);
+  const locked = await f.mcp(['--lock-project', '--project', projectB]);
+  assert.deepEqual((await list(locked, { limit: 1 })).items, last.items);
+  const beyond = await list(locked, { offset: 1 });
+  assert.equal(beyond.total, 1);
+  assert.deepEqual(beyond.items, []);
+  for (const args of [{ offset: -1 }, { limit: 0 }, { query: ' ' }, { principal: 'other' }]) {
+    assert.equal((await client.call('list_projects', args)).error.code, -32602);
+  }
+  assert.equal(f.requests.length, 5);
   f.assertUnbound();
 });
 
@@ -262,6 +563,19 @@ test('existing workspace defaults remain compatible and reject silent binding ch
   assert.equal(f.requests.some(request => request.path === `/projects/${projectB}/code-understanding/context`), false);
 });
 
+test('CLI binding changes cannot silently retarget a running MCP session', async t => {
+  const f = await fixture(t, { bound: projectA }), client = await f.mcp();
+  const brief = async connection => parseContent(await connection.call('read_memory_brief', { scope: 'project' }));
+  assert.match(JSON.stringify(await brief(client)), /Alpha-only/u);
+  assert.equal((await f.command(['project', 'bind', projectB])).json().error.code, 'project_binding_conflict');
+  assert.match(JSON.stringify(await brief(client)), /Alpha-only/u);
+  assert.equal((await f.command(['project', 'bind', projectB, '--replace', projectA])).json().ok, true);
+  toolError(await client.call('read_memory_brief', { scope: 'project' }), /memory_binding_changed/u);
+  const fresh = JSON.stringify(await brief(await f.mcp()));
+  assert.match(fresh, /Beta-only/u);
+  assert.doesNotMatch(fresh, /Alpha-only/u);
+});
+
 test('memory receipts cannot cross per-call project boundaries', async t => {
   const f = await fixture(t), client = await f.mcp();
   const alpha = parseContent(await client.call('read_memory_brief', { scope: 'project', projectCode: projectA }));
@@ -301,7 +615,9 @@ test('selected project personal lists include cross-origin account preferences a
   toolError(await client.call('read_personal_memory', { projectCode: projectB, source: personalOtherAccount.source }), /project_forbidden/u);
   const sourceRequests = f.requests.filter(request => request.path === `/projects/${projectB}/memory/sources`);
   assert.deepEqual(sourceRequests[0].body.sources, [personalAccount.revisionSource, personalProject.revisionSource]);
-  assert.deepEqual(f.requests.filter(request => request.path === '/memory/personal').map(request => request.query), [{ status: 'active' }]);
+  assert.ok(sourceRequests.every(request => request.body.scope === 'personal'));
+  assert.equal(f.requests.some(request => request.path === '/memory/personal'), false);
+  assert.deepEqual(f.requests.find(request => request.path === '/memory/personal/applicable').body, { projectCode: projectB });
   f.assertUnbound();
 });
 
@@ -354,7 +670,12 @@ test('one-click OpenCode connection is interactive, idempotent and preserves unr
   const args = ['agent', 'connect', '--harness', 'opencode', '--host-home', home, '--project', projectA];
   const first = await f.command(args);
   assert.equal(first.code, 0, first.out || first.err);
-  assert.deepEqual(first.json().data, {
+  const { nextStep, tryPrompt, ...connection } = first.json().data;
+  assert.deepEqual(f.requests.map(r => r.path), ['/auth/whoami', '/projects/' + projectA], 'configuration only verifies the selected project');
+  assert.match(nextStep, /重启/);
+  assert.match(nextStep, /HTTP Connector/);
+  assert.match(tryPrompt, /team_synergy_local.*get_connection_context.*list_project_materials/);
+  assert.deepEqual(connection, {
     harness: 'opencode', projectCode: projectA, workspace: f.cwd, serverName: 'team_synergy_local',
     status: 'configured', access: 'interactive', capture: 'not_requested', restartRequired: true,
   });
@@ -374,6 +695,8 @@ test('one-click OpenCode connection is interactive, idempotent and preserves unr
   const second = await f.command(args);
   assert.equal(second.code, 0, second.out || second.err);
   assert.equal(second.json().data.status, 'unchanged');
+  assert.doesNotMatch(second.json().data.nextStep, /^请先重启/);
+  assert.equal(second.json().data.tryPrompt, tryPrompt);
   const dirty = readFileSync(file, 'utf8');
   const different = await f.command([...args.slice(0, -1), projectB]);
   assert.equal(different.json().error.code, 'agent_mcp_conflict');

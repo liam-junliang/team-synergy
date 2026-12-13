@@ -2,32 +2,43 @@ import type { Command } from 'commander';
 import { DomainError } from '@team-synergy/domain';
 import {
   agentWorkspaceActionByName, agentWorkspaceActions, agentWorkspaceInputSchema,
-  PublicCodeSchema, SearchAgentToolsInput, searchAgentTools, type AgentToolModule,
+  PublicCodeSchema, SearchLocalAgentToolsInput, searchAgentTools,
 } from '@team-synergy/contracts';
 import { z } from 'zod';
 import { AgentToolInputError, type AgentToolOptions } from './agent-capabilities.js';
 import { experienceWriteFlags, experienceWriteScopes } from './agent-experience-options.js';
 import { createAgentConnection } from './agent-connection.js';
-import { createAgentToolSession, listAgentTools, serveMemoryMcp } from './memory-mcp.js';
+import { deviceLoginExample, deviceLoginStep } from './browser-auth.js';
+import { createAgentToolSession, localAgentCatalog, serveMemoryMcp } from './memory-mcp.js';
 
 type Print = (result: { ok: true; data: unknown }) => void;
-function localToolModule(name: string): AgentToolModule {
-  if (name.includes('memory') || name.includes('memories') || name.includes('experience')) return 'memory';
-  if (name.includes('skill')) return 'skills';
-  if (name.includes('material') || name.includes('wiki_graph')) return 'materials';
-  if (name.includes('code_')) return 'code';
-  return 'projects';
-}
+const projectHelp = '请执行 tsp project list 核对 project_code，再用 --project CODE 指定项目，或在 --input 中提供 projectCode。';
+const firstReadHelp = [
+  '首次使用 · 只读查看交付进度和我的待办',
+  '  1. ' + deviceLoginStep,
+  '     ' + deviceLoginExample,
+  '  2. tsp tools call get_connection_context     核对本机 Agent 使用的账号',
+  '  3. tsp project list                         按团队和项目名确认 project_code',
+  '  4. tsp tools call get_project_delivery_brief --project CODE',
+  '     把 CODE 换成上一步的 project_code。项目不可见时先核对账号与项目成员权限。',
+  '  项目资料、记忆和代码可用本机 tsp mcp（stdio）。查询交付简报用 CLI 或 HTTP Connector。',
+].join('\n');
 
 function cliTools(options: AgentToolOptions = {}) {
   return [
-    ...listAgentTools(options).map(tool => ({ ...tool, module: localToolModule(tool.name) })),
+    ...localAgentCatalog(options),
     ...agentWorkspaceActions.map(action => ({
       name: action.name, module: action.module, description: action.description,
-      inputSchema: z.toJSONSchema(agentWorkspaceInputSchema(action), { io: 'input' }),
+      get inputSchema() { return z.toJSONSchema(agentWorkspaceInputSchema(action), { io: 'input' }); },
       annotations: { readOnlyHint: action.method === 'GET', destructiveHint: action.destructive ?? false },
     })),
   ];
+}
+function searchCliTools(args: unknown, options: AgentToolOptions) {
+  const input = SearchLocalAgentToolsInput.safeParse(args);
+  if (!input.success) throw new DomainError('agent_invalid_input', input.error.issues.map(issue =>
+    `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
+  return searchAgentTools(cliTools(options), input.data);
 }
 function inputJson(text: string): unknown {
   if (Buffer.byteLength(text, 'utf8') > 64000) throw new DomainError('agent_input_too_large', '工具输入超过64KB');
@@ -35,17 +46,18 @@ function inputJson(text: string): unknown {
 }
 async function call(name: string, input: unknown, print: Print, options: AgentToolOptions = {}, projectCode?: string) {
   if (projectCode !== undefined) {
-    if (!PublicCodeSchema.safeParse(projectCode).success || !input || typeof input !== 'object' || Array.isArray(input))
-      throw new DomainError('agent_invalid_input', '请提供有效项目编号和工具对象参数');
+    if (!PublicCodeSchema.safeParse(projectCode).success) throw new DomainError('agent_invalid_input', projectHelp);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new DomainError('agent_invalid_input', '--input 需要 JSON 对象。');
     if ('projectCode' in input && input.projectCode !== projectCode)
       throw new DomainError('agent_invalid_input', '--project 与输入的 projectCode 不一致');
     input = { ...input, projectCode };
   }
+  if (name === 'search_tools') return print({ ok: true, data: searchCliTools(input, options) });
   const workspaceAction = agentWorkspaceActionByName(name);
   if (workspaceAction) {
     const parsed = agentWorkspaceInputSchema(workspaceAction).safeParse(input);
     if (!parsed.success) throw new DomainError('agent_invalid_input', parsed.error.issues.map(issue =>
-      `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
+      issue.path[0] === 'projectCode' ? projectHelp : `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
     print({ ok: true, data: await createAgentConnection().runWorkspaceAction(name, parsed.data) });
     return;
   }
@@ -56,6 +68,7 @@ async function call(name: string, input: unknown, print: Print, options: AgentTo
   }
 }
 export function registerAgentToolCommands(program: Command, print: Print) {
+  program.description(program.description() + '\n\n' + firstReadHelp);
   const agent = program.command('agent').description('配置成员自带 Agent 的平台 MCP');
   experienceWriteFlags(agent.command('connect')).requiredOption('--harness <name>', 'codex / dsh / opencode / claudecode')
     .requiredOption('--project <code>', '固定项目编号').option('--capture', '显式注册已验证的原生会话采集')
@@ -68,21 +81,35 @@ export function registerAgentToolCommands(program: Command, print: Print) {
       print({ ok: true, data: await connectAgent(opts) });
     });
 
-  const tools = program.command('tools').description('与 HTTP Connector 共用的平台动作目录及本机工具入口');
-  experienceWriteFlags(tools.command('list')).option('--allow-personal-management', '额外列出本人记忆编辑/撤回工具').action(opts =>
+  const tools = program.command('tools').description('与 HTTP Connector 共用的平台动作目录及本机工具入口')
+    .addHelpText('after', '\n' + firstReadHelp + '\n\n查找只读工具或核对参数\n  tsp tools search 待办 --access read\n  tsp tools search get_project_delivery_brief --schema');
+  experienceWriteFlags(tools.command('list')).description('列出本机 CLI 可识别的工具及完整参数定义')
+    .option('--allow-personal-management', '额外列出本人记忆编辑/撤回工具').action(opts =>
     print({ ok: true, data: cliTools({ ...opts, personalManagement: !!opts.allowPersonalManagement }).map(({ module: _module, ...tool }) => tool) }));
-  experienceWriteFlags(tools.command('search [query]')).description('按模块和中英文关键词检索工具')
-    .option('--module <name>', '模块名称').option('--limit <count>', '最多 20 个结果', Number)
+  experienceWriteFlags(tools.command('search [query]')).description('检索当前 CLI 工具目录，实际调用时验证账号及项目权限')
+    .option('--module <name>', '模块名称').option('--limit <count>', '每页最多 20 个结果', Number)
+    .option('--offset <count>', '从上页 nextOffset 继续', Number)
+    .option('--access <mode>', 'read 只读工具，write 可能改变状态的工具')
+    .option('--schema', '按完整工具名称查询时附上输入定义')
+    .option('--allow-personal-management', '额外检索本人记忆编辑/撤回工具')
     .action((query, opts) => {
-      const input = SearchAgentToolsInput.safeParse({ query, module: opts.module, limit: opts.limit });
-      if (!input.success) throw new DomainError('agent_invalid_input', '请检查工具模块、关键词和结果数量');
-      print({ ok: true, data: searchAgentTools(cliTools(opts), input.data) });
+      const { module, access, limit, offset, schema: includeSchema } = opts;
+      print({ ok: true, data: searchCliTools({ query, module, access, limit, offset, includeSchema },
+        { ...opts, personalManagement: !!opts.allowPersonalManagement }) });
     });
-  experienceWriteFlags(tools.command('call <name>')).option('--input <json>', '使用 tools list 中的同一输入schema', '{}')
+  experienceWriteFlags(tools.command('call <name>')).description('调用单个工具，项目操作按当前账号权限执行')
+    .addHelpText('after', '\n' + firstReadHelp)
+    .option('--input <json>', '参数对象，用 tsp tools search 工具名 --schema 核对字段', '{}')
     .option('--project <code>', '本次调用的项目编号，不要求本机工作区绑定')
     .option('--allow-personal-management', '显式开放本次本人记忆管理调用')
     .action((name, opts) => call(name, inputJson(opts.input), print, { ...opts, personalManagement: !!opts.allowPersonalManagement }, opts.project));
   experienceWriteFlags(program.command('mcp')).description('启动项目记忆、资料和代码检索 MCP stdio 服务')
+    .addHelpText('after', [
+      '\n默认由 Agent 宿主启动。普通连接先调用 get_connection_context，确认项目后调用 list_project_materials。',
+      '项目交付简报可通过 HTTP Connector 或 tsp tools call get_project_delivery_brief --project CODE 查看。',
+      '使用 --agent 时仅提供分身协作工具。先用 tsp project list 确认项目，将分身共享到该项目，再以 --project CODE 启动或向 list_project_agents 传入 projectCode。',
+      '加上 --read-only 时仅列出项目分身。核对关联任务可在已登录的 CLI 运行 tsp task status <task_code>。',
+    ].join('\n'))
     .option('--agent <handle>', '使用设备派生短期分身会话，提供协作工具')
     .option('--project <code>', '默认项目编号；可由各工具的 projectCode 覆盖，不要求本机绑定')
     .option('--allow-personal-management', '额外开放本人记忆编辑/撤回；不扩大平台权限')

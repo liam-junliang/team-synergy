@@ -2,6 +2,7 @@ import { t } from './i18n';
 import type { IntakeBatchDetail } from './intakeApi';
 import { ENTERPRISE_ARTIFACTS } from '../../../packages/contracts/src/intake-quality-catalog';
 import { IntakeCoverage } from './IntakeCoverage';
+import { focusMarkdownBlock, nearestMarkdownBlock } from './MarkdownDocument';
 
 const artifactLabels = Object.fromEntries(ENTERPRISE_ARTIFACTS.map(artifact => [artifact.type, artifact.title]));
 const gateLabels = { unknown: '档位未确认', blocked: '有质量阻断项', eligible: '规则门禁可进入审阅', stale: '检查依据已变化' };
@@ -37,10 +38,7 @@ export function locateIntakeQualityLine(container: HTMLElement | null, line?: nu
   if (!container) return false;
   const markdown = container.querySelector<HTMLElement>('[data-intake-candidate-content]');
   if (!markdown) return false;
-  const nodes = Array.from(markdown.querySelectorAll<HTMLElement>('[data-source-line]'));
-  const target = Number.isSafeInteger(line) && Number(line) > 0 ? nodes.filter(node => Number(node.dataset.sourceLine) <= Number(line)).at(-1) ?? nodes[0] ?? markdown : markdown;
-  target.setAttribute('tabindex', '-1');
-  target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  target.focus({ preventScroll: true });
-  return true;
+  if (!line || !Number.isSafeInteger(line) || line < 1) return focusMarkdownBlock(markdown);
+  const nodes = markdown.querySelectorAll<HTMLElement>('[data-source-line]');
+  return focusMarkdownBlock(nearestMarkdownBlock(nodes, line) ?? nodes[0] ?? markdown);
 }

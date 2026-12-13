@@ -32,7 +32,7 @@ export function codeCondition(table: CodeTable, identifier: string) {
   return eq(table.legacy_code as never, value);
 }
 
-export async function findUserByCode(db: Db, identifier: string) {
+export async function findUserByCode(db: Pick<Db, 'select'>, identifier: string) {
   const condition = codeCondition(schema.users, identifier);
   if (!condition) return undefined;
   const [row] = await db.select().from(schema.users).where(condition).limit(1);
@@ -46,7 +46,7 @@ export async function findTeamByCode(db: Db, identifier: string) {
   return row;
 }
 
-export async function findProjectByCode(db: Db, identifier: string) {
+export async function findProjectByCode(db: Pick<Db, 'select'>, identifier: string) {
   const condition = codeCondition(schema.projects, identifier);
   if (!condition) return undefined;
   const [row] = await db.select().from(schema.projects).where(condition).limit(1);
@@ -88,7 +88,7 @@ export async function findRequirementByCode(db: Db, identifier: string) {
   return row;
 }
 
-export async function findRequirementDocumentByCode(db: Db, identifier: string) {
+export async function findRequirementDocumentByCode(db: Pick<Db, 'select'>, identifier: string) {
   const condition = codeCondition(schema.requirementDocuments, identifier);
   if (!condition) return undefined;
   const [row] = await db.select().from(schema.requirementDocuments).where(condition).limit(1);
@@ -130,7 +130,7 @@ export async function findDesignPrototypeByCode(db: Db, identifier: string) {
   return row;
 }
 
-export async function findTaskByCode(db: Db, identifier: string) {
+export async function findTaskByCode(db: Pick<Db, 'select'>, identifier: string) {
   const condition = codeCondition(schema.tasks, identifier);
   if (!condition) return undefined;
   const [row] = await db.select().from(schema.tasks).where(condition).limit(1);

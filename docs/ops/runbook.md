@@ -58,7 +58,11 @@ migrate 非 0、readiness 失败、迁移 head/hash 不匹配或关键业务失�
 
 `GET /metrics` 返回 Prometheus 文本，必须携带当前有效系统管理员会话（Bearer 或已验证的浏览器 Cookie）。请为采集器使用受控的管理员 Bearer 设备凭据，通过秘密文件注入，不把令牌写进抓取 URL、命令历史或日志。未认证为 401，普通成员为 403。指标标签只含方法、路由模板、状态码和固定状态枚举，不含账号、项目编码、请求参数或 SQL。
 
-指标包括 `tsp_http_requests_total`、`tsp_http_request_duration_seconds`、`tsp_db_pool_connections`、`tsp_tasks`、`tsp_system_agent_jobs`、`tsp_system_agent_generation_success_ratio`。查询超过 500ms 时日志只包含时长、route/method/request_id，不记录 SQL、参数或数据库异常。`TSP_DB_STATEMENT_TIMEOUT_MS` 默认 30000；0 仅用于受控长迁移/DDL，不建议关闭在线 API 超时。没有请求上下文的后台查询仅记录时长。
+指标包括 `tsp_http_requests_total`、`tsp_http_request_duration_seconds`、`tsp_tasks`、`tsp_system_agent_jobs`、`tsp_system_agent_generation_success_ratio`。查询超过 500ms 时日志只包含时长、route/method/request_id，不记录 SQL、参数或数据库异常。`TSP_DB_STATEMENT_TIMEOUT_MS` 默认 30000。0 仅用于受控长迁移或 DDL，不建议关闭在线 API 超时。没有请求上下文的后台查询仅记录时长。
+
+按 API 实例分别抓取 `tsp_db_pool_connections`。`state="total"` 是池内连接总数，`idle` 是空闲数，`active` 是两者之差，`waiting` 是排队等候连接的请求数。`tsp_db_pool_max_connections` 是该池的配置上限。采集这些值直接读取进程内状态，无需额外 SQL。端点的管理员鉴权和业务统计仍需访问数据库，因此数据库饱和时还要检查抓取失败和超时。若等待持续出现，先排查慢查询、长事务和连接归还，再评估是否增加容量。
+
+`TSP_DB_POOL_MAX` 默认为 10，接受无前导零的十进制正整数，配置无效会阻止启动。容器部署可在私有 `api.env` 中设置并重建 API 容器。部署前将峰值同时运行的各 API 实例连接池上限相加，计入滚动发布期间的新旧实例，并为其他进程、迁移和运维预留连接。随附 Compose 中 PostgreSQL 的 `max_connections` 为 40，三个默认实例最多已占 30 个连接。
 
 以已登录的系统管理员在 CLI 执行：
 
@@ -95,6 +99,18 @@ Remove-Item Env:TSP_ALLOW_LOCAL_ADMIN_RESET
 执行 `pnpm migration:check`；CI 同步检查。现有 46 个迁移以 LF 规范化 SHA-256 固化为历史基线，不追溯改写旧 SQL。新增迁移必须登记且时间戳单调递增；禁止同一迁移添加 NOT NULL 列并执行 DROP，禁止事务迁移中使用 CONCURRENTLY。
 
 expand/contract：先新增可空列，分批回填并部署兼容双读/双写，记录验证窗口，再用后续迁移收紧约束，最后独立迁移删除旧列。不可通过更新历史摘要或注释豁免违规新 SQL。
+
+### 从 25a49e5 升级到本轮协作与测试流程
+
+在已有环境执行下列步骤之前，用备份恢复出的隔离库演练迁移与旧版恢复。记录数据库体量、索引耗时、锁等待和可接受的停写窗口。按本手册的部署流程停写并完成备份，再按序使用仓库迁移入口，不要另在运行库手工执行 SQL。
+
+| 迁移 | 兼容范围与复核 |
+| --- | --- |
+| [0079](../../packages/persistence/drizzle/0079_task_requirement_documents.sql) | 为任务的每项需求增加可空来源版本和部分索引。旧主需求仍可使用任务保存的版本。无法核实的历史附加来源保持为空，不用今天的版本填补。 |
+| [0080](../../packages/persistence/drizzle/0080_requirement_revision_titles.sql) | 允许保存各版需求标题。已知的旧当前版在下一次编辑时保留标题。未知历史继续标明缺失。核对一次改名后新旧版本以及已引用版本的展示。 |
+| [0081](../../packages/persistence/drizzle/0081_test_result_defect_lookup.sql) | 为有缺陷编号的测试结果建立局部哈希索引。用于按编号等值查询，保留历史长值。核对历史缺陷的关联结果、执行环境和用例版本。 |
+
+0079 与 0081 在事务内正常建索引，建索引期间可能阻塞相关表写入。迁移完成后再启用新版 API、Web 和工具。确认新旧客户端均能读取任务，验证测试结果回链和重复提交处理，再恢复流量。若需回退，先停写并保留失败现场，按上文「迁移失败与回滚」处理。不要直接删除列、重写历史或假定旧写入端也会保存新增字段。
 
 大表索引采用 `CREATE INDEX CONCURRENTLY` / `DROP INDEX CONCURRENTLY`；大表重建使用 `REINDEX ... CONCURRENTLY`。这些命令必须放在独立手工 DDL 文件，禁止写入 Drizzle journal（迁移器包事务）。上线前备份，记录数据库/版本、DDL 文件摘要、开始/结束时间、锁/耗时、实际索引状态；在维护窗口单独 psql 自动提交执行，不开启 BEGIN。查询 pg_index 确认 indisvalid/indisready；失败的 INVALID 索引应确认依赖后单独 DROP INDEX CONCURRENTLY，再按运行记录重试。不要伪造 __drizzle_migrations 来标记手工 DDL。
 

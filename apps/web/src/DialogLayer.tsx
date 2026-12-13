@@ -2,7 +2,50 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 const layers: HTMLDivElement[] = [];
-const focusableSelector = 'button, input:not([type="hidden"]), textarea, select, a[href], summary, [tabindex]';
+let suspendedRoot: HTMLElement | undefined;
+const priorVisibility = new WeakMap<HTMLElement, string | null>();
+
+function suspend(element: HTMLElement) {
+  priorVisibility.set(element, element.getAttribute('aria-hidden'));
+  element.inert = true;
+  element.setAttribute('aria-hidden', 'true');
+}
+
+function resume(element: HTMLElement) {
+  const previous = priorVisibility.get(element);
+  if (previous === undefined) return;
+  priorVisibility.delete(element);
+  element.inert = false;
+  if (previous === null) element.removeAttribute('aria-hidden');
+  else element.setAttribute('aria-hidden', previous);
+}
+
+// Only the top portal is interactive. The page may have been hidden before the first dialog opened.
+export function registerDialogLayer(element: HTMLDivElement, root: HTMLElement | null) {
+  const previous = layers.at(-1);
+  if (previous) suspend(previous);
+  else if (root && !root.inert && !root.contains(element)) {
+    suspendedRoot = root;
+    suspend(root);
+  }
+  layers.push(element);
+  return () => {
+    const index = layers.indexOf(element);
+    if (index < 0) return false;
+    const wasTop = index === layers.length - 1;
+    layers.splice(index, 1);
+    resume(element);
+    if (!wasTop) return false;
+    const next = layers.at(-1);
+    if (next) resume(next);
+    else if (suspendedRoot) {
+      resume(suspendedRoot);
+      suspendedRoot = undefined;
+    }
+    return true;
+  };
+}
+const focusableSelector = 'button, input:not([type="hidden"]), textarea, select, a[href], iframe, summary, [tabindex]';
 
 function focusableWithin(layer: HTMLDivElement): HTMLElement[] {
   return Array.from(layer.querySelectorAll<HTMLElement>(focusableSelector)).filter(element =>
@@ -27,12 +70,10 @@ export function DialogLayer({ className, onDismiss, dismissDisabled = false, chi
   useEffect(() => {
     const element = layer.current;
     if (!element) return;
-    const previous = layers.at(-1);
-    layers.push(element);
     if (!element.contains(document.activeElement)) {
       (focusableWithin(element)[0] ?? element).focus({ preventScroll: true });
     }
-    if (previous) previous.inert = true;
+    const unregister = registerDialogLayer(element, document.getElementById('root'));
     function handleKey(event: KeyboardEvent) {
       if (!element || layers.at(-1) !== element || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
@@ -52,14 +93,12 @@ export function DialogLayer({ className, onDismiss, dismissDisabled = false, chi
     window.addEventListener('keydown', handleKey);
     return () => {
       window.removeEventListener('keydown', handleKey);
-      const wasTop = layers.at(-1) === element;
-      layers.splice(layers.indexOf(element), 1);
-      if (!wasTop) return;
-      const newTop = layers.at(-1);
-      if (newTop) newTop.inert = false;
+      if (!unregister()) return;
       queueMicrotask(() => {
         const top = layers.at(-1);
         if (top?.contains(document.activeElement)) return;
+        // A closing dialog may have transferred focus to a specific document line.
+        if (!top && document.activeElement && document.activeElement !== document.body) return;
         if (opener?.isConnected && (!top || top.contains(opener))) opener.focus({ preventScroll: true });
         else if (top) (focusableWithin(top)[0] ?? top).focus({ preventScroll: true });
       });

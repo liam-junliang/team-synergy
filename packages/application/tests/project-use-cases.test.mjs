@@ -19,13 +19,69 @@ import {
   insertFeature,
   insertProject,
   insertRequirement,
-  insertTask,
   insertUser,
   seedWorkspaceProject,
   useTestDb,
 } from './test-db.mjs';
 
 const fixture = useTestDb(import.meta.url);
+
+test('project discovery keeps permissions, counts and ordering with bounded database visits', async t => {
+  const { db, team, users: { chen, wang }, project } = await seededDb();
+  const projects = createProjectUseCasesProject(db);
+  const teams = createTeamUseCases(db);
+  const members = createMemberUseCases(db);
+  const people = await db.insert(schema.users).values(Array.from({ length: 15 }, (_, i) => ({
+    display_name: 'Member ' + i, account: 'member' + i, created_at: 't0',
+    status: i === 0 ? 'disabled' : 'active', deleted_at: i === 1 ? 't1' : null,
+  }))).returning();
+  const externalOwner = people.at(-1);
+  await db.insert(schema.teamMembers).values(people.slice(0, -1).map(user => ({
+    principal_id: user.id, team_id: team.id, role: 'member', display_name: user.display_name, created_at: 't0',
+  })));
+  const rows = await db.insert(schema.projects).values(Array.from({ length: 12 }, (_, i) => ({
+    owner_principal_id: externalOwner.id, created_by: chen.id, team_id: team.id,
+    member_policy: i < 10 ? 'team_write' : 'private', status: i === 11 ? 'archived' : 'active', name: 'Project ' + i,
+  }))).returning();
+  await db.insert(schema.members).values([chen, wang, ...people.slice(0, 3)].map(user => ({
+    project_id: rows[0].id, principal_id: user.id, display_name: user.display_name,
+    role: user === chen ? 'owner' : 'viewer', created_at: 't0',
+  })));
+  const visits = {};
+  async function measure(name, read) {
+    visits[name] = 0;
+    function acquired() { visits[name]++; }
+    db.$client.on('acquire', acquired);
+    try { return await read(); }
+    finally { db.$client.off('acquire', acquired); }
+  }
+  const visible = await measure('projects', () => projects.listProjects('user-wang', 'TEAM-APP'));
+  assert.equal(visible.length, 11);
+  assert.ok(visible.every(row => ![rows[10].code, rows[11].code].includes(row.project_code)));
+  assert.equal(visible.find(row => row.project_code === project.code).members_count, 2);
+  const first = visible.find(row => row.project_code === rows[0].code);
+  assert.equal(first.role, 'viewer');
+  assert.equal(first.owner_code, externalOwner.code);
+  assert.equal(first.created_by_code, chen.code);
+  assert.equal(first.members_count, 15);
+  assert.equal(visible.find(row => row.project_code === rows[1].code).role, 'member');
+  const roster = await measure('members', () => members.listMembers(rows[0].code, wang.code));
+  assert.equal(roster.length, first.members_count);
+  assert.equal(roster.find(row => row.user_code === chen.code).role, 'admin');
+  assert.equal(roster.find(row => row.user_code === externalOwner.code).is_external, true);
+  assert.equal(roster.find(row => row.user_code === externalOwner.code).role, 'owner');
+  const mine = await measure('teams', () => teams.listTeams(wang.code));
+  assert.equal(mine[0].projects_count, 11);
+  assert.equal((await teams.listTeams(chen.code))[0].projects_count, 12);
+  assert.equal((await projects.getProject(rows[11].code, externalOwner.code)).data.capabilities.write, false);
+  assert.equal((await projects.getProject(rows[10].code, wang.code)).ok, false);
+  assert.deepEqual(await projects.listProjects(people[1].code), []);
+  assert.deepEqual(await projects.listProjects('   '), []);
+  assert.deepEqual(await projects.listProjects(wang.code, '   '), []);
+  assert.deepEqual(await members.listMembers(rows[0].code, people[0].code), []);
+  t.diagnostic(JSON.stringify(visits));
+  assert.ok(Object.values(visits).every(count => count <= 3), JSON.stringify(visits));
+});
 
 async function seededDb() {
   const db = fixture.db;
@@ -104,9 +160,16 @@ test('project list：仅返回用户参与的多个项目及各自角色', async
     teamOneExtra.data.team_code,
     teamOne.data.team_code,
   ]);
-  const invalidTeamOrder = await teams.reorderTeams({ teamCodes: [teamOne.data.team_code], principalCode: one.code });
-  assert.equal(invalidTeamOrder.ok, false);
-  assert.equal(invalidTeamOrder.error.code, 'team_order_invalid');
+  for (const teamCodes of [
+    [teamOne.data.team_code],
+    [teamOne.data.team_code, teamOne.data.team_code],
+    [teamOne.data.team_code, teamTwo.data.team_code],
+  ]) {
+    const invalidTeamOrder = await teams.reorderTeams({ teamCodes, principalCode: one.code });
+    assert.equal(invalidTeamOrder.ok, false);
+    assert.equal(invalidTeamOrder.error.code, 'team_order_invalid');
+  }
+  assert.deepEqual((await teams.listTeams(one.code)).map(team => team.team_code), reorderedTeams.data.team_codes);
 
   const reorderedProjects = await projects.reorderProjects({
     teamCode: teamOne.data.team_code,
@@ -455,6 +518,7 @@ test('项目隔离：其他项目的 Owner 不能在当前项目创建或分派�
   const feature = await projects.createFeature({ projectCode: projectB.data.project_code, title: 'forbidden', principalCode: ctx.users.chen.code });
   assert.equal(feature.ok, false);
   assert.equal(feature.error.code, 'feature_forbidden');
+  assert.match(feature.error.message, /项目负责人或管理员/);
 
   const task = await projects.createTask({
     featureCode: featureB.code,
@@ -466,6 +530,8 @@ test('项目隔离：其他项目的 Owner 不能在当前项目创建或分派�
   });
   assert.equal(task.ok, false);
   assert.equal(task.error.code, 'create_task_forbidden');
+  assert.match(task.error.message, /项目负责人或管理员/);
+  assert.match(task.error.message, /有写权限的成员/);
 
   const requirement = await createRequirementUseCases(ctx.db).createRequirement({
     featureCode: featureB.code,

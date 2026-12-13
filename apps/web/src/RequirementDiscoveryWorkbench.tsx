@@ -1,9 +1,10 @@
 import { useProjectAccess } from './useProjectAccess';
+import { ProjectFormControls } from './taskRefresh';
 import { t, getLocale } from './i18n.ts';
 import { useLocale } from './useLocale';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { requirementWorkspacePath } from './workspaceRouting';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
+import { agentCollabWorkspacePath, agentMemoryWorkspacePath, requirementWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 import { navigateWorkspace } from './workspaceNavigation';
 import { DialogLayer } from './DialogLayer';
 import {
@@ -15,6 +16,7 @@ import {
   linkRequirementTopicDocuments,
   linkRequirementTopicIdeas,
   listRequirementDocumentReviews,
+  listRequirementDocuments,
   listRequirementIdeas,
   listRequirementTopics,
   startRequirementDocumentReview,
@@ -22,7 +24,6 @@ import {
   voteRequirementDocumentReview,
   withdrawRequirementTopicEntry,
   type RequirementDocumentReview,
-  type RequirementDocumentSummary,
   type RequirementIdea,
   type RequirementReviewVote,
   type RequirementTopicDetail,
@@ -45,7 +46,7 @@ type IdeaDialogState = { mode: 'create' } | { mode: 'edit'; idea: RequirementIde
 export function RequirementIdeasWorkbench({ projectCode, onCountChange }: { projectCode: string; onCountChange?: (count: number) => void }) {
   useLocale();
   const client = useQueryClient();
-  const { canWrite } = useProjectAccess(projectCode);
+  const { canWrite, keepWriteDraft } = useProjectAccess(projectCode);
   const [search, setSearch] = useState('');
   const [ideaDialog, setIdeaDialog] = useState<IdeaDialogState | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -55,7 +56,7 @@ export function RequirementIdeasWorkbench({ projectCode, onCountChange }: { proj
   const create = useMutation({ mutationFn: (input: { title: string; detail?: string; source?: string }) => createRequirementIdea(projectCode, input), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-ideas', projectCode] }); setIdeaDialog(null); } });
   const update = useMutation({ mutationFn: ({ ideaCode, input }: { ideaCode: string; input: { title: string; detail?: string; source?: string } }) => updateRequirementIdea(ideaCode, input), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-ideas', projectCode] }); void client.invalidateQueries({ queryKey: ['requirement-topic'] }); setIdeaDialog(null); } });
   const updateLifecycle = useMutation({ mutationFn: (idea: RequirementIdea) => updateRequirementIdea(idea.idea_code, { status: idea.status === 'active' ? 'archived' : 'active' }), onSuccess: (_, idea) => { void client.invalidateQueries({ queryKey: ['requirement-ideas', projectCode] }); void client.invalidateQueries({ queryKey: ['requirement-topic'] }); setSelected((current) => { const next = new Set(current); next.delete(idea.idea_code); return next; }); setIdeaDialog(null); } });
-  const createTopic = useMutation({ mutationFn: (input: { title: string; problem_statement: string; goal: string }) => createRequirementTopic(projectCode, { ...input, idea_codes: [...selected] }), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); void client.invalidateQueries({ queryKey: ['requirement-ideas', projectCode] }); setSelected(new Set()); setShowTopic(false); navigateWorkspace(requirementWorkspacePath(projectCode, { tab: 'topics' })); } });
+  const createTopic = useMutation({ mutationFn: (input: { title: string; problem_statement: string; goal: string }) => createRequirementTopic(projectCode, { ...input, idea_codes: [...selected] }), onSuccess: topic => { void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); void client.invalidateQueries({ queryKey: ['requirement-ideas', projectCode] }); setSelected(new Set()); setShowTopic(false); navigateWorkspace(requirementWorkspacePath(projectCode, { topic: { code: topic.topic_code } })); } });
   const ideas = useMemo(() => {
     const needle = search.trim().toLocaleLowerCase();
     return (query.data ?? []).filter((idea) => !needle || `${idea.title} ${idea.detail} ${idea.source ?? ''}`.toLocaleLowerCase().includes(needle));
@@ -87,10 +88,10 @@ export function RequirementIdeasWorkbench({ projectCode, onCountChange }: { proj
       </div>}
     </div>
     <aside className="space-y-3">
-      <section className="rounded-2xl border border-cyan-100 bg-cyan-50/60 p-4"><p className="text-[11px] font-bold tracking-[.16em] text-cyan-700">DISCOVERY</p><h2 className="mt-1 font-bold text-slate-900">{t("先记录，不急着定方案")}</h2><p className="mt-2 text-sm leading-6 text-slate-600">{t("想法只回答“发现了什么”。把相关想法选中整理成议题后，再讨论问题、方案和取舍。")}</p></section>
+      <section className="rounded-2xl border border-cyan-100 bg-cyan-50/60 p-4"><h2 className="mt-1 font-bold text-slate-900">{t("先记录，不急着定方案")}</h2><p className="mt-2 text-sm leading-6 text-slate-600">{t("想法只回答“发现了什么”。把相关想法选中整理成议题后，再讨论问题、方案和取舍。")}</p></section>
       <section className="rounded-2xl border border-slate-200 bg-white p-4"><h2 className="text-sm font-bold text-slate-800">{t("当前想法")}</h2><div className="mt-3 grid grid-cols-2 gap-3"><Metric label={t("全部")} value={query.data?.length ?? 0} /><Metric label={t("未进入议题")} value={(query.data ?? []).filter((idea) => idea.topic_count === 0 && idea.status === 'active').length} /></div></section>
     </aside>
-    {canWrite && ideaDialog && <IdeaDialog
+    {keepWriteDraft && ideaDialog && <IdeaDialog
       key={ideaDialog.mode === 'edit' ? ideaDialog.idea.idea_code : 'create-idea'}
       state={ideaDialog}
       pending={create.isPending || update.isPending || updateLifecycle.isPending}
@@ -99,16 +100,17 @@ export function RequirementIdeasWorkbench({ projectCode, onCountChange }: { proj
       onSubmit={(input) => ideaDialog.mode === 'create' ? create.mutate(input) : update.mutate({ ideaCode: ideaDialog.idea.idea_code, input })}
       onLifecycleChange={() => { if (ideaDialog.mode === 'edit') updateLifecycle.mutate(ideaDialog.idea); }}
     />}
-    {canWrite && showTopic && <TopicDialog ideaCount={selected.size} pending={createTopic.isPending} error={createTopic.error} onClose={() => setShowTopic(false)} onSubmit={(input) => createTopic.mutate(input)} />}
+    {keepWriteDraft && showTopic && <TopicDialog ideaCount={selected.size} pending={createTopic.isPending} error={createTopic.error} onClose={() => setShowTopic(false)} onSubmit={(input) => createTopic.mutate(input)} />}
   </section>;
 }
 
-export function RequirementTopicsWorkbench({ projectCode, documents, onCountChange }: { projectCode: string; documents: RequirementDocumentSummary[]; onCountChange?: (count: number) => void }) {
+export function RequirementTopicsWorkbench({ projectCode, topicTarget, onCountChange }: {
+  projectCode: string; topicTarget?: WorkspaceRoute['topicTarget']; onCountChange?: (count: number) => void;
+}) {
   useLocale();
   const client = useQueryClient();
-  const { canWrite, canManage } = useProjectAccess(projectCode);
+  const { canWrite, canManage, keepWriteDraft, keepManageDraft } = useProjectAccess(projectCode);
   const [search, setSearch] = useState('');
-  const [selectedCode, setSelectedCode] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [entryType, setEntryType] = useState<RequirementTopicEntryType | null>(null);
   const [previewImage, setPreviewImage] = useState<RequirementTopicEntryImage | null>(null);
@@ -116,35 +118,85 @@ export function RequirementTopicsWorkbench({ projectCode, documents, onCountChan
   const [linkMode, setLinkMode] = useState<'ideas' | 'documents' | null>(null);
   const topicsQuery = useQuery({ queryKey: ['requirement-topics', projectCode], queryFn: () => listRequirementTopics(projectCode), enabled: Boolean(projectCode) });
   useEffect(() => onCountChange?.(topicsQuery.data?.length ?? 0), [onCountChange, topicsQuery.data?.length]);
-  const topics = useMemo(() => { const needle = search.trim().toLocaleLowerCase(); return (topicsQuery.data ?? []).filter((topic) => !needle || `${topic.title} ${topic.problem_statement} ${topic.goal}`.toLocaleLowerCase().includes(needle)); }, [search, topicsQuery.data]);
-  useEffect(() => {
-    const availableTopics = topicsQuery.data ?? [];
-    if (availableTopics.length === 0) {
-      if (selectedCode) setSelectedCode(null);
-      return;
-    }
-    if (!selectedCode || !availableTopics.some((topic) => topic.topic_code === selectedCode)) {
-      setSelectedCode(availableTopics[0].topic_code);
-    }
-  }, [selectedCode, topicsQuery.data]);
-  const activeCode = selectedCode;
-  const detailQuery = useQuery({ queryKey: ['requirement-topic', activeCode], queryFn: () => getRequirementTopic(activeCode as string), enabled: Boolean(activeCode) });
-  const create = useMutation({ mutationFn: (input: { title: string; problem_statement: string; goal: string }) => createRequirementTopic(projectCode, input), onSuccess: (topic) => { void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); setSelectedCode(topic.topic_code); setShowCreate(false); } });
-  const addEntry = useMutation({ mutationFn: (input: { entry_type: RequirementTopicEntryType; content: string; rationale?: string; supersedes_entry_code?: string; images?: RequirementTopicEntryImageInput[] }) => addRequirementTopicEntry(activeCode as string, input), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-topic', activeCode] }); void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); setEntryType(null); } });
+  const target = topicTarget === 'invalid' ? undefined : topicTarget;
+  const topics = useMemo(() => {
+    if (!topicsQuery.isSuccess) return [];
+    const needle = search.trim().toLocaleLowerCase();
+    return topicsQuery.data.filter(topic => !needle ||
+      `${topic.topic_code} ${topic.title} ${topic.problem_statement} ${topic.goal}`.toLocaleLowerCase().includes(needle));
+  }, [search, topicsQuery.isSuccess, topicsQuery.data]);
+  // Only an unaddressed list defaults to its first topic. A search cannot change the linked source.
+  const available = topicsQuery.isSuccess ? topicsQuery.data : [];
+  const selected = topicTarget ? available.find(topic => topic.topic_code === target?.code) : available[0];
+  const activeCode = selected?.topic_code ?? '';
+  const detailQuery = useQuery({
+    queryKey: ['requirement-topic', activeCode, projectCode],
+    queryFn: () => getRequirementTopic(activeCode, projectCode),
+    enabled: Boolean(activeCode),
+    gcTime: 0,
+  });
+  const create = useMutation({
+    mutationFn: (input: { title: string; problem_statement: string; goal: string }) => createRequirementTopic(projectCode, input),
+    onSuccess: () => void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }),
+  });
+  const addEntry = useMutation({ mutationFn: (input: { entry_type: RequirementTopicEntryType; content: string; rationale?: string; supersedes_entry_code?: string; images?: RequirementTopicEntryImageInput[] }) => addRequirementTopicEntry(activeCode, input), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-topic', activeCode] }); void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); setEntryType(null); } });
   const withdrawEntry = useMutation({ mutationFn: (input: { entryCode: string; reason?: string }) => withdrawRequirementTopicEntry(input.entryCode, input.reason), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-topic', activeCode] }); void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); setWithdrawTarget(null); } });
   const ideasQuery = useQuery({ queryKey: ['requirement-ideas', projectCode], queryFn: () => listRequirementIdeas(projectCode), enabled: linkMode === 'ideas' });
-  const linkIdeas = useMutation({ mutationFn: (codes: string[]) => linkRequirementTopicIdeas(activeCode as string, codes), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-topic', activeCode] }); void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); setLinkMode(null); } });
-  const linkDocuments = useMutation({ mutationFn: (codes: string[]) => linkRequirementTopicDocuments(activeCode as string, codes), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-topic', activeCode] }); void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); setLinkMode(null); } });
-  const detail = detailQuery.data;
+  const documentsQuery = useQuery({ queryKey: ['requirement-documents', projectCode], queryFn: () => listRequirementDocuments(projectCode), enabled: linkMode === 'documents' });
+  const linkSource = linkMode === 'ideas' ? ideasQuery : documentsQuery;
+  const linkIdeas = useMutation({ mutationFn: (codes: string[]) => linkRequirementTopicIdeas(activeCode, codes), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-topic', activeCode] }); void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); setLinkMode(null); } });
+  const linkDocuments = useMutation({ mutationFn: (codes: string[]) => linkRequirementTopicDocuments(activeCode, codes), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-topic', activeCode] }); void client.invalidateQueries({ queryKey: ['requirement-topics', projectCode] }); setLinkMode(null); } });
+  const detail = activeCode && detailQuery.isSuccess && detailQuery.data.topic_code === activeCode
+    && (detailQuery.data.project_code === undefined || detailQuery.data.project_code === projectCode)
+    ? detailQuery.data : undefined;
+  const canDiscuss = canWrite && !!detail && detail.status !== 'archived';
+  const keepDiscussion = keepWriteDraft && !!detail && detail.status !== 'archived';
+  const entryCode = target?.entryCode;
+  const linkedEntry = entryCode ? detail?.entries.find(entry => entry.entry_code === entryCode) : undefined;
+  const linkedCode = linkedEntry?.entry_code;
+  const focusRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!target?.code || !detail?.topic_code) return;
+    focusRef.current?.scrollIntoView({ block: linkedCode ? 'center' : 'nearest' });
+    focusRef.current?.focus({ preventScroll: true });
+  }, [target?.code, detail?.topic_code, entryCode, linkedCode]);
+  const failure = topicsQuery.isError ? topicsQuery : activeCode && detailQuery.isError ? detailQuery : undefined;
+  const loading = topicsQuery.isPending || (topicsQuery.isFetching && !selected) || (activeCode && detailQuery.isPending);
+  const origin = target?.origin;
+  const back = origin === 'memory'
+    ? <a className="ui-next-action" href={agentMemoryWorkspacePath({ projectCode }, { view: 'projects', showSources: true })}>{t('返回项目记忆')}</a>
+    : origin ? <a className="ui-next-action" href={agentCollabWorkspacePath({ projectCode }, { threadCode: origin.threadCode })}>{t('返回协作记录')}</a> : null;
 
   return <section className="grid min-h-[600px] grid-cols-[320px_minmax(0,1fr)_300px] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm max-xl:grid-cols-[280px_minmax(0,1fr)] max-lg:grid-cols-1">
     <aside className="border-r border-slate-200 max-lg:border-b max-lg:border-r-0">
-      <div className="flex gap-2 border-b border-slate-200 p-3"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("搜索议题")} className="h-9 min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm outline-none focus:border-cyan-500" />{canWrite && <button type="button" onClick={() => setShowCreate(true)} className="ui-button ui-button-primary ui-button-compact">{t("新建议题")}</button>}</div>
-      <div className="max-h-[620px] overflow-y-auto p-2">{topics.length === 0 ? <Empty>{t("还没有需求议题")}</Empty> : topics.map((topic) => <button type="button" key={topic.topic_code} onClick={() => setSelectedCode(topic.topic_code)} className={`mb-1 w-full rounded-xl border p-3 text-left transition ${topic.topic_code === activeCode ? 'border-cyan-200 bg-cyan-50' : 'border-transparent hover:bg-slate-50'}`}><div className="flex items-start justify-between gap-2"><strong className="text-sm leading-5 text-slate-900">{topic.title}</strong><span className="shrink-0 rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-500">{t(TOPIC_STATUS[topic.status])}</span></div>{topic.problem_statement && <p className="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">{topic.problem_statement}</p>}<div className="mt-2 flex gap-3 text-[10px] text-slate-400"><span>{t("{0} 想法", { "0": topic.idea_count })}</span><span>{t("{0} 条记录", { "0": topic.entry_count })}</span><span>{t("{0} 文档", { "0": topic.document_count })}</span></div></button>)}</div>
+      <div className="flex gap-2 border-b border-slate-200 p-3"><input type="search" aria-label={t('搜索议题')} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("搜索议题")} className="h-9 min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm outline-none focus:border-cyan-500" />{canWrite && <button type="button" onClick={() => setShowCreate(true)} className="ui-button ui-button-primary ui-button-compact">{t("新建议题")}</button>}</div>
+      <div className="max-h-[620px] overflow-y-auto p-2">
+        {topicsQuery.isSuccess && !topics.length && <Empty>{search.trim() ? t('没有匹配的议题') : t('还没有需求议题')}</Empty>}
+        {topics.map(topic => <a key={topic.topic_code}
+          href={requirementWorkspacePath(projectCode, { topic: { code: topic.topic_code } })}
+          aria-current={topic.topic_code === activeCode ? 'page' : undefined}
+          className={`mb-1 block w-full rounded-xl border p-3 text-left transition ${topic.topic_code === activeCode ? 'border-cyan-200 bg-cyan-50' : 'border-transparent hover:bg-slate-50'}`}>
+          <div className="flex items-start justify-between gap-2">
+            <strong className="min-w-0 break-words text-sm leading-5 text-slate-900">{topic.title}</strong>
+            <span className="shrink-0 rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-500">{t(TOPIC_STATUS[topic.status])}</span>
+          </div>
+          {topic.problem_statement && <p className="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">{topic.problem_statement}</p>}
+          <div className="mt-2 flex flex-wrap gap-3 text-[10px] text-slate-400">
+            <span>{t('{0} 想法', { '0': topic.idea_count })}</span>
+            <span>{t('{0} 条记录', { '0': topic.entry_count })}</span>
+            <span>{t('{0} 文档', { '0': topic.document_count })}</span>
+          </div>
+        </a>)}
+      </div>
     </aside>
     <div className="min-w-0">
-      {!detail ? <Empty>{detailQuery.error ? t("议题详情加载失败：{0}", { "0": detailQuery.error instanceof Error ? detailQuery.error.message : String(detailQuery.error) }) : detailQuery.isLoading ? t("正在加载议题…") : t("选择一个议题查看讨论与决策")}</Empty> : <>
-        <header className="border-b border-slate-200 px-5 py-4">
+      {back && !linkedEntry && <div className="border-b border-slate-100 px-5 py-3">{back}</div>}
+      {failure ? <div role="alert" className="flex flex-wrap items-center justify-center gap-3 p-6 text-sm text-slate-700">
+        {topicsQuery.isError ? t('无法加载议题。') : t('无法加载议题详情。')}
+        <button type="button" className="ui-button ui-button-secondary ui-button-compact" onClick={() => void failure.refetch()}>{t('重试')}</button>
+      </div> : !detail ? <Empty><span role="status">{loading ? t('正在加载议题…')
+        : topicTarget || activeCode ? t('当前项目中找不到这个议题，请从列表重新选择。') : t('选择一个议题查看讨论与决策')}</span></Empty> : <>
+        <header ref={linkedEntry ? undefined : focusRef} tabIndex={target && !linkedEntry ? -1 : undefined} className="border-b border-slate-200 px-5 py-4">
           <div className="flex items-start justify-between gap-4 max-md:flex-col">
             <div>
               <div className="flex flex-wrap items-center gap-2">
@@ -158,23 +210,52 @@ export function RequirementTopicsWorkbench({ projectCode, documents, onCountChan
               {detail.problem_statement && <p className="mt-2 text-sm leading-6 text-slate-600">{detail.problem_statement}</p>}
             </div>
             <div className="flex shrink-0 flex-wrap justify-end gap-2 max-md:w-full max-md:justify-start">
-              {canWrite && <button type="button" onClick={() => setEntryType('comment')} className="ui-button ui-button-secondary ui-button-compact">{t("参与讨论")}</button>}
-              {canWrite && <button type="button" onClick={() => setEntryType('alternative')} className="ui-button ui-button-secondary ui-button-compact">{t("备选方案")}</button>}
-              {canManage && <button type="button" onClick={() => setEntryType('decision')} className="ui-button ui-button-primary ui-button-compact">{t("形成决策")}</button>}
-              {canWrite && <button type="button" onClick={() => setEntryType('feedback')} className="ui-button ui-button-compact border-amber-200 bg-amber-50 text-amber-800 hover:border-amber-300 hover:bg-amber-100">{t("方案调整")}</button>}
+              {canDiscuss && <button type="button" onClick={() => setEntryType('comment')} className="ui-button ui-button-secondary ui-button-compact">{t("参与讨论")}</button>}
+              {canDiscuss && <button type="button" onClick={() => setEntryType('alternative')} className="ui-button ui-button-secondary ui-button-compact">{t("备选方案")}</button>}
+              {canDiscuss && canManage && <button type="button" onClick={() => setEntryType('decision')} className="ui-button ui-button-primary ui-button-compact">{t("形成决策")}</button>}
+              {canDiscuss && <button type="button" onClick={() => setEntryType('feedback')} className="ui-button ui-button-compact border-amber-200 bg-amber-50 text-amber-800 hover:border-amber-300 hover:bg-amber-100">{t("方案调整")}</button>}
             </div>
           </div>
         </header>
-        <div className="max-h-[535px] overflow-y-auto px-5 py-4"><h3 className="mb-4 text-xs font-bold tracking-[.14em] text-slate-500">{t("讨论与决策时间线")}</h3>{detail.entries.length === 0 ? <Empty>{t("议题已建立，补充讨论或形成第一条决策。")}</Empty> : <div className="relative space-y-4 before:absolute before:bottom-2 before:left-[11px] before:top-2 before:w-px before:bg-slate-200">{detail.entries.map((entry) => <TopicEntryCard key={entry.entry_code} entry={{ ...entry, can_withdraw: canWrite && entry.can_withdraw }} onPreview={setPreviewImage} onWithdraw={setWithdrawTarget} />)}</div>}</div>
+        <div className="max-h-[535px] overflow-y-auto px-5 py-4">
+          <h3 className="mb-4 text-xs font-bold tracking-[.14em] text-slate-500">{t('讨论与决策时间线')}</h3>
+          {entryCode && !linkedEntry && <p role="status" className="mb-3 text-sm text-amber-800">{t('这个议题中找不到原始记录。')}</p>}
+          {!detail.entries.length ? <Empty>{t('议题已建立，补充讨论或形成第一条决策。')}</Empty>
+            : <div className="relative space-y-4 before:absolute before:bottom-2 before:left-[11px] before:top-2 before:w-px before:bg-slate-200">
+              {detail.entries.map(entry => <TopicEntryCard key={entry.entry_code} entry={{ ...entry, can_withdraw: canDiscuss && entry.can_withdraw }}
+                sourceHref={entry.source_entity_type === 'requirement' && entry.source_entity_code
+                  ? requirementWorkspacePath(projectCode, { requirementCode: entry.source_entity_code,
+                    topic: { code: detail.topic_code, entryCode: entry.entry_code, origin } }) : undefined}
+                back={entry === linkedEntry ? back : null}
+                focusRef={entry === linkedEntry ? focusRef : undefined} onPreview={setPreviewImage} onWithdraw={setWithdrawTarget} />)}
+            </div>}
+        </div>
       </>}
     </div>
     <aside className="border-l border-slate-200 bg-slate-50/70 p-4 max-xl:col-span-2 max-xl:border-l-0 max-xl:border-t max-lg:col-span-1">{detail && <TopicContext canWrite={canWrite} detail={detail} onLinkIdeas={() => setLinkMode('ideas')} onLinkDocuments={() => setLinkMode('documents')} />}</aside>
-    {canWrite && showCreate && <TopicDialog pending={create.isPending} error={create.error} onClose={() => setShowCreate(false)} onSubmit={(input) => create.mutate(input)} />}
-    {canWrite && entryType && detail && <TopicEntryDialog type={entryType} currentDecision={detail.current_decision?.entry_code ?? undefined} pending={addEntry.isPending} error={addEntry.error} onClose={() => setEntryType(null)} onSubmit={(input) => addEntry.mutate(input)} />}
+    {keepWriteDraft && showCreate && <TopicDialog pending={create.isPending} error={create.error} onClose={() => setShowCreate(false)} onSubmit={(input) => create.mutate(input, {
+      onSuccess: topic => {
+        setShowCreate(false);
+        navigateWorkspace(requirementWorkspacePath(projectCode, { topic: { code: topic.topic_code } }));
+      },
+    })} />}
+    {keepDiscussion && entryType && (entryType !== 'decision' || keepManageDraft) && <TopicEntryDialog type={entryType} currentDecision={detail.current_decision?.entry_code ?? undefined} pending={addEntry.isPending} error={addEntry.error} onClose={() => setEntryType(null)} onSubmit={(input) => addEntry.mutate(input)} />}
     {previewImage && <ImagePreviewDialog image={previewImage} onClose={() => setPreviewImage(null)} />}
-    {canWrite && withdrawTarget && <WithdrawEntryDialog entry={withdrawTarget} pending={withdrawEntry.isPending} error={withdrawEntry.error} onClose={() => setWithdrawTarget(null)} onSubmit={(reason) => withdrawEntry.mutate({ entryCode: withdrawTarget.entry_code, reason })} />}
-    {canWrite && linkMode === 'ideas' && detail && <SelectionDialog title={t("关联想法")} items={(ideasQuery.data ?? []).filter((idea) => !detail.ideas.some((linked) => linked.idea_code === idea.idea_code)).map((idea) => ({ code: idea.idea_code, label: idea.title, description: idea.detail }))} pending={linkIdeas.isPending} onClose={() => setLinkMode(null)} onSubmit={(codes) => linkIdeas.mutate(codes)} />}
-    {canWrite && linkMode === 'documents' && detail && <SelectionDialog title={t("关联需求文档")} items={documents.filter((document) => !detail.documents.some((linked) => linked.document_code === document.code)).map((document) => ({ code: document.code, label: document.title, description: document.summary }))} pending={linkDocuments.isPending} onClose={() => setLinkMode(null)} onSubmit={(codes) => linkDocuments.mutate(codes)} />}
+    {keepDiscussion && withdrawTarget && detail.entries.some(entry => entry.entry_code === withdrawTarget.entry_code && entry.can_withdraw) && <WithdrawEntryDialog entry={withdrawTarget} pending={withdrawEntry.isPending} error={withdrawEntry.error} onClose={() => setWithdrawTarget(null)} onSubmit={(reason) => withdrawEntry.mutate({ entryCode: withdrawTarget.entry_code, reason })} />}
+    {keepWriteDraft && linkMode && detail && <SelectionDialog
+      title={linkMode === 'ideas' ? t('关联想法') : t('关联需求文档')}
+      source={linkSource}
+      items={linkMode === 'ideas'
+        ? (ideasQuery.data ?? []).filter(idea => !detail.ideas.some(linked => linked.idea_code === idea.idea_code))
+          .map(idea => ({ code: idea.idea_code, label: idea.title, description: idea.detail }))
+        : (documentsQuery.data ?? []).filter(document => document.project_code === projectCode &&
+          !detail.documents.some(linked => linked.document_code === document.code))
+          .map(document => ({ code: document.code, label: document.title, description: document.summary }))}
+      pending={linkIdeas.isPending || linkDocuments.isPending}
+      error={linkMode === 'ideas' ? linkIdeas.error : linkDocuments.error}
+      onClose={() => { linkIdeas.reset(); linkDocuments.reset(); setLinkMode(null); }}
+      onSubmit={codes => linkMode === 'ideas' ? linkIdeas.mutate(codes) : linkDocuments.mutate(codes)}
+    />}
   </section>;
 }
 
@@ -204,13 +285,19 @@ function TopicContext({ canWrite, detail, onLinkIdeas, onLinkDocuments }: { canW
   </div>;
 }
 
-function TopicEntryCard({ entry, onPreview, onWithdraw }: { entry: RequirementTopicEntry; onPreview: (image: RequirementTopicEntryImage) => void; onWithdraw: (entry: RequirementTopicEntry) => void }) {
+function TopicEntryCard({ entry, onPreview, onWithdraw, focusRef, sourceHref, back }: {
+  sourceHref?: string; back?: ReactNode;
+  entry: RequirementTopicEntry; onPreview: (image: RequirementTopicEntryImage) => void;
+  onWithdraw: (entry: RequirementTopicEntry) => void; focusRef?: RefObject<HTMLElement | null>;
+}) {
   const withdrawn = Boolean(entry.withdrawn_at);
-  return <article className="relative pl-9">
+  return <article ref={focusRef} tabIndex={focusRef ? -1 : undefined} aria-current={focusRef ? 'location' : undefined}
+    className="relative scroll-my-3 rounded-xl pl-9 focus:outline-2 focus:outline-cyan-600">
     <span className={`absolute left-0 top-1.5 z-10 h-[23px] w-[23px] rounded-full border-4 border-white ${withdrawn ? 'bg-slate-300' : entry.entry_type === 'decision' ? 'bg-cyan-500' : entry.entry_type === 'feedback' ? 'bg-amber-400' : 'bg-slate-300'}`} />
     <div className={`rounded-xl border p-3 ${withdrawn ? 'border-dashed border-slate-200 bg-slate-50/80' : entry.entry_type === 'decision' ? 'border-cyan-200 bg-cyan-50/50' : 'border-slate-200 bg-white'}`}>
       <div className="flex flex-wrap items-center gap-2">
         <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${withdrawn ? 'bg-slate-200 text-slate-500' : ENTRY_META[entry.entry_type].tone}`}>{t(ENTRY_META[entry.entry_type].label)}</span>
+        {focusRef && <span className="text-xs font-semibold text-cyan-800">{withdrawn ? t('原始记录已撤回') : t('原始记录')}</span>}
         <span className="text-xs font-medium text-slate-600">{entry.author_name ?? t("项目成员")}</span>
         <time className="text-[10px] text-slate-400">{new Date(entry.created_at).toLocaleString(getLocale())}</time>
         {entry.supersedes_entry_code && !withdrawn && <span className="text-[10px] text-amber-700">{t("替代历史决策")}</span>}
@@ -220,8 +307,12 @@ function TopicEntryCard({ entry, onPreview, onWithdraw }: { entry: RequirementTo
         <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-slate-700">{entry.content}</p>
         {entry.rationale && <p className="mt-2 rounded-lg bg-white/70 px-3 py-2 text-xs leading-5 text-slate-500"><strong>{t("决策依据：")}</strong>{entry.rationale}</p>}
         {entry.images.length > 0 && <div className="mt-3 grid max-w-2xl grid-cols-4 gap-2 max-md:grid-cols-2">{entry.images.map((image) => <button type="button" key={image.image_code} onClick={() => onPreview(image)} className="group/image relative aspect-[4/3] overflow-hidden rounded-lg border border-slate-200 bg-slate-100 text-left" aria-label={t("查看图片：{0}", { "0": image.file_name })}><img src={image.data_url} alt={image.file_name} loading="lazy" className="h-full w-full object-cover transition group-hover/image:scale-[1.03]" /><span className="absolute inset-x-0 bottom-0 truncate bg-slate-950/65 px-2 py-1 text-[10px] text-white">{image.file_name}</span></button>)}</div>}
-        {entry.source_entity_code && <p className="mt-2 text-[10px] text-slate-400">{t("反馈来源 {0} · {1}", { "0": entry.source_entity_type ?? '', "1": entry.source_entity_code })}</p>}
+        {entry.source_entity_code && <div className="mt-2 text-xs text-slate-500 [overflow-wrap:anywhere]">
+          {sourceHref ? <a className="ui-next-action" href={sourceHref}>{t('查看当前需求')} · {entry.source_entity_code}</a>
+            : t('关联记录 {code}', { code: entry.source_entity_code })}
+        </div>}
       </>}
+      {back && <div className="mt-2 border-t border-slate-100 pt-2 text-xs">{back}</div>}
     </div>
   </article>;
 }
@@ -278,18 +369,31 @@ function TopicIdeaCard({ idea, initiallyOpen }: { idea: RequirementIdea; initial
 export function RequirementReviewPanel({ documentCode, currentRevision, canWrite = false, canManage = false }: { documentCode: string; currentRevision: number; canWrite?: boolean; canManage?: boolean }) {
   useLocale();
   const client = useQueryClient();
-  const [showVote, setShowVote] = useState(false);
+  const [votingCode, setVotingCode] = useState<string>();
   const query = useQuery({ queryKey: ['requirement-document-reviews', documentCode], queryFn: () => listRequirementDocumentReviews(documentCode), enabled: Boolean(documentCode) });
   const current = query.data?.find((review) => review.revision === currentRevision);
+  const openCode = canWrite && current?.status === 'open' ? current.review_code : undefined;
+  useEffect(() => {
+    if (votingCode && votingCode !== openCode) setVotingCode(undefined);
+  }, [votingCode, openCode]);
   const start = useMutation({ mutationFn: () => startRequirementDocumentReview(documentCode), onSuccess: () => void client.invalidateQueries({ queryKey: ['requirement-document-reviews', documentCode] }) });
-  const vote = useMutation({ mutationFn: (input: { vote: RequirementReviewVote; comment: string }) => voteRequirementDocumentReview(current!.review_code, input.vote, input.comment), onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-document-reviews', documentCode] }); setShowVote(false); } });
-  const close = useMutation({ mutationFn: (conclusion: 'passed' | 'changes_requested' | 'no_consensus') => closeRequirementDocumentReview(current!.review_code, conclusion), onSuccess: () => void client.invalidateQueries({ queryKey: ['requirement-document-reviews', documentCode] }) });
+  const vote = useMutation({
+    mutationFn: ({ code, vote, comment }: { code: string; vote: RequirementReviewVote; comment: string }) =>
+      voteRequirementDocumentReview(code, vote, comment),
+    onSuccess: () => { void client.invalidateQueries({ queryKey: ['requirement-document-reviews', documentCode] }); setVotingCode(undefined); },
+  });
+  const close = useMutation({
+    mutationFn: ({ code, conclusion }: { code: string; conclusion: 'passed' | 'changes_requested' | 'no_consensus' }) =>
+      closeRequirementDocumentReview(code, conclusion),
+    onSuccess: () => void client.invalidateQueries({ queryKey: ['requirement-document-reviews', documentCode] }),
+  });
   if (query.isLoading) return <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-400">{t("正在加载版本评审…")}</div>;
   return <section className="rounded-xl border border-slate-200 bg-white p-3">
-    <div className="flex items-start justify-between gap-3"><div><div className="flex items-center gap-2"><h3 className="text-sm font-bold text-slate-800">{t("Revision {0} 评审", { "0": currentRevision })}</h3>{current && <ReviewStatus review={current} />}</div><p className="mt-1 text-xs leading-5 text-slate-500">{t("评审是协作意见，不影响提炼需求项或创建任务草稿。")}</p></div>{!current ? (canWrite && <button type="button" onClick={() => start.mutate()} disabled={start.isPending} className="ui-button ui-button-secondary ui-button-compact">{t("发起评审")}</button>) : current.status === 'open' ? (canWrite && <button type="button" onClick={() => setShowVote(true)} className="ui-button ui-button-secondary ui-button-compact">{t("表达意见")}</button>) : null}</div>
+    <div className="flex items-start justify-between gap-3"><div><div className="flex items-center gap-2"><h3 className="text-sm font-bold text-slate-800">{t("第 {0} 版评审", { "0": currentRevision })}</h3>{current && <ReviewStatus review={current} />}</div><p className="mt-1 text-xs leading-5 text-slate-500">{t("评审是协作意见，不影响提炼需求项或创建任务草稿。")}</p></div>{!current ? (canWrite && <button type="button" onClick={() => start.mutate()} disabled={start.isPending} className="ui-button ui-button-secondary ui-button-compact shrink-0 whitespace-nowrap">{t("发起评审")}</button>) : current.status === 'open' ? (canWrite && <button type="button" onClick={() => setVotingCode(current.review_code)} className="ui-button ui-button-secondary ui-button-compact">{t("表达意见")}</button>) : null}</div>
     {current && <div className="mt-3 flex flex-wrap gap-2">{current.votes.length === 0 ? <span className="text-xs text-slate-400">{t("等待项目成员表达意见")}</span> : current.votes.map((item) => <span key={`${item.principal_code}-${item.responded_at}`} title={item.comment} className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] text-slate-600">{item.principal_name ?? t("成员")} · {item.vote === 'support' ? t("支持") : item.vote === 'changes_requested' ? t("需要修改") : t("弃权")}</span>)}</div>}
-    {canManage && current?.status === 'open' && <div className="mt-3 flex justify-end gap-2 border-t border-slate-100 pt-3"><span className="mr-auto text-[11px] text-slate-400">{t("由项目负责人或管理员结束")}</span><button type="button" onClick={() => close.mutate('changes_requested')} className="text-xs font-semibold text-amber-700">{t("需要修改")}</button><button type="button" onClick={() => close.mutate('no_consensus')} className="text-xs font-semibold text-slate-500">{t("暂无共识")}</button><button type="button" onClick={() => close.mutate('passed')} className="text-xs font-semibold text-emerald-700">{t("通过评审")}</button></div>}
-    {canWrite && showVote && <VoteDialog pending={vote.isPending} error={vote.error} onClose={() => setShowVote(false)} onSubmit={(input) => vote.mutate(input)} />}
+    {canManage && current?.status === 'open' && <div className="mt-3 flex justify-end gap-2 border-t border-slate-100 pt-3"><span className="mr-auto text-[11px] text-slate-400">{t("由项目负责人或管理员结束")}</span><button type="button" disabled={close.isPending} onClick={() => close.mutate({ code: current.review_code, conclusion: 'changes_requested' })} className="text-xs font-semibold text-amber-700">{t("要求修改")}</button><button type="button" disabled={close.isPending} onClick={() => close.mutate({ code: current.review_code, conclusion: 'no_consensus' })} className="text-xs font-semibold text-slate-500">{t("暂无共识")}</button><button type="button" disabled={close.isPending} onClick={() => close.mutate({ code: current.review_code, conclusion: 'passed' })} className="text-xs font-semibold text-emerald-700">{t("通过评审")}</button></div>}
+    {votingCode && votingCode === openCode && <VoteDialog pending={vote.isPending} error={vote.error}
+      onClose={() => setVotingCode(undefined)} onSubmit={input => vote.mutate({ ...input, code: votingCode })} />}
   </section>;
 }
 
@@ -304,7 +408,7 @@ function Modal({ title, children, onClose, pending = false }: { title: string; c
         <h2 className="font-bold text-slate-900">{title}</h2>
         <button type="button" disabled={pending} onClick={onClose} aria-label={t("关闭")} title={pending ? t("保存中…") : undefined} className="ui-icon-button text-xl">×</button>
       </header>
-      {children}
+      <ProjectFormControls>{children}</ProjectFormControls>
     </div>
   </DialogLayer>;
 }
@@ -365,12 +469,43 @@ function TopicEntryDialog({ type, currentDecision, pending, error, onClose, onSu
   return <Modal title={type === 'feedback' ? t("记录方案调整") : t("新增{0}", { "0": t(ENTRY_META[type].label) })} pending={pending} onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); onSubmit({ entry_type: type, content, rationale, supersedes_entry_code: supersede ? currentDecision : undefined, images: images.map(({ file_name, data_url }) => ({ file_name, data_url })) }); }} className="space-y-4 p-5">
     <textarea autoFocus required value={content} onChange={(event) => setContent(event.target.value)} rows={6} placeholder={type === 'decision' ? t("清晰记录决定了什么，以及后续应按什么方向推进") : type === 'feedback' ? t("记录调整原因、影响范围和建议方案") : t("记录讨论内容或备选方案")} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm leading-6 outline-none focus:border-cyan-500" />
     {type === 'decision' && <><textarea value={rationale} onChange={(event) => setRationale(event.target.value)} rows={3} placeholder={t("决策依据、取舍和未采用方案")} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-cyan-500" />{currentDecision && <label className="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" checked={supersede} onChange={(event) => setSupersede(event.target.checked)} />{t("这条决策替代当前历史决策")}</label>}</>}
-    <section className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-3"><div className="flex items-center justify-between gap-3"><div><p className="text-sm font-semibold text-slate-700">{t("附加图片")}<span className="font-normal text-slate-400">{t("（可选）")}</span></p><p className="mt-0.5 text-[11px] text-slate-400">{t("最多 4 张，单张 2 MB，支持 PNG/JPG/WebP/GIF")}</p></div><label className={`ui-button ui-button-secondary ui-button-compact ${imagePending ? 'cursor-wait opacity-60' : 'cursor-pointer'}`}><input type="file" multiple disabled={imagePending} accept="image/png,image/jpeg,image/webp,image/gif" aria-label={t("选择议题图片")} className="sr-only" onChange={(event) => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''; void selectImages(files); }} />{imagePending ? t("读取中…") : t("选择图片")}</label></div>{images.length > 0 && <div className="mt-3 grid grid-cols-4 gap-2 max-sm:grid-cols-2">{images.map((image, index) => <div key={`${image.file_name}-${index}`} className="relative aspect-[4/3] overflow-hidden rounded-lg border border-slate-200 bg-white"><img src={image.data_url} alt={image.file_name} className="h-full w-full object-cover" /><button type="button" onClick={() => setImages((current) => current.filter((_, itemIndex) => itemIndex !== index))} aria-label={t("移除图片：{0}", { "0": image.file_name })} className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-slate-950/70 text-sm text-white">×</button></div>)}</div>}</section>
+    <section className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-3"><div className="flex items-center justify-between gap-3"><div><p className="text-sm font-semibold text-slate-700">{t("附加图片")}<span className="font-normal text-slate-400">{t("（可选）")}</span></p><p className="mt-0.5 text-[11px] text-slate-400">{t("最多 4 张，单张 2 MB，支持 PNG/JPG/WebP/GIF")}</p></div><label className={`ui-button ui-button-secondary ui-button-compact ${imagePending ? 'cursor-wait opacity-60' : 'cursor-pointer'}`}><input type="file" multiple disabled={imagePending} accept="image/png,image/jpeg,image/webp,image/gif" aria-label={t("选择议题图片")} className="sr-only" onChange={(event) => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''; void selectImages(files); }} />{imagePending ? t("读取中…") : t("选择图片（可多选）")}</label></div>{images.length > 0 && <div className="mt-3 grid grid-cols-4 gap-2 max-sm:grid-cols-2">{images.map((image, index) => <div key={`${image.file_name}-${index}`} className="relative aspect-[4/3] overflow-hidden rounded-lg border border-slate-200 bg-white"><img src={image.data_url} alt={image.file_name} className="h-full w-full object-cover" /><button type="button" onClick={() => setImages((current) => current.filter((_, itemIndex) => itemIndex !== index))} aria-label={t("移除图片：{0}", { "0": image.file_name })} className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-slate-950/70 text-sm text-white">×</button></div>)}</div>}</section>
     {imageError && <p className="text-xs text-rose-600">{imageError}</p>}<ErrorText error={error} /><div className="flex justify-end gap-2"><button type="button" disabled={pending} onClick={onClose} className="ui-button ui-button-secondary">{t("取消")}</button><button disabled={pending || imagePending} className="ui-button ui-button-primary">{pending ? t("提交中…") : imagePending ? t("图片处理中…") : t("提交记录")}</button></div>
   </form></Modal>;
 }
 function readFileDataUrl(file: File): Promise<string> { return new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error(t("图片读取失败"))); reader.onerror = () => reject(new Error(t("图片读取失败"))); reader.readAsDataURL(file); }); }
 function ImagePreviewDialog({ image, onClose }: { image: RequirementTopicEntryImage; onClose: () => void }) { return <Modal title={image.file_name} onClose={onClose}><div className="bg-slate-950 p-3"><img src={image.data_url} alt={image.file_name} className="mx-auto max-h-[72vh] w-auto max-w-full rounded object-contain" /></div><footer className="flex items-center justify-between border-t border-slate-200 px-5 py-3 text-xs text-slate-500"><span>{(image.byte_size / 1024).toFixed(1)} KB</span><button type="button" onClick={onClose} className="ui-button ui-button-secondary ui-button-compact">{t("关闭")}</button></footer></Modal>; }
 function WithdrawEntryDialog({ entry, pending, error, onClose, onSubmit }: { entry: RequirementTopicEntry; pending: boolean; error: unknown; onClose: () => void; onSubmit: (reason?: string) => void }) { const [reason, setReason] = useState(''); return <Modal title={t("撤回这条记录？")} pending={pending} onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); onSubmit(reason.trim() || undefined); }} className="space-y-4 p-5"><div className="rounded-xl border border-amber-100 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-900">{t("撤回后，正文和图片将不再展示；时间线会保留撤回人、时间和审计记录。决策记录不能撤回。")}</div><p className="line-clamp-2 text-xs leading-5 text-slate-500">{t("原记录：{0}", { "0": entry.content })}</p><label className="block text-sm font-semibold text-slate-700">{t("撤回原因")}<span className="font-normal text-slate-400">{t("（可选）")}</span><textarea autoFocus maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} rows={3} placeholder={t("例如：内容误发、图片选择错误")} className="mt-1.5 w-full resize-y rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal outline-none focus:border-rose-300 focus:ring-2 focus:ring-rose-100" /></label><ErrorText error={error} /><div className="flex justify-end gap-2"><button type="button" disabled={pending} onClick={onClose} className="ui-button ui-button-secondary">{t("返回")}</button><button disabled={pending} className="ui-button ui-button-danger">{pending ? t("撤回中…") : t("确认撤回")}</button></div></form></Modal>; }
-function SelectionDialog({ title, items, pending, onClose, onSubmit }: { title: string; items: Array<{ code: string; label: string; description?: string }>; pending: boolean; onClose: () => void; onSubmit: (codes: string[]) => void }) { const [selected, setSelected] = useState<Set<string>>(new Set()); return <Modal title={title} pending={pending} onClose={onClose}><div className="max-h-[420px] overflow-y-auto p-4">{items.length === 0 ? <Empty>{t("没有可关联的内容")}</Empty> : items.map((item) => <label key={item.code} className="mb-2 flex cursor-pointer gap-3 rounded-xl border border-slate-200 p-3 hover:bg-slate-50"><input type="checkbox" checked={selected.has(item.code)} onChange={() => setSelected((current) => { const next = new Set(current); if (next.has(item.code)) next.delete(item.code); else next.add(item.code); return next; })} /><span><strong className="block text-sm text-slate-800">{item.label}</strong>{item.description && <span className="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">{item.description}</span>}</span></label>)}</div><footer className="flex justify-end gap-2 border-t border-slate-200 px-5 py-4"><button type="button" disabled={pending} onClick={onClose} className="ui-button ui-button-secondary">{t("取消")}</button><button type="button" disabled={pending || selected.size === 0} onClick={() => onSubmit([...selected])} className="ui-button ui-button-primary">{pending ? t("保存中…") : t("关联 {0}", { "0": selected.size || '' })}</button></footer></Modal>; }
+function SelectionDialog({ title, source, items, pending, error, onClose, onSubmit }: {
+  title: string; source: { isPending: boolean; isError: boolean; refetch: () => Promise<unknown> };
+  items: Array<{ code: string; label: string; description?: string }>; pending: boolean; error: unknown;
+  onClose: () => void; onSubmit: (codes: string[]) => void;
+}) {
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const codes = items.filter(item => selected.has(item.code)).map(item => item.code);
+  return <Modal title={title} pending={pending} onClose={onClose}>
+    <div className="max-h-[420px] overflow-y-auto p-4">
+      {source.isError ? <div role="alert" className="flex items-center justify-center gap-3 py-6 text-sm text-slate-700">
+        {t('无法加载可关联的内容。')}
+        <button type="button" onClick={() => void source.refetch()} className="ui-button ui-button-secondary ui-button-compact">{t('重试')}</button>
+      </div> : source.isPending ? <Empty>{t('加载中…')}</Empty> : items.length === 0 ? <Empty>{t('没有可关联的内容')}</Empty>
+        : items.map(item => <label key={item.code} className="mb-2 flex cursor-pointer gap-3 rounded-xl border border-slate-200 p-3 hover:bg-slate-50">
+          <input type="checkbox" disabled={pending} checked={selected.has(item.code)} onChange={() => setSelected(current => {
+            const next = new Set(current);
+            if (next.has(item.code)) next.delete(item.code); else next.add(item.code);
+            return next;
+          })} />
+          <span><strong className="block text-sm text-slate-800">{item.label}</strong>
+            {item.description && <span className="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">{item.description}</span>}
+          </span>
+        </label>)}
+      <ErrorText error={error} />
+    </div>
+    <footer className="flex justify-end gap-2 border-t border-slate-200 px-5 py-4">
+      <button type="button" disabled={pending} onClick={onClose} className="ui-button ui-button-secondary">{t('取消')}</button>
+      <button type="button" disabled={pending || source.isError || source.isPending || !codes.length} onClick={() => onSubmit(codes)}
+        className="ui-button ui-button-primary">{pending ? t('保存中…') : t('关联 {0}', { '0': codes.length || '' })}</button>
+    </footer>
+  </Modal>;
+}
 function VoteDialog({ pending, error, onClose, onSubmit }: { pending: boolean; error: unknown; onClose: () => void; onSubmit: (input: { vote: RequirementReviewVote; comment: string }) => void }) { const [vote, setVote] = useState<RequirementReviewVote>('support'); const [comment, setComment] = useState(''); return <Modal title={t("表达评审意见")} pending={pending} onClose={onClose}><form onSubmit={(event: FormEvent) => { event.preventDefault(); onSubmit({ vote, comment }); }} className="space-y-4 p-5"><div className="grid grid-cols-3 gap-2">{([['support', t("支持")], ['changes_requested', t("需要修改")], ['abstain', t("弃权")]] as const).map(([value, label]) => <button type="button" key={value} onClick={() => setVote(value)} className={`rounded-xl border px-3 py-3 text-sm font-semibold ${vote === value ? 'border-cyan-400 bg-cyan-50 text-cyan-800' : 'border-slate-200 text-slate-600'}`}>{label}</button>)}</div><textarea value={comment} onChange={(event) => setComment(event.target.value)} rows={4} placeholder={t("补充意见（可选）")} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-cyan-500" /><ErrorText error={error} /><div className="flex justify-end gap-2"><button type="button" disabled={pending} onClick={onClose} className="ui-button ui-button-secondary">{t("取消")}</button><button disabled={pending} className="ui-button ui-button-primary">{pending ? t("提交中…") : t("提交意见")}</button></div></form></Modal>; }

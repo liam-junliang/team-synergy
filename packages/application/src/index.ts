@@ -25,6 +25,7 @@ export * from './execution-use-cases.js';
 export * from './baseline-use-cases.js';
 export * from './task-baseline-use-cases.js';
 export * from './project-access.js';
+export { accessibleProjects, projectRosterIds } from './project-membership.js';
 export * from './project-policy-use-cases.js';
 export * from './ownership-use-cases.js';
 export * from './testing-use-cases.js';
@@ -37,9 +38,11 @@ export { captureRunSkills, resolveRunSkillManifest, copyRunSkills, projectSkillM
 
 export { resolveSessionToken, revokeStableDevice } from './auth-device.js';
 export { refreshCliDeviceSession, upgradeCliDeviceSession } from './auth-cli-session.js';
-export { listTaskWebBoard } from './task-web-board.js';
+export { listTaskWebBoard, readProjectDeliveryBrief } from './task-web-board.js';
 export { createTaskWebExecution } from './task-web-execution.js';
+export { lockProjectWriteRows, type TaskWriteOrigin, type TaskWriteScope } from './task-write-authorization.js';
 export { createTaskWebDelivery } from './task-web-delivery.js';
+export { readTaskWebWorkflow } from './task-web-workflow.js';
 export { createDeviceAuthorizationUseCases } from './device-authorization-use-cases.js';
 export { createSystemSettingsUseCases, type SystemSettingsView } from './system-settings-use-cases.js';
 export { createAdminGovernanceUseCases } from './admin-governance-use-cases.js';

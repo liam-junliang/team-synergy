@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { DomainError } from '@team-synergy/domain';
-import type { TestAssetContent, TestCaseContent, TestFile } from '@team-synergy/contracts';
+import { isFullTestCommit, type TestAssetContent, type TestCaseContent, type TestFile } from '@team-synergy/contracts';
 
 export function invalid(message: string): never { throw new DomainError('testing_invalid', message); }
 export function testText(value: unknown, field: string, max = 65536, required = false): string {
@@ -27,7 +27,7 @@ export function testUrl(value: unknown): string {
 }
 export function testCommit(value: unknown): string {
   const commit = testText(value, 'commit', 64).trim();
-  if (commit && !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(commit)) invalid('commit 必须是完整的 40 或 64 位 Git commit SHA');
+  if (commit && !isFullTestCommit(commit)) invalid('commit 必须是完整的 40 或 64 位 Git commit SHA');
   return commit.toLowerCase();
 }
 export function normalizeTestFile(value: unknown): TestFile {

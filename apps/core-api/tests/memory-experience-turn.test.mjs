@@ -122,6 +122,15 @@ test('the same authenticated turn can read, write twice, and reject a third muta
       assert.equal(read.evidence[0].kind, 'clue');
       const release = await post('read-turn', { goal: 'release', action: { kind: 'experiences', conditions, scope } });
       assert.deepEqual(release.evidence, []);
+      const graph = { kind: 'wiki_graph', sourceCitation: clue.source, includeHierarchy: true };
+      const diagnosticGraph = await post('read-turn', { goal, action: graph });
+      assert.ok(diagnosticGraph.evidence.some(row => row.kind === 'clue' && row.source === clue.source));
+      const releaseGraph = await post('read-turn', { goal: 'release', action: graph });
+      assert.deepEqual(releaseGraph.evidence, [], 'a clue excluded from release evidence cannot be reintroduced as a graph seed or neighbor');
+      const hierarchy = await post('read-turn', { goal: 'release', action: { ...graph,
+        sourceCitation: undefined, nodeKey: 'root:project:' + actor.projectCode } });
+      assert.ok(hierarchy.evidence.some(row => row.data.state === 'structure'));
+      assert.ok(!JSON.stringify(hierarchy.evidence).includes(clue.experience), 'remaining edges must not point at ineligible evidence');
       const outcome = await post('experiences/outcome', { scope, experience: clue.experience, expectedRevision: clue.revision,
         eventId: 'outcome', outcome: 'support', observation, evidence, turn: { goal, receipt: read.receipt } });
       assert.equal(outcome.remaining.writes, 0);

@@ -16,13 +16,14 @@ export function registerPermissionCommands(program: Command, project: Command, t
   };
   const call = (method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', route: string, body?: unknown) => context.requireApiClient().permissionsRequest(method, route, body);
   const role = (value: string, isTeam = false) => {
-    if (!(isTeam ? ['admin', 'member'] : ['admin', 'member', 'viewer']).includes(value)) throw new DomainError('member_role_invalid', '只能设置 Admin/Member/Viewer；Owner 请使用 ownership 转移');
+    const allowed = isTeam ? ['admin', 'member'] : ['admin', 'member', 'viewer'];
+    if (!allowed.includes(value)) throw new DomainError('member_role_invalid', `角色只支持 ${allowed.join(' / ')}。转移负责人请使用 tsp ownership transfer。`);
     return value;
   };
   team.command('members <team_code>').description('查看正式团队成员及权限').action((teamCode: string) => run(() => call('GET', `/teams/${code(teamCode)}/members`)));
-  team.command('role <team_code> <user_code>').description('调整团队角色；Admin 不能管理同级').requiredOption('--role <role>', 'admin / member').action((teamCode: string, userCode: string, opts: {role: string}) => run(() => call('PATCH', `/teams/${code(teamCode)}/members/${code(userCode)}`, {role: role(opts.role, true)})));
+  team.command('role <team_code> <user_code>').description('调整团队角色。只有团队负责人可以任免管理员。').requiredOption('--role <role>', 'admin / member').action((teamCode: string, userCode: string, opts: {role: string}) => run(() => call('PATCH', `/teams/${code(teamCode)}/members/${code(userCode)}`, {role: role(opts.role, true)})));
   team.command('remove <team_code> <user_code>').description('移出团队并撤销其团队内项目授权；负责人/未完成任务受保护').option('--preview', '只查看移出影响').action((teamCode: string, userCode: string, opts: {preview?: boolean}) => run(() => call(opts.preview ? 'GET' : 'DELETE', `/teams/${code(teamCode)}/members/${code(userCode)}${opts.preview ? '/removal-impact' : ''}`)));
-  const member = project.command('member').description('项目显式授权；支持外部成员与继承例外');
+  const member = project.command('member').description('管理项目成员的显式授权。只有项目负责人可以任免管理员。');
   for (const action of ['add', 'role', 'remove'] as const) {
     const command = member.command(`${action} <user_code>`).option('--project <project_code>', '默认当前目录绑定项目');
     if (action !== 'remove') command.requiredOption('--role <role>', 'admin / member / viewer');
@@ -43,7 +44,7 @@ export function registerPermissionCommands(program: Command, project: Command, t
   const ownership = program.command('ownership').description('唯一负责人转移、接收、恢复与旧数据确认');
   ownership.command('list').description('查看本人发起或待接收的转移').action(() => run(() => call('GET','/ownership-transfers')));
   for (const action of ['transfer','recover','resolve'] as const) {
-    const command = ownership.command(`${action} <scope> <scope_code> <user_code>`).description(action === 'resolve' ? '确认旧多 Owner 数据的唯一负责人' : action === 'recover' ? '为失效负责人发起受审计恢复，仍需接收人接受' : '发起所有权转移；接收人接受后生效');
+    const command = ownership.command(`${action} <scope> <scope_code> <user_code>`).description(action === 'resolve' ? '为旧版多负责人数据确认唯一负责人' : action === 'recover' ? '为失效负责人发起受审计恢复，仍需接收人接受' : '发起所有权转移；接收人接受后生效');
     if (action === 'recover') command.requiredOption('--reason <reason>', '恢复原因');
     command.action((scope: string, scopeCode: string, userCode: string, opts: {reason?: string}) => run(() => {
       if (!['team','project'].includes(scope)) throw new DomainError('ownership_scope_invalid', 'scope 必须是 team 或 project');

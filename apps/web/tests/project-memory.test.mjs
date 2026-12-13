@@ -1,15 +1,14 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, ui, api, library, i18n;
 const originalFetch = globalThis.fetch;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   [ui, api, library, i18n] = await Promise.all(['ProjectMemoryPanel.tsx', 'memoryManagementApi.ts', 'ProjectDocumentsWorkbench.tsx', 'i18n.ts'].map(file => vite.ssrLoadModule(`/src/${file}`)));
 });
 after(async () => { await vite?.close(); });
@@ -27,6 +26,13 @@ function status(overrides = {}) {
   };
 }
 const summaryProps = { expanded: true, pending: false, onToggle() {}, onAction() {}, onRefresh() {} };
+test('an empty index gives members a direct route to source documents without repeating the current page', () => {
+  const value = status({ documents: [], counts: { total: 0, synced: 0, pending: 0, processing: 0, notQueued: 0, needsReconcile: 0 }, canManage: false });
+  const renderEmpty = options => renderToStaticMarkup(createElement(ui.ProjectMemorySummary, { ...summaryProps, value, ...options }));
+  assert.match(renderEmpty({}), /href="\/projects\/PROJECT\/documents"/);
+  assert.doesNotMatch(renderEmpty({ onSelectDocument: () => true }), /href="\/projects\/PROJECT\/documents"/);
+  assert.doesNotMatch(renderEmpty({ value: { ...value, enabled: false } }), /项目资料会自动建立目录索引/);
+});
 function render(Component, props, value, error) {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
   const queryKey = api.projectMemoryQueryKey('PROJECT');

@@ -160,6 +160,17 @@ test('不变量 10：投影必须先权限过滤再遍历；隐藏节点不出�
   assert.equal(result.filteredCount, 1);
 });
 
+test('不变量 10：多起点按最短路径限深，重复起点和环不会绕过隐藏节点', () => {
+  const nodes = ['A', 'B', 'C', 'D', 'E', 'SECRET', 'X'].map(node_id => ({ node_id, kind: 'service' }));
+  const edges = [['A', 'B'], ['B', 'A'], ['B', 'C'], ['C', 'D'], ['D', 'E'], ['C', 'SECRET'], ['SECRET', 'X']]
+    .map(([from, to]) => ({ from, to, relation: 'calls' }));
+  const req = { focus_nodes: ['A', 'A', 'B', 'SECRET'], depth: 2, isVisible: id => id !== 'SECRET' };
+  const result = projectSubgraph(nodes, edges, req);
+  assert.deepEqual(result.nodes.map(node => node.node_id), ['A', 'B', 'C', 'D']);
+  assert.deepEqual(result.edges, edges.slice(0, 4));
+  assert.deepEqual(projectSubgraph(nodes, edges, { ...req, depth: 0 }).nodes, nodes.slice(0, 2));
+});
+
 test('不变量 10：缺权限过滤函数被拒绝', () => {
   assert.throws(
     () => assertPermissionFilter({ focus_nodes: ['A'], depth: 1, isVisible: undefined }),

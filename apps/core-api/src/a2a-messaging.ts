@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, count, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gt, inArray, isNull, ne, notLike, or, sql, type SQL } from 'drizzle-orm';
 import { createPublicCode, listCurrentProjectMaterialCandidates, visibleProjectIds, type AccessDb } from '@team-synergy/application';
 import { A2A_MAX_JSON_BYTES, AGENT_ONLINE_HEARTBEAT_TTL_MS, type CollabCitation } from '@team-synergy/contracts';
-import { DomainError, type SendAgentMessage, type ReplyAgentTask } from '@team-synergy/domain';
+import { DomainError, type PollAgentInbox, type SendAgentMessage, type ReplyAgentTask } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
-import { agentProjectAccess, heartbeatAgent } from './agent-identity.js';
+import { agentProjectAccess, allowedInboxTask, heartbeatAgent, type AgentTx } from './agent-identity.js';
 import { assertCollabCitations } from './agent-collab-citations.js';
 import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
 
@@ -32,6 +32,11 @@ async function validatePayload(db: AccessDb, parts: unknown[], citations: Collab
   if (artifact) checkTextBudget(artifact);
   if (parts.length) await checkJsonBudget(db, parts);
   if (citations.length) await checkJsonBudget(db, citations);
+}
+
+async function lockMessageKey(db: AccessDb, agentCode: string, key: string) {
+  checkTextBudget(key);
+  await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${agentCode + ':' + key}, 0))`);
 }
 
 export async function activeAgent(db: AccessDb, code?: string, principalCode?: string) {
@@ -62,28 +67,39 @@ export async function accessibleAgentTasks(db: AccessDb, grant: RemoteMcpGrant, 
   const visibility = or(!grant.projectCode ? and(eq(threads.visibility, 'private'), eq(threads.owner_principal_id, agent.principal_id)) : undefined,
     and(eq(threads.visibility, 'public'), inArray(threads.project_id, allowed)));
   const writable = grant.allowTaskWrite ? await visibleProjectIds(db, agent.principal_id, grant.projectCode ?? undefined, 'write') : [];
-  const recipient = and(eq(tasks.target_agent_id, agent.id), inArray(tasks.gate_status, ['approved', 'not_required']),
-    or(ne(tasks.task_kind, 'write_delegation'), grant.allowTaskWrite ? or(eq(threads.visibility, 'private'), inArray(threads.project_id, writable)) : undefined));
+  const recipient = and(eq(tasks.target_agent_id, agent.id), allowedInboxTask(grant.allowTaskWrite, writable));
   const participant = or(eq(tasks.requester_agent_id, agent.id),
     recipient);
   const target = onlyTarget ? await activeAgent(db, onlyTarget) : undefined;
   return { agent, predicate: and(visibility, participant, target && eq(tasks.target_agent_id, target.id)), recipient: and(visibility, recipient) };
 }
 
-export function taskQuery(db: AccessDb) {
-  return db.select({ task: tasks, thread: threads, projectCode: projects.code }).from(tasks)
-    .innerJoin(threads, eq(tasks.thread_id, threads.id)).leftJoin(projects, eq(projects.id, threads.project_id));
+// Any lock can wait. Acquire thread then task, pin the credential, and let the caller re-read project access.
+export async function lockAgentTask(tx: AgentTx, grant: RemoteMcpGrant, where: SQL | undefined) {
+  if (!where) throw forbidden();
+  const [locked] = await tx.select({ id: tasks.id }).from(tasks).innerJoin(threads, eq(threads.id, tasks.thread_id))
+    .where(where).for('update', { of: threads });
+  if (!locked) return;
+  await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, locked.id)).for('update');
+  await grant.authorizeAgentWrite?.(tx);
+  return locked;
 }
 
-async function deliverableInbox(db: AccessDb, grant: RemoteMcpGrant) {
-  const { agent, recipient } = await accessibleAgentTasks(db, grant);
-  return { agent, where: and(recipient, eq(tasks.unread_by_target, true)) };
+export function taskQuery(db: AccessDb) {
+  const { tasks: work, features, requirementTopics: topics } = schema;
+  // Links belong to the thread's original project. A moved record must disappear, not the consultation.
+  const linked = db.select({ id: work.id, code: work.code, projectId: features.project_id }).from(work)
+    .innerJoin(features, eq(features.id, work.feature_id)).as('linked_task');
+  return db.select({ task: tasks, thread: threads, projectCode: projects.code, taskCode: linked.code, topicCode: topics.code }).from(tasks)
+    .innerJoin(threads, eq(tasks.thread_id, threads.id)).leftJoin(projects, eq(projects.id, threads.project_id))
+    .leftJoin(linked, and(eq(linked.id, threads.task_id), eq(linked.projectId, threads.project_id)))
+    .leftJoin(topics, and(eq(topics.id, threads.topic_id), eq(topics.project_id, threads.project_id)));
 }
 
 export async function unreadAgentInboxCount(db: AccessDb, grant: RemoteMcpGrant) {
-  const { where } = await deliverableInbox(db, grant);
+  const { recipient } = await accessibleAgentTasks(db, grant);
   const [total] = await db.select({ value: count() }).from(tasks).innerJoin(threads, eq(tasks.thread_id, threads.id))
-    .where(where);
+    .where(and(recipient, eq(tasks.unread_by_target, true)));
   return total?.value ?? 0;
 }
 
@@ -110,6 +126,11 @@ export async function sendAgentMessage(db: AccessDb, grant: RemoteMcpGrant, inpu
   }
   const write = input.task_kind === 'write_delegation';
   return db.transaction(async tx => {
+    if (input.idempotency_key && grant.agentCode) await lockMessageKey(tx, grant.agentCode, input.idempotency_key);
+    const contextId = input.context_id ?? protocol?.newContextId;
+    if (protocol?.newContextId) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${'a2a-context:' + protocol.newContextId}, 0))`);
+    const context = contextId ? (await tx.select().from(threads).where(eq(threads.a2a_context_id, contextId)).for('update'))[0] : undefined;
+    await grant.authorizeAgentWrite?.(tx);
     const sender = await activeAgent(tx, grant.agentCode, grant.principalCode);
     const target = await activeAgent(tx, input.target_agent_code);
     const same = target.principal_id === sender.principal_id;
@@ -132,7 +153,6 @@ export async function sendAgentMessage(db: AccessDb, grant: RemoteMcpGrant, inpu
         !online ? 'queued_offline' : target.inbound_policy === 'inbox_only' ? 'queued_inbox' : 'delivered_online',
     });
     if (input.idempotency_key) {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${sender.code + ':' + input.idempotency_key}, 0))`);
       const [existing] = await tx.select({ task: tasks, thread: threads, messageCode: messages.code })
         .from(messages).innerJoin(tasks, eq(tasks.id, messages.a2a_task_id)).innerJoin(threads, eq(threads.id, tasks.thread_id))
         .where(and(eq(messages.sender_agent_id, sender.id), eq(messages.idempotency_key, input.idempotency_key)));
@@ -144,26 +164,26 @@ export async function sendAgentMessage(db: AccessDb, grant: RemoteMcpGrant, inpu
     }
     const gate = write ? 'pending' : 'not_required';
     const status = gate === 'pending' ? 'awaiting_gate' : 'active';
-    const contextId = input.context_id ?? protocol?.newContextId;
-    if (protocol?.newContextId) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${'a2a-context:' + protocol.newContextId}, 0))`);
-    const context = contextId ? (await tx.select().from(threads).where(eq(threads.a2a_context_id, contextId)).for('update'))[0] : undefined;
     if ((input.context_id && !context) || (context && (context.visibility !== visibility || context.project_id !== projectId ||
       (!projectId && context.owner_principal_id !== sender.principal_id) || (formalTask && context.task_id !== formalTask.id) ||
       (topic && context.topic_id !== topic.id)))) throw forbidden();
-    const [thread] = context ? await tx.update(threads).set({ updated_at: new Date(),
-      same_principal_self_check: context.same_principal_self_check && same && context.owner_principal_id === sender.principal_id,
-      status: gate === 'pending' || context.status !== 'awaiting_gate' ? status : context.status })
-      .where(eq(threads.id, context.id)).returning() : await tx.insert(threads).values({
-        code: createPublicCode(), a2a_context_id: protocol?.newContextId ?? randomUUID(), visibility, project_id: projectId,
-        owner_principal_id: sender.principal_id, task_id: formalTask?.id, topic_id: topic?.id, base_snapshot: formalTask?.snapshot,
-        title: input.title ?? Array.from(input.content).slice(0, 120).join(''), status, same_principal_self_check: same,
-      }).returning();
+    const thread = context ?? (await tx.insert(threads).values({
+      code: createPublicCode(), a2a_context_id: protocol?.newContextId ?? randomUUID(), visibility, project_id: projectId,
+      owner_principal_id: sender.principal_id, task_id: formalTask?.id, topic_id: topic?.id, base_snapshot: formalTask?.snapshot,
+      title: input.title ?? Array.from(input.content).slice(0, 120).join(''), status, same_principal_self_check: same,
+    }).returning())[0];
     if (!thread) throw new Error('Thread creation failed');
     const [task] = await tx.insert(tasks).values({ code: createPublicCode(), a2a_task_id: protocol?.taskId ?? randomUUID(), thread_id: thread.id,
       requester_principal_id: sender.principal_id, requester_agent_id: sender.id, target_principal_id: target.principal_id,
       target_agent_id: target.id, task_kind: input.task_kind, a2a_state: 'submitted', gate_status: gate,
       unread_by_target: gate !== 'pending', task_payload_json: payload }).returning();
     if (!task) throw new Error('Task creation failed');
+    if (context) {
+      if (context.same_principal_self_check && (!same || context.owner_principal_id !== sender.principal_id)) {
+        await tx.update(threads).set({ same_principal_self_check: false }).where(eq(threads.id, context.id));
+      }
+      await refreshThreadStatus(tx, context.id);
+    }
     const [message] = await tx.insert(messages).values({ thread_id: thread.id, a2a_task_id: task.id, code: createPublicCode(),
       kind: 'agent_message', sender_principal_id: sender.principal_id, sender_agent_id: sender.id, sender_profile: sender.default_profile,
       content: input.content, parts_json: parts, citations_json: input.citations, artifact_title: input.artifact_title, protocol_meta: protocol ? 'a2a.message' : null,
@@ -176,40 +196,105 @@ export async function sendAgentMessage(db: AccessDb, grant: RemoteMcpGrant, inpu
 const inboxMessageLimit = 32;
 const inboxPageBytes = 120_000;
 
-async function inboxMessages(db: AccessDb, task: typeof tasks.$inferSelect, projectId: bigint | null) {
-  const page = await db.select().from(messages).where(and(eq(messages.thread_id, task.thread_id), gt(messages.id, task.inbox_cursor_id),
-    or(eq(messages.a2a_task_id, task.id), and(isNull(messages.a2a_task_id), inArray(messages.kind, ['human_ruling', 'human_note', 'system_event']))),
+type InboxRow = Awaited<ReturnType<typeof taskQuery>>[number];
+
+export function isAgentReply(message: Pick<typeof messages.$inferSelect, 'kind' | 'protocol_meta' | 'sender_agent_id'>, task: InboxRow['task']) {
+  // Self-consultations have one sender for both roles. Older replies between distinct agents may lack a marker.
+  return message.kind === 'agent_message' && (message.protocol_meta?.startsWith('a2a.reply') ||
+    (task.requester_agent_id !== task.target_agent_id && message.sender_agent_id === task.target_agent_id));
+}
+
+export function agentTaskContext({ task, thread, projectCode, taskCode, topicCode }: InboxRow) {
+  return { a2a_task_code: task.code, thread_code: thread.code, project_code: projectCode, task_code: taskCode, topic_code: topicCode,
+    task_kind: task.task_kind, gate_status: task.gate_status, gate_note: task.gate_note };
+}
+
+function inboxHeader(row: InboxRow) {
+  return { ...agentTaskContext(row), a2a_task_id: row.task.a2a_task_id, context_id: row.thread.a2a_context_id, state: row.task.a2a_state };
+}
+
+function inboxMessageScope(task: InboxRow['task']) {
+  return and(eq(messages.thread_id, task.thread_id),
+    or(eq(messages.a2a_task_id, task.id), and(isNull(messages.a2a_task_id), inArray(messages.kind, ['human_ruling', 'human_note', 'system_event']))));
+}
+
+function pendingInboxMessages(task: InboxRow['task']) {
+  return and(inboxMessageScope(task), gt(messages.id, task.inbox_cursor_id),
     // Self-addressed consultations still deliver the original request.
     task.requester_agent_id !== task.target_agent_id ? or(isNull(messages.sender_agent_id), ne(messages.sender_agent_id, task.target_agent_id)) : undefined,
-    or(isNull(messages.protocol_meta), ne(messages.protocol_meta, 'a2a.reply'))))
-    .orderBy(asc(messages.id)).limit(inboxMessageLimit + 1);
+    or(isNull(messages.protocol_meta), notLike(messages.protocol_meta, 'a2a.reply%')));
+}
+
+async function inboxMessages(db: AccessDb, { task, thread }: InboxRow, history?: PollAgentInbox) {
+  let after = 0n;
+  if (history?.cursor) {
+    const [marker] = await db.select({ id: messages.id }).from(messages).where(and(inboxMessageScope(task), eq(messages.code, history.cursor)));
+    if (!marker) throw invalid('当前协作任务的回读游标无效');
+    after = marker.id;
+  }
+  const scope = history ? and(inboxMessageScope(task), gt(messages.id, after)) : pendingInboxMessages(task);
+  const page = await db.select().from(messages).where(scope)
+    .orderBy(asc(messages.id)).limit((history?.limit ?? inboxMessageLimit) + 1);
   const refs = page.flatMap(m => m.citations_json as CollabCitation[]);
-  const sources = projectId && refs.length ? await listCurrentProjectMaterialCandidates(db, {
-    projectId, revisionCodes: [...new Set(refs.map(ref => ref.source_citation))],
+  const sources = thread.project_id && refs.length ? await listCurrentProjectMaterialCandidates(db, {
+    projectId: thread.project_id, revisionCodes: [...new Set(refs.map(ref => ref.source_citation))],
   }) : [];
   const allowed = new Set(sources.map(source => source.sourceCitation));
   return page.map(m => ({ id: m.id, item: { message_code: m.code, kind: m.kind, content: m.content,
+    role: m.kind === 'system_event' ? 'system' : m.kind !== 'agent_message' ? 'human' :
+      isAgentReply(m, task) ? 'responder' : 'requester',
     citations: (m.citations_json as CollabCitation[]).filter(ref => allowed.has(ref.source_citation)),
     parts: m.parts_json, artifact_title: m.artifact_title, artifact_code: m.artifact_code } }));
 }
 
-export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, limit: number, projectCode?: string) {
+export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, input: PollAgentInbox) {
+  const { limit, projectCode, recover_open: recover, a2a_task_code: code, cursor } = input;
+  if (recover && code) throw invalid('请单独查询未结任务列表或单项协作历史');
+  if (cursor && !recover && !code) throw invalid('仅回读时可以使用游标');
   return db.transaction(async tx => {
-    const { agent, where } = await deliverableInbox(tx, grant);
+    // The heartbeat can wait behind a policy or binding change. Resolve permissions only after it acquires the row.
+    if (!recover && !code) {
+      if (!grant.agentCode) throw forbidden();
+      await heartbeatAgent(tx, grant, grant.agentCode);
+      await grant.authorizeAgentWrite?.(tx);
+    }
+    const { agent, recipient, predicate } = await accessibleAgentTasks(tx, grant);
     if (projectCode) await agentProjectAccess(tx, grant, projectCode);
-    await heartbeatAgent(tx, grant, agent.code);
-    const unread = await taskQuery(tx).where(and(where, projectCode ? eq(projects.code, projectCode) : undefined))
-      .orderBy(asc(tasks.updated_at), asc(tasks.id)).limit(limit + 1).for('update', { of: tasks, skipLocked: true });
+    const project = projectCode ? eq(projects.code, projectCode) : undefined;
+    if (recover) {
+      // An earlier page can finish before the next call. Resolve its anchor under the same ACL, regardless of state.
+      const [marker] = cursor ? await taskQuery(tx).where(and(project, recipient, eq(tasks.code, cursor))) : [];
+      if (cursor && !marker) throw invalid('当前收件箱的回读游标无效');
+      const open = await taskQuery(tx).where(and(project, recipient, inArray(tasks.a2a_state, ['submitted', 'working', 'input-required']),
+        marker ? gt(tasks.id, marker.task.id) : undefined)).orderBy(asc(tasks.id)).limit(limit + 1);
+      const items = [];
+      let bytes = 128;
+      for (const row of open.slice(0, limit)) {
+        // Approval conditions must arrive intact, even if that means returning fewer tasks.
+        const item = { ...inboxHeader(row), title: row.thread.title, unread: row.task.unread_by_target };
+        bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
+        if (items.length && bytes > inboxPageBytes) break;
+        items.push(item);
+      }
+      const hasMore = open.length > items.length;
+      return { items, inbound_policy: agent.inbound_policy, has_more: hasMore,
+        next_cursor: hasMore ? items.at(-1)?.a2a_task_code : undefined };
+    }
+    const rows = code ? await taskQuery(tx).where(and(project, predicate, eq(tasks.code, code))) :
+      await taskQuery(tx).where(and(project, recipient, eq(tasks.unread_by_target, true)))
+        .orderBy(asc(tasks.updated_at), asc(tasks.id)).limit(limit + 1).for('update', { of: tasks, skipLocked: true });
+    if (code && !rows.length) throw forbidden();
     const items = [];
-    let hasMore = unread.length > limit;
+    let hasMore = rows.length > limit;
+    let nextCursor: string | undefined;
     let bytes = 128;
-    for (const { task, thread } of unread.slice(0, limit)) {
-      const page = await inboxMessages(tx, task, thread.project_id);
-      const header = { a2a_task_code: task.code, a2a_task_id: task.a2a_task_id, thread_code: thread.code, context_id: thread.a2a_context_id,
-        task_kind: task.task_kind, gate_status: task.gate_status, state: task.a2a_state };
+    for (const row of rows.slice(0, limit)) {
+      const { task } = row;
+      const page = await inboxMessages(tx, row, code ? input : undefined);
+      const header = inboxHeader(row);
       bytes += Buffer.byteLength(JSON.stringify(header)) + 20;
       const delivered = [];
-      for (const entry of page.slice(0, inboxMessageLimit)) {
+      for (const entry of page.slice(0, code ? limit : inboxMessageLimit)) {
         const size = Buffer.byteLength(JSON.stringify(entry.item)) + 1;
         // A single bounded message is indivisible, even when it fills more than one normal page.
         if ((items.length || delivered.length) && bytes + size > inboxPageBytes) break;
@@ -219,60 +304,103 @@ export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, limit: numbe
       const pending = delivered.length < page.length;
       if (delivered.length || !pending) {
         items.push({ ...header, messages: delivered.map(entry => entry.item) });
-        await tx.update(tasks).set({ unread_by_target: pending, inbox_cursor_id: delivered.at(-1)?.id ?? task.inbox_cursor_id })
+        if (code) nextCursor = pending ? delivered.at(-1)?.item.message_code : undefined;
+        else await tx.update(tasks).set({ unread_by_target: pending, inbox_cursor_id: delivered.at(-1)?.id ?? task.inbox_cursor_id })
           .where(eq(tasks.id, task.id));
       }
       if (pending) { hasMore = true; break; }
     }
-    return { items, inbound_policy: agent.inbound_policy, has_more: hasMore };
-  });
+    return { items, inbound_policy: agent.inbound_policy, has_more: hasMore, next_cursor: nextCursor,
+      capabilities: { recover_open: true, reply_idempotency: true, conditional_auto_reply: true } };
+  }, recover || code ? { isolationLevel: 'repeatable read', accessMode: 'read only' } : undefined);
+}
+
+// The thread and task are locked. Read the same events as history, including a human taking over.
+// Do not fetch message bodies or mistake a reply from a self-addressed consultation for a new request.
+async function checkAutomaticReply(tx: AgentTx, task: InboxRow['task'], code: string) {
+  const stale = () => new DomainError('auto_reply_stale', '收件策略或请求已变化，自动答复已停止。请回读最新协作记录。');
+  if (task.task_kind !== 'readonly_consult' || !['submitted', 'working'].includes(task.a2a_state)) throw stale();
+  const [latest] = await tx.select({ code: messages.code, kind: messages.kind, sender_agent_id: messages.sender_agent_id,
+    protocol_meta: messages.protocol_meta }).from(messages)
+    .innerJoin(agents, and(eq(agents.id, task.target_agent_id), isNull(agents.revoked_at),
+      inArray(agents.inbound_policy, ['auto_readonly', 'confirm_write'])))
+    .where(inboxMessageScope(task)).orderBy(desc(messages.id)).limit(1).for('share', { of: agents });
+  if (!latest || latest.code !== code || latest.kind !== 'agent_message' ||
+    latest.sender_agent_id !== task.requester_agent_id || isAgentReply(latest, task)) throw stale();
+}
+
+// A direct reply from history can acknowledge only the first pending item. Never skip a note or a follow-up.
+async function replyInboxProgress(tx: AgentTx, task: InboxRow['task'], input: ReplyAgentTask) {
+  if (!task.unread_by_target || !task.requester_agent_id || !['completed', 'failed'].includes(input.state)) return;
+  // Only a checked conditional reply identifies a particular follow-up. A manual answer identifies the original request.
+  const answered = input.auto_reply_to ? eq(messages.code, input.auto_reply_to) : eq(messages.id,
+    tx.select({ id: messages.id }).from(messages).where(and(eq(messages.a2a_task_id, task.id), eq(messages.kind, 'agent_message')))
+      .orderBy(asc(messages.id)).limit(1));
+  const [first, next] = await tx.select({ id: messages.id, sender: messages.sender_agent_id, answered })
+    .from(messages).where(pendingInboxMessages(task)).orderBy(asc(messages.id)).limit(2);
+  if (first?.answered && first.sender === task.requester_agent_id) return { inbox_cursor_id: first.id, unread_by_target: !!next };
 }
 
 export async function replyAgentTask(db: Db, grant: RemoteMcpGrant, input: ReplyAgentTask) {
   await validatePayload(db, [], input.citations, input.content, input.artifact_code);
   return db.transaction(async tx => {
-    const { agent, predicate } = await accessibleAgentTasks(tx, grant);
-    const where = and(predicate, eq(tasks.code, input.a2a_task_code), eq(tasks.target_agent_id, agent.id));
-    await taskQuery(tx).where(where).for('update', { of: threads });
-    const [row] = await taskQuery(tx).where(where).for('update', { of: tasks });
+    if (input.idempotency_key && grant.agentCode) await lockMessageKey(tx, grant.agentCode, input.idempotency_key);
+    const initial = await accessibleAgentTasks(tx, grant);
+    const locked = await lockAgentTask(tx, grant, and(initial.recipient, eq(tasks.code, input.a2a_task_code)));
+    if (!locked) throw forbidden();
+    const { agent, recipient } = await accessibleAgentTasks(tx, grant);
+    const [row] = await taskQuery(tx).where(and(recipient, eq(tasks.id, locked.id)));
     if (!row || (input.projectCode && row.projectCode !== input.projectCode)) throw forbidden();
     const { thread, task, projectCode } = row;
-    if (!['approved', 'not_required'].includes(task.gate_status) || !['working', 'submitted', 'input-required'].includes(task.a2a_state))
-      throw new DomainError('conflict', '当前协作任务不可答复');
-    if (task.task_kind === 'write_delegation') {
-      if (!grant.allowTaskWrite) throw forbidden();
-      if (projectCode) await agentProjectAccess(tx, grant, projectCode, true);
+    const receipt = (code: string) => ({ message_code: code, thread_code: thread.code, a2a_task_code: task.code, state: input.state });
+    let protocol = 'a2a.reply';
+    if (input.idempotency_key) {
+      // Match the original response even after a later reply has advanced the task to a terminal state.
+      const body = [input.state, input.content, input.artifact_title, input.artifact_code, input.citations];
+      if (input.auto_reply_to) body.push(input.auto_reply_to);
+      protocol += ':' + createHash('sha256').update(JSON.stringify(body)).digest('hex');
+      const [prior] = await tx.select({ code: messages.code, taskId: messages.a2a_task_id, protocol: messages.protocol_meta })
+        .from(messages).where(and(eq(messages.sender_agent_id, agent.id), eq(messages.idempotency_key, input.idempotency_key)));
+      if (prior) {
+        if (prior.taskId !== task.id || prior.protocol !== protocol) throw new DomainError('idempotency_conflict', '幂等键已用于另一请求');
+        return receipt(prior.code);
+      }
     }
+    if (input.auto_reply_to) await checkAutomaticReply(tx, task, input.auto_reply_to);
+    if (!['working', 'submitted', 'input-required'].includes(task.a2a_state)) throw new DomainError('conflict', '当前协作任务不可答复');
     await validateRefs(tx, grant, projectCode, input.citations);
+    const progress = await replyInboxProgress(tx, task, input);
     const [message] = await tx.insert(messages).values({ code: createPublicCode(), thread_id: thread.id, a2a_task_id: task.id,
       kind: 'agent_message', sender_principal_id: agent.principal_id, sender_agent_id: agent.id, sender_profile: agent.default_profile,
       content: input.content, artifact_title: input.artifact_title, artifact_code: input.artifact_code, citations_json: input.citations,
-      protocol_meta: 'a2a.reply' }).returning({ code: messages.code });
-    await tx.update(tasks).set({ a2a_state: input.state, updated_at: new Date() }).where(eq(tasks.id, task.id));
+      protocol_meta: protocol, idempotency_key: input.idempotency_key }).returning({ code: messages.code });
+    await tx.update(tasks).set({ a2a_state: input.state, ...progress, updated_at: new Date() }).where(eq(tasks.id, task.id));
     await refreshThreadStatus(tx, thread.id);
     if (!message) throw new Error('Reply creation failed');
-    return { message_code: message.code, thread_code: thread.code, a2a_task_code: task.code, state: input.state };
+    return receipt(message.code);
   });
 }
 
 export async function refreshThreadStatus(db: AccessDb, threadId: bigint) {
-  await db.execute(sql`update a2a_threads set updated_at = now(), status = (
+  // A thread can contain unrelated requests or a published excerpt without any tasks.
+  await db.execute(sql`update a2a_threads set updated_at = now(), status = coalesce((
     select case when bool_or(gate_status = 'pending') then 'awaiting_gate'
       when bool_or(a2a_state = 'input-required') then 'awaiting_ruling'
       when bool_or(a2a_state in ('submitted','working')) then 'active'
       when bool_and(a2a_state = 'rejected') then 'rejected' else 'completed' end
-    from a2a_tasks where thread_id = ${threadId}) where id = ${threadId}`);
+    from a2a_tasks where thread_id = ${threadId} group by thread_id), status) where id = ${threadId}`);
 }
 
 export async function continueAgentTask(db: Db, grant: RemoteMcpGrant, targetCode: string | undefined,
   input: { taskId: string; contextId?: string; messageId: string; content: string; parts: unknown[]; header: Record<string, unknown> }) {
   await validatePayload(db, input.parts, [], input.content);
   return db.transaction(async tx => {
+    if (grant.agentCode) await lockMessageKey(tx, grant.agentCode, input.messageId);
     const { agent, predicate } = await accessibleAgentTasks(tx, grant, targetCode);
     const where = and(predicate, eq(tasks.a2a_task_id, input.taskId), eq(tasks.requester_agent_id, agent.id));
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${agent.code + ':' + input.messageId}, 0))`);
-    await taskQuery(tx).where(where).for('update', { of: threads });
-    const [row] = await taskQuery(tx).where(where).for('update', { of: tasks });
+    const locked = await lockAgentTask(tx, grant, where);
+    if (!locked) throw forbidden();
+    const [row] = await taskQuery(tx).where(where);
     if (!row || (input.contextId && row.thread.a2a_context_id !== input.contextId)) throw forbidden();
     const [recipient] = await tx.select({ code: agents.code }).from(agents).where(eq(agents.id, row.task.target_agent_id));
     const target = await activeAgent(tx, recipient?.code);

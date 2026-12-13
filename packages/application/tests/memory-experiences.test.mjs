@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { closeDb, openDb } from '@team-synergy/persistence';
 import { withIntegrityFixture } from '../../../scripts/orphan-fixture.mjs';
-import { createMemoryExperienceUseCases, createMemorySliceUseCases, createProjectDocumentUseCases, createTestingUseCases } from '../dist/index.js';
+import { createMemoryExperienceUseCases, createMemorySliceUseCases, createProjectDocumentUseCases, createProjectWikiGraphUseCases, createTestingUseCases } from '../dist/index.js';
 
 const database = process.env.TSP_TEST_DATABASE_URL;
 const conditions = { system: 'Checkout API', version: 'build-42', symptom: 'Retry times out' };
@@ -35,7 +35,7 @@ async function fixture(db) {
       tested_version: version, task_code: task, results: [{ case_code: definition.code, case_revision: definition.current_revision,
         result, actual_result: actual, ...(notes ? { notes } : {}) }] } }));
     if (age) await q('update test_executions set created_at=$2 where code=$1', [run.code, new Date(Date.now() - age).toISOString()]);
-    return { definition, evidence: { kind: 'test_result', source: run.results[0].result_code, quote: actual } };
+    return { definition, executionCode: run.code, evidence: { kind: 'test_result', source: run.results[0].result_code, quote: actual } };
   }
   async function supersede(definition) {
     return unwrap(await testing.reviseCase({ code: definition.code, principalCode: owner.code,
@@ -49,6 +49,77 @@ async function fixture(db) {
     outcome: 'support', observation, evidence: [evidence], ...extra });
   return { q, ownerActor, otherProject, project, firstTask, makeTask, source, supersede, memory, target, draft, record };
 }
+
+test('project experience links each current test result to its execution only on review surfaces', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'experienceexecutionlinks', async db => {
+    const f = await fixture(db);
+    const linked = await f.source();
+    const standalone = await f.source({ task: null });
+    const evidence = [linked.evidence, standalone.evidence];
+    await assert.rejects(f.memory.propose(f.draft({ ...linked.evidence, executionCode: standalone.executionCode })), { name: 'ZodError' });
+    const saved = await f.memory.propose(f.draft(linked.evidence, { evidence }));
+    const target = f.target(saved);
+    const expected = [linked, standalone].map(item => ({ ...item.evidence, outcome: 'support', executionCode: item.executionCode }));
+    assert.deepEqual((await f.memory.read(target)).evidence, expected);
+    assert.deepEqual((await f.memory.read({ ...target, experience: saved.source })).evidence, expected);
+    assert.deepEqual((await f.memory.list({ ...f.ownerActor, scope: 'project' }))[0].evidence, expected);
+    assert.deepEqual((await f.memory.history(target))[0].evidence, expected);
+    const original = evidence.map(item => ({ ...item, outcome: 'support' }));
+    const wiki = createProjectWikiGraphUseCases(db);
+    assert.deepEqual((await wiki.readNodeSource({ ...f.ownerActor, nodeKey: 'experience:' + saved.experience })).evidence, original);
+    assert.deepEqual((await f.memory.search({ ...f.ownerActor, scope: 'project', conditions }))[0].evidence, original);
+    assert.deepEqual((await f.memory.readCitations({ ...f.ownerActor, sources: [saved.source] }))[0].evidence, original);
+    await f.supersede(linked.definition);
+    assert.deepEqual((await f.memory.read(target)).evidence, [expected[1]]);
+    assert.deepEqual((await f.memory.history(target))[0].evidence, [expected[1]]);
+    assert.equal(await f.memory.read({ ...target, experience: saved.source }), null);
+  }));
+
+test('personal graph classifies each live execution and removes the quote and target for an outdated test', { skip: !database }, async () =>
+  withIntegrityFixture(database, 'experiencegraphreview', async db => {
+    const f = await fixture(db);
+    const wiki = createProjectWikiGraphUseCases(db);
+    const lead = await f.source();
+    const note = await f.source({ notes: 'Recovery by retry' });
+    const disagreement = await f.source({ actual: 'Timeout still occurs' });
+    const counter = await f.source({ actual: 'Could not retry', result: 'fail' });
+    const scope = 'personal';
+    const first = await f.memory.propose(f.draft(lead.evidence, { scope,
+      evidence: [lead.evidence, { ...note.evidence, quote: 'Recovery by retry' }] }));
+    const disputed = await f.memory.record(f.record(first, disagreement.evidence, { scope, observation: disagreement.evidence.quote }));
+    const final = await f.memory.record(f.record(disputed, counter.evidence, { scope, eventId: 'failed',
+      outcome: 'contradict', observation: counter.evidence.quote }));
+    const read = async () => (await wiki.getPersonalGraph(f.ownerActor)).nodes.find(row => row.code === final.experience);
+    const node = await read();
+    const current = await f.memory.read(f.target(final, { scope }));
+    assert.ok(current.evidence.every(item => !('executionCode' in item)));
+    assert.ok(node.projectRefs.every(item => !('executionCode' in item)));
+    assert.equal(node.state, 'needs_review');
+    assert.deepEqual(node.projectRefs.map(({ source, outcome, requiresReview }) => ({ source, outcome, requiresReview })),
+      current.evidence.map(({ source, outcome, requiresReview }) => ({ source, outcome, requiresReview })));
+    assert.deepEqual(node.projectRefs.map(ref => ref.outcome), ['support', 'context', 'support', 'contradict']);
+    assert.equal(node.projectRefs[2].requiresReview, true);
+    assert.ok(node.projectRefs.every(ref => ref.readable && ref.title.includes('Verify callback behaviour')));
+    const shared = await f.memory.propose(f.draft(lead.evidence, { eventId: 'shared' }));
+    const sources = [final.source, shared.source, final.source];
+    const citations = await f.memory.readCitations({ ...f.ownerActor, sources });
+    assert.deepEqual(citations.map(item => item.source), [final.source, shared.source]);
+    assert.deepEqual(citations[0].evidence, current.evidence);
+    assert.deepEqual(citations[1].evidence, shared.evidence);
+    assert.deepEqual((await f.memory.history(f.target(final, { scope }))).map(item => item.observation),
+      [observation, observation, observation]);
+    await f.supersede(note.definition);
+    const after = await read();
+    const removed = after.projectRefs.find(ref => ref.source === note.evidence.source);
+    assert.equal(removed.readable, false);
+    assert.equal(removed.requiresReview, true);
+    assert.equal(removed.outcome, 'context');
+    assert.equal(removed.quote, '');
+    assert.equal(removed.title, undefined);
+    assert.ok(!after.summary.includes(observation));
+    assert.equal(after.projectRefs.filter(ref => ref.readable).length, 3);
+    assert.deepEqual((await f.memory.readCitations({ ...f.ownerActor, sources })).map(item => item.source), [shared.source]);
+  }));
 
 test('only independent matching project results advance a clue and a concurrent outcome cannot advance twice', { skip: !database }, async () =>
   withIntegrityFixture(database, 'experiencerace', async (db, url) => {
@@ -313,6 +384,7 @@ test('expiry needs fresh independent evidence, counterexamples block reuse and g
     await f.q("insert into members(project_id,principal_id,role,display_name,created_at) values($1,$2,'viewer','Viewer',now())", [f.project.id, viewer.id]);
     const peer = { principalCode: viewer.code, projectCode: f.project.code };
     assert.equal((await f.memory.read(f.target(challenged, peer))).canManage, false);
+    assert.equal((await f.memory.list({ ...peer, scope: 'project' }))[0].evidence.at(-1).executionCode, failure.executionCode);
     await assert.rejects(f.memory.history(f.target(challenged, peer)), { code: 'project_forbidden' });
     const withdraw = { ...f.target(challenged), operation: 'withdraw', reason: 'Outside the approved scope', eventId: 'withdraw', expectedRevision: challenged.revision };
     await assert.rejects(f.memory.manage({ ...withdraw, ...peer }), { code: 'project_forbidden' });
@@ -324,6 +396,7 @@ test('expiry needs fresh independent evidence, counterexamples block reuse and g
     await assert.rejects(f.memory.propose(f.draft(first.evidence, { eventId: 'recapture' })), { code: 'memory_experience_unavailable' });
     await assert.rejects(f.memory.propose(f.draft(first.evidence, { eventId: 'rephrased', recommendation: 'Increase the timeout' })), { code: 'memory_experience_unavailable' });
     const restored = await f.memory.manage({ ...withdraw, operation: 'restore', eventId: 'restore', expectedRevision: withdrawn.revision });
+    assert.equal(restored.evidence.at(-1).executionCode, failure.executionCode);
     assert.equal(restored.experience, withdrawn.experience);
     assert.equal(restored.state, 'needs_review');
     const own = await f.memory.propose(f.draft(first.evidence, { scope: 'personal', eventId: 'personal' }));
@@ -370,6 +443,7 @@ test('project proposals and human edits must be supported by shared originals in
     await assert.rejects(f.memory.propose(f.draft(original, { eventId: 'unpublished-condition',
       conditions: { ...conditions, version: secret }, observation: publishedObservation })), denied);
     const clue = await f.memory.propose(f.draft(original, { eventId: 'anchored-project', observation: publishedObservation }));
+    assert.ok(!('executionCode' in (await f.memory.read(f.target(clue))).evidence[0]));
     assert.equal(clue.state, 'clue');
     assert.equal(clue.independentCount, 0);
     assert.deepEqual((await f.memory.search({ ...f.ownerActor, scope: 'project', conditions })).map(row => row.experience), [clue.experience]);

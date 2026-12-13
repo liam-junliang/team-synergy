@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { and, desc, eq, gt, isNull, or, sql } from 'drizzle-orm';
-import { createPublicCode, generateToken, hashToken, insertAudit, lockProjectByCode, resolveProjectAccess } from '@team-synergy/application';
+import { createPublicCode, generateToken, hashToken, insertAudit, lockProjectByCode, resolveProjectAccess, type TaskWriteScope } from '@team-synergy/application';
 import { DomainError } from '@team-synergy/domain';
 import { PublicCodeSchema, type AgentProfile } from '@team-synergy/contracts';
 import { toAuditEvent } from '@team-synergy/domain';
@@ -118,6 +118,7 @@ export interface RemoteMcpGrant {
   allowPersonalPlugins: boolean;
   allowTaskWrite: boolean;
   allowWorkspaceWrite?: boolean;
+  authorizeAgentWrite?: (tx: Tx) => Promise<void>;
 }
 
 async function effectiveRemoteMcpGrant(db: Db | Tx, grant: RemoteMcpGrant & { principalId: bigint; projectId: bigint | null }): Promise<RemoteMcpGrant | null> {
@@ -172,7 +173,70 @@ export async function resolveRemoteMcpGrant(db: Db | Tx, token: string, resource
   return effectiveRemoteMcpGrant(db, { ...grant, agentCode: grant.agentCode ?? undefined, agentProfile: grant.agentProfile ?? undefined });
 }
 
-export type CheckExperienceWrite = (tx: Tx, actor: { principalCode: string; projectCode: string }, scope: 'personal' | 'project') => Promise<void>;
+type ProjectActor = { principalCode: string; projectCode: string };
+export type CheckExperienceWrite = (tx: Tx, actor: ProjectActor, scope: 'personal' | 'project') => Promise<void>;
+export type CheckTaskWrite = (tx: Tx, actor: ProjectActor, scope: TaskWriteScope) => Promise<void>;
+
+async function lockGrant(tx: Tx, principalId: bigint, connectionCode: string) {
+  const [locked] = await tx.select({ id: grants.id }).from(grants).where(and(eq(grants.code, connectionCode),
+    eq(grants.principal_id, principalId))).limit(1).for('share');
+  return locked;
+}
+
+async function lockCredential(tx: Tx, expected: RemoteMcpGrant, principalId: bigint) {
+  if (expected.credentialKind !== 'derived') {
+    return expected.credentialKind === 'inbound' || !!await lockGrant(tx, principalId, expected.connectionCode);
+  }
+  const { agentDerivedSessions: sessions, devices, deviceSessions } = schema;
+  const [session] = await tx.select({ deviceId: sessions.device_id, parent: sessions.device_session_id }).from(sessions)
+    .where(and(eq(sessions.code, expected.connectionCode), eq(sessions.principal_id, principalId))).limit(1).for('share');
+  if (!session) return false;
+  await tx.select({ id: devices.id }).from(devices).where(eq(devices.id, session.deviceId)).for('share');
+  await tx.select({ id: deviceSessions.id }).from(deviceSessions).where(eq(deviceSessions.id, session.parent)).for('share');
+  return true;
+}
+
+// Only dispatchers hold the request credential. Recheck after business locks, without requiring task writes for consultations.
+export async function resolveAgentToolGrant(db: Db, token: string, resourceUrl?: string): Promise<RemoteMcpGrant | null> {
+  const expected = await resolveRemoteMcpGrant(db, token, resourceUrl);
+  const agentCode = expected?.agentCode;
+  if (!expected || !agentCode) return null;
+  return { ...expected, async authorizeAgentWrite(tx) {
+    const denied = () => new DomainError('access_denied', '此分身连接已失效或权限已变更');
+    const { registeredAgents: agents, users } = schema;
+    const [owner] = await tx.select({ id: users.id }).from(agents).innerJoin(users, eq(users.id, agents.principal_id))
+      .where(and(eq(agents.code, agentCode), eq(users.code, expected.principalCode))).limit(1).for('share');
+    if (!owner || !await lockCredential(tx, expected, owner.id)) throw denied();
+    const current = await resolveRemoteMcpGrant(tx, token, resourceUrl);
+    if (!current || current.connectionCode !== expected.connectionCode || current.principalCode !== expected.principalCode ||
+        current.agentCode !== agentCode || current.credentialKind !== expected.credentialKind ||
+        current.projectCode !== expected.projectCode || current.allowTaskWrite !== expected.allowTaskWrite) throw denied();
+  } };
+}
+
+/** The caller holds the business locks. Pin the Agent share and credential until commit. */
+export function taskWriteAuthorization(expected: RemoteMcpGrant, token: string, resourceUrl: string): CheckTaskWrite {
+  return async (tx, actor, scope) => {
+    const denied = () => new DomainError('connector_task_write_forbidden', '此连接的任务写入权限已变更，请重新核对授权。');
+    if (!expected.allowTaskWrite || actor.principalCode !== expected.principalCode || actor.projectCode !== scope.projectCode ||
+        (expected.projectCode !== null && expected.projectCode !== actor.projectCode)) throw denied();
+    if (expected.agentCode) {
+      // Revocation takes the Agent lock before touching its sessions and grants.
+      const agent = await ownedAgent(tx, scope.principalId, expected.agentCode);
+      if (!agent) throw denied();
+      const bindings = schema.projectAgentBindings;
+      const [shared] = await tx.select({ id: bindings.id }).from(bindings)
+        .where(and(eq(bindings.project_id, scope.projectId), eq(bindings.agent_id, agent.id), eq(bindings.enabled, true)))
+        .limit(1).for('share');
+      if (!shared) throw denied();
+    }
+    if (!await lockCredential(tx, expected, scope.principalId)) throw denied();
+    const current = await resolveRemoteMcpGrant(tx, token, resourceUrl);
+    if (!current?.allowTaskWrite || current.connectionCode !== expected.connectionCode || current.principalCode !== actor.principalCode ||
+        current.projectCode !== expected.projectCode || current.agentCode !== expected.agentCode ||
+        current.credentialKind !== expected.credentialKind) throw denied();
+  };
+}
 
 export function experienceWriteAuthorization(expected: RemoteMcpGrant, token: string, resourceUrl: string): CheckExperienceWrite {
   return async (tx, actor, scope) => {
@@ -182,9 +246,7 @@ export function experienceWriteAuthorization(expected: RemoteMcpGrant, token: st
     await lockProjectByCode(tx, actor.projectCode);
     const subject = await authorizeRemoteMcpGrantSubject(tx, actor.principalCode, actor.projectCode, scope === 'project');
     if (!subject) throw denied();
-    const [locked] = await tx.select({ id: grants.id }).from(grants).where(and(eq(grants.code, expected.connectionCode),
-      eq(grants.principal_id, subject.principalId))).limit(1).for('share');
-    if (!locked) throw denied();
+    if (!await lockGrant(tx, subject.principalId, expected.connectionCode)) throw denied();
     // Recheck after any lock wait, including OAuth token rotation, access expiry and resource binding.
     const current = await resolveRemoteMcpGrant(tx, token, resourceUrl);
     if (!current || current.connectionCode !== expected.connectionCode || current.principalCode !== actor.principalCode ||

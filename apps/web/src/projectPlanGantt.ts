@@ -7,10 +7,12 @@ export type PlanEntityKind = 'phase' | 'milestone' | 'feature';
 
 export interface PlanGanttTask extends ITask {
   id: string;
+  text: string;
   code: string;
   entityKind: PlanEntityKind;
   statusLabel: string;
   scheduleLabel: string;
+  derivedSchedule?: boolean;
 }
 
 export interface PlanGanttBuildOptions {
@@ -50,7 +52,7 @@ export function buildPlanGanttTasks(
 
     const phase = group.phase;
     const phaseId = phase ? ganttTaskId('phase', phase.code) : 'phase:unassigned';
-    const phaseSpan = resolvePhaseSpan(phase, matchingMilestones);
+    const phaseSpan = resolvePhaseSpan(phase, group.milestones);
     result.push({
       id: phaseId,
       code: phase?.code ?? 'unassigned',
@@ -63,6 +65,7 @@ export function buildPlanGanttTasks(
       progress: statusProgress(phase?.status),
       statusLabel: phase ? phaseStatusLabel(phase.status, locale) : translate(locale, '待归属'),
       scheduleLabel: phaseSpan ? formatTimelineSpan(toDateKey(phaseSpan.start), toDateKey(phaseSpan.end), locale) : translate(locale, '未排期'),
+      derivedSchedule: Boolean(phaseSpan && !phase?.start_at && !phase?.end_at),
       ...toTaskSchedule(phaseSpan),
     });
 

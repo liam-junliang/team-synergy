@@ -7,6 +7,7 @@ import type { Db } from '@team-synergy/persistence';
 import { agentOwner } from '../agent-identity.js';
 import { activeAgent, agentProjectIds, checkTextBudget, continueAgentTask, sendAgentMessage } from '../a2a-messaging.js';
 import { PgAgentTaskStore } from '../a2a-task-store.js';
+import { requestMetadata } from '../a2a-task-projection.js';
 import { httpStatusForError } from '../error-status.js';
 import { collaborationCapabilities } from '../remote-mcp-tools.js';
 import { unauthorized } from '../auth.js';
@@ -82,7 +83,7 @@ export function registerA2aRoutes(app: FastifyInstance, db: Db) {
             }
             const options = routing.parse(meta);
             const canonical = Message.fromJSON({ ...input, role: 'ROLE_USER' });
-            const header = { messageId: input.messageId, role: canonical.role, metadata: canonical.metadata,
+            const header = { messageId: input.messageId, role: canonical.role, metadata: requestMetadata(canonical.metadata),
               referenceTaskIds: canonical.referenceTaskIds, extensions: canonical.extensions };
             const text = input.parts.flatMap(part => typeof part.text === 'string' ? [part.text] : []).join('\n') || JSON.stringify(input.parts);
             const parts = canonical.parts.map(part => Part.toJSON(part));

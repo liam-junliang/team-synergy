@@ -1,7 +1,9 @@
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { and, eq, sql } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import { schema } from '@team-synergy/persistence';
 import { createOwnershipUseCases, createMemberUseCases, createTeamUseCases, createProjectUseCasesProject } from '../dist/index.js';
 import { useTestDb, insertUser, insertTeam, insertProject, addTeamMember, addProjectMember, insertFeature, insertTask } from './test-db.mjs';
@@ -43,6 +45,29 @@ test('ownership changes only after recipient acceptance, retains creator and mak
   const roster = await createMemberUseCases(ctx.db).listMembers(ctx.project.code, ctx.users.next.code);
   assert.equal(roster.find(member => member.user_code === ctx.users.owner.code).role, 'admin');
   assert.equal(roster.find(member => member.user_code === ctx.users.next.code).role, 'owner');
+});
+
+test('ownership history reads both scopes and their participants with a bounded query count', async t => {
+  const ctx = await setup();
+  const project = await ctx.uc.requestTransfer(request(ctx));
+  succeeded(project);
+  let count = 0;
+  const service = createOwnershipUseCases(drizzle(ctx.db.$client, { schema, logger: { logQuery() { count++; } } }));
+  const first = await service.listTransfers(ctx.users.next.code);
+  succeeded(first);
+  assert.deepEqual(first.data, [project.data]);
+  const before = count;
+  const team = await ctx.uc.requestTransfer(request(ctx, 'team'));
+  succeeded(team);
+  count = 0;
+  const second = await service.listTransfers(ctx.users.owner.code);
+  succeeded(second);
+  assert.equal(second.data.length, 2);
+  assert.deepEqual(second.data.find(row => row.scope === 'team'), team.data);
+  assert.deepEqual(second.data.find(row => row.scope === 'project'), project.data);
+  t.diagnostic(`SQL statements for one and two transfers: ${before} and ${count}`);
+  assert.equal(count, before);
+  assert.deepEqual((await service.listTransfers(ctx.users.external.code)).data, []);
 });
 
 test('concurrent acceptance succeeds once and only one pending request exists per scope', async () => {
@@ -133,6 +158,7 @@ test('only platform admins initiate recovery for a team with an unavailable owne
 test('legacy resolution requires an existing owner, preserves creator and converts other owners to admins', async () => {
   const ctx = await setup();
   await ctx.db.update(schema.projects).set({ owner_principal_id: null, created_by: null }).where(eq(schema.projects.id, ctx.project.id));
+  assert.equal((await ctx.uc.requestTransfer(request(ctx))).error.code, 'ownership_resolution_required');
   await ctx.db.update(schema.members).set({ role: 'owner' }).where(eq(schema.members.project_id, ctx.project.id));
   await addProjectMember(ctx.db, { projectId: ctx.project.id, principalId: ctx.users.third.id, role: 'owner', displayName: 'third' });
   const resolve = overrides => ctx.uc.resolveOwnership({ scope: 'project', scopeCode: ctx.project.code, ownerUserCode: ctx.users.owner.code, actorPrincipalCode: ctx.users.owner.code, ...overrides });
@@ -308,7 +334,7 @@ for (const operation of ['accept', 'resolve']) {
       while (Date.now() < deadline) {
         const locks = await ctx.db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and not granted and ${pid}::integer = any(pg_blocking_pids(pid))`);
         if (locks.rows.length) { waiting = true; break; }
-        await new Promise(resolve => setTimeout(resolve, 10));
+        await delay(10);
       }
       assert.equal(waiting, true, 'governance must wait for the actual project fence');
       release();

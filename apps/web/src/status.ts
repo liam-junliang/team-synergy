@@ -13,6 +13,14 @@ export const STATUS_META: Record<string, { label: string; color: string; group: 
   cancelled: { label: '已取消', color: 'bg-slate-500 text-white', group: 'cancelled' },
 };
 
+export function taskStatusLabel(status: string, review?: { review_status?: string | null; reviewer_unavailable?: boolean; needs_evidence?: boolean }) {
+  if (status === 'submitted') {
+    if (review?.needs_evidence || review?.review_status === 'needs_evidence') return '待补充证据';
+    if (review?.review_status === 'in_progress' && !review.reviewer_unavailable) return '验收中';
+  }
+  return STATUS_META[status]?.label ?? status;
+}
+
 export const BOARD_COLUMNS: Array<{ id: string; title: string; statuses: string[] }> = [
   { id: 'backlog', title: '待处理', statuses: ['draft', 'ready'] },
   { id: 'todo', title: '待领取', statuses: ['assigned'] },
@@ -35,9 +43,25 @@ export const SOURCE_META: Record<string, string> = {
   integration: '集成',
 };
 
+/** Only closed tasks count towards completion. Never round unfinished work up to 100%. */
+export function taskProgress({ total, cancelled, closed }: { total: number; cancelled: number; closed: number }) {
+  const active = total - cancelled;
+  const complete = active > 0 && active === closed;
+  return { active, complete, percent: active <= 0 ? null : complete ? 100 : Math.min(99, Math.round(100 * closed / active)) };
+}
+
 /** stale 判定（docs/16）：最后活动超过 24h 的任务需要显眼提示 */
 export function isStale(lastActivityAt: string | undefined, now = Date.now()): boolean {
   if (!lastActivityAt) return false;
   const diff = now - new Date(lastActivityAt).getTime();
   return diff > 24 * 60 * 60 * 1000;
 }
+
+export const DEFECT_STATUS: Record<string, { label: string; short: string; color: string; dot: string }> = {
+  reported: { label: '待确认', short: '待确认', color: 'bg-orange-50 text-orange-700 ring-orange-200', dot: 'bg-orange-500' },
+  triaged: { label: '待安排修复', short: '待修复', color: 'bg-violet-50 text-violet-700 ring-violet-200', dot: 'bg-violet-500' },
+  fixing: { label: '修复中', short: '修复中', color: 'bg-blue-50 text-blue-700 ring-blue-200', dot: 'bg-blue-500' },
+  retest: { label: '待回归', short: '待回归', color: 'bg-amber-50 text-amber-700 ring-amber-200', dot: 'bg-amber-500' },
+  closed: { label: '已关闭', short: '已关闭', color: 'bg-emerald-50 text-emerald-700 ring-emerald-200', dot: 'bg-emerald-500' },
+  rejected: { label: '不处理', short: '不处理', color: 'bg-slate-100 text-slate-600 ring-slate-200', dot: 'bg-slate-400' },
+};

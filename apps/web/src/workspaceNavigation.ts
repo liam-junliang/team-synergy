@@ -34,16 +34,25 @@ export function canonicalizeWorkspaceLocation(browser: WorkspaceBrowser = window
   return true;
 }
 
-export function navigateWorkspace(path: string, options: { replace?: boolean } = {}, browser: WorkspaceBrowser = window): boolean {
+/** Check unsaved changes before starting work that would invalidate the current session. */
+export function prepareWorkspaceNavigation(path: string, options: { replace?: boolean } = {}, browser: WorkspaceBrowser = window): (() => void) | null {
   const target = new URL(path, browser.location.href);
-  if (target.origin !== browser.location.origin || !isWorkspacePath(target.pathname)) return false;
+  if (target.origin !== browser.location.origin || !isWorkspacePath(target.pathname)) return null;
   const targetPath = `${target.pathname}${target.search}${target.hash}`;
   const destination = migratedAgentWorkspacePath(targetPath) ?? targetPath;
-  if (destination === `${browser.location.pathname}${browser.location.search}${browser.location.hash}`) return true;
-  if (!allowWorkspaceNavigation(destination)) return false;
-  if (options.replace) browser.history.replaceState(browser.history.state, '', destination);
-  else browser.history.pushState(null, '', destination);
-  browser.dispatchEvent(new Event(NAVIGATION_EVENT));
+  if (destination === `${browser.location.pathname}${browser.location.search}${browser.location.hash}`) return () => {};
+  if (!allowWorkspaceNavigation(destination)) return null;
+  return () => {
+    if (options.replace) browser.history.replaceState(browser.history.state, '', destination);
+    else browser.history.pushState(null, '', destination);
+    browser.dispatchEvent(new Event(NAVIGATION_EVENT));
+  };
+}
+
+export function navigateWorkspace(path: string, options: { replace?: boolean } = {}, browser: WorkspaceBrowser = window): boolean {
+  const commit = prepareWorkspaceNavigation(path, options, browser);
+  if (!commit) return false;
+  commit();
   return true;
 }
 

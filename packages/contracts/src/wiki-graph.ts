@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ExperienceView } from './memory-experiences.js';
 import { PublicCodeSchema } from './schemas.js';
 import { ProjectMaterialSourceKind } from './project-materials.js';
 
@@ -252,10 +253,12 @@ export type PersonalWikiNodeKind =
 export interface PersonalExperienceProjectRef {
   projectCode: string;
   projectName: string;
+  historicalProject?: boolean;
   nodeKey?: string;
   source: string;
   kind: 'memory' | 'test_result';
-  outcome: 'support' | 'contradict';
+  outcome: ExperienceView['evidence'][number]['outcome'];
+  requiresReview?: boolean;
   title?: string;
   path?: string;
   sourceKind?: ProjectMaterialSourceKind;
@@ -274,6 +277,7 @@ export interface PersonalWikiNode {
   applicability?: 'account' | 'project';
   projectCode?: string;
   projectName?: string;
+  historicalProject?: boolean;
   revision?: number;
   sourceCitation?: string;
   reviewNeeded?: boolean;
@@ -316,7 +320,7 @@ export interface ProjectWikiNodeSourceView {
   revision?: number;
   body: string;
   citations?: string[];
-  evidence?: Array<{ kind: string; source: string; outcome: string; quote: string }>;
+  evidence?: ExperienceView['evidence'];
   topicCode?: string;
   requirementCode?: string;
   truncated: boolean;

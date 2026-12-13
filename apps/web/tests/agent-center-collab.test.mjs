@@ -1,20 +1,14 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, routing, navigation, network, app, account, consent, taskDetail, fleet, collab;
 before(async () => {
-  vite = await createServer({
-    root: fileURLToPath(new URL('..', import.meta.url)),
-    appType: 'custom',
-    optimizeDeps: { noDiscovery: true, include: [] },
-    server: { middlewareMode: true, hmr: false },
-  });
+  vite = await createSsrServer();
   [routing, navigation, network, app, account, consent, taskDetail, fleet, collab] = await Promise.all([
     'workspaceRouting.ts', 'workspaceNavigation.ts', 'agentNetworkApi.ts', 'App.tsx',
     'AccountMenu.tsx', 'McpConsentWorkspace.tsx', 'TaskDetail.tsx', 'AgentFleetWorkbench.tsx',
@@ -167,7 +161,7 @@ test('collaboration renders a filter list, timeline and context with inline gate
   };
   const thread = {
     thread_code: 'THREAD-1', a2a_context_id: 'CONTEXT-1', visibility: 'private', project_code: project.code, task_code: task.code,
-    topic_code: null, title: 'Private design check', status: 'awaiting_gate', owner_user_code: user.code,
+    topic_code: 'TOPIC-2', title: 'Private design check', status: 'awaiting_gate', owner_user_code: user.code,
     participants: [user.code, 'BOB'], last_message_preview: message.content, message_count: 1, pending_gate_count: 1,
     same_principal_self_check: false, excerpt_published_thread_code: null, adopted_targets: [], base_snapshot: 4,
     updated_at: created, created_at: created, messages: [message],
@@ -208,6 +202,7 @@ test('collaboration renders a filter list, timeline and context with inline gate
     assert.match(html.slice(list, timeline), /Private design check/);
     assert.match(html, /<svg[^>]*aria-label="委派与沟通拓扑"/);
     assert.match(html, /Interface contract/);
+    assert.match(html, /requirements\?tab=topics&amp;topic=TOPIC-2&amp;thread=THREAD-1"/);
     const card = html.match(/<article id="collab-message-MSG-1"[^>]*>(.*?)<\/article>/s)?.[1];
     assert.ok(card);
     for (const label of [message.content, '@bob/plan', '批准放行', '拒绝', '当前规则', '调整默认规则']) assert.ok(card.includes(label), label);
@@ -218,7 +213,7 @@ test('collaboration renders a filter list, timeline and context with inline gate
 
     const fleetHtml = render(client, fleet.AgentFleetWorkbench, { ...props, route: fleetRoute });
     assert.match(fleetHtml, /Alice’s build agent/);
-    assert.match(fleetHtml, /防打扰接单策略/);
+    assert.match(fleetHtml, /如何接收请求/);
     for (const key of [listKey, detailKey, policyKey, fleetKey]) assertCacheTime(client, key);
     const bob = { code: 'BOB', account: 'bob', display_name: 'Bob' };
     const bobHtml = render(client, collab.AgentCollabWorkbench, { ...props, user: bob });
@@ -292,13 +287,18 @@ test('OAuth consent offers account authorization, active agent binding, and crea
       render(client, consent.McpConsentWorkspace, { user, request });
       client.setQueryData(previewKey, preview);
       let selected = false;
+      let enabledBeforeSwitch = false;
       let submitted = false;
       function Authorize() {
         const workspace = consent.McpConsentWorkspace({ user, request });
         const tree = workspace.type(workspace.props);
         const nodes = elements(tree);
         const select = nodes.find(node => node.type === 'select');
-        if (selection && !selected) {
+        const permissions = nodes.find(node => node.props.permissions && typeof node.props.onChange === 'function');
+        if (selection && !enabledBeforeSwitch) {
+          enabledBeforeSwitch = true;
+          permissions.props.onChange({ ...permissions.props.permissions, allowTaskWrite: true, allowPersonalMemory: true });
+        } else if (selection && !selected) {
           selected = true;
           select.props.onChange({ target: { value: selection } });
         } else if (!submitted) {
@@ -308,12 +308,31 @@ test('OAuth consent offers account authorization, active agent binding, and crea
         return tree;
       }
       const html = render(client, Authorize);
-      assert.match(html, /绑定 Agent 分身/);
+      assert.match(html, /选择授权身份/);
+      assert.equal(html.match(/>客户端申请<\/span>/g)?.length, 1);
+      assert.match(html, /未选择额外权限/);
+      assert.doesNotMatch(html, /type="checkbox"[^>]*checked/);
       assert.match(html, /<option value=""[^>]*>使用账号级授权<\/option>/);
       assert.match(html, /<option value="AGENT-1"[^>]*>Alice’s build agent · @alice\/build<\/option>/);
       assert.match(html, /<option value="new"[^>]*>新建分身并绑定<\/option>/);
       assert.doesNotMatch(html, /Revoked agent/);
-      if (selection === 'new') assert.match(html, /name="agent_inbound_policy"/);
+      assert.match(html, /取消任务、改派验收人|改派验收人、验收和关闭任务/);
+      if (selection) {
+        assert.match(html, /收发协作消息/);
+        if (selection !== 'new') {
+          assert.match(html, /<code[^>]*>@alice\/build<\/code>/);
+          assert.match(html, /<code[^>]*>AGENT-1<\/code>/);
+        }
+        assert.match(html, /共享给当前项目/);
+        assert.match(html, /写入委派/);
+        assert.doesNotMatch(html, /允许按当前角色创建团队和项目/);
+      } else assert.doesNotMatch(html, /收发协作消息/);
+      if (selection === 'new') {
+        assert.match(html, /name="agent_inbound_policy"/);
+        assert.match(html, /@workspace\/ui-agent/);
+        assert.match(html, /2 至 64 个字符/);
+        assert.match(html, /最多 20 个标签/);
+      }
       assertCacheTime(client, previewKey);
       await setImmediate();
       const [url, init] = fetch.mock.calls.at(-1).arguments;

@@ -1,7 +1,9 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { deviceSessionDirectory, readDeviceProfile, sameDeviceProfile, withDeviceProfileLock, writeDeviceProfile, type DeviceProfile } from '@team-synergy/contracts/device-session';
+import { DomainError } from '@team-synergy/domain';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { configuredDeviceToken, configuredPrincipalCode } from './env.js';
 
 export type AuthConfig = DeviceProfile;
 
@@ -15,6 +17,23 @@ export function authFilePath(): string {
 
 export function readAuthConfig(): AuthConfig | null {
   return readDeviceProfile(authDirectory());
+}
+
+export function interactiveProfileIssue(profile: AuthConfig): DomainError | null {
+  const token = configuredDeviceToken();
+  const principal = configuredPrincipalCode();
+  if ((token && token !== profile.device_token) || (principal && principal !== profile.user_code)) {
+    return new DomainError('auth_profile_mismatch', '终端身份与本机登录档案不一致。请清除冲突的 TSP_DEVICE_TOKEN、TSP_TOKEN 或 TSP_PRINCIPAL_CODE，或将 TSP_HOME 指向对应账号的登录目录，再用 tsp auth status 核对。');
+  }
+  return null;
+}
+
+/** Profile-bound CLI commands must not silently switch away from the shell's effective identity. */
+export function readInteractiveAuthConfig(): AuthConfig | null {
+  const profile = readAuthConfig();
+  const issue = profile && interactiveProfileIssue(profile);
+  if (issue) throw issue;
+  return profile;
 }
 
 export function writeAuthConfig(config: AuthConfig): void {

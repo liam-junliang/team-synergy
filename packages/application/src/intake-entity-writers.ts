@@ -58,7 +58,7 @@ export async function writeRequirementDocument(tx: AccessDb, scope: Scope, input
     owner_principal_id: scope.principalId, created_at: timestamp, updated_at: timestamp }).returning();
   if (!document) throw new DomainError('internal_error', '需求文档创建失败');
   const [revision] = await tx.insert(schema.requirementDocumentRevisions).values({ code: createPublicCode(), document_id: document.id,
-    revision: 1, summary, content, keywords: JSON.stringify(input.keywords), change_summary: '创建需求文档', created_by: scope.principalId, created_at: timestamp }).returning();
+    revision: 1, title, summary, content, keywords: JSON.stringify(input.keywords), change_summary: '创建需求文档', created_by: scope.principalId, created_at: timestamp }).returning();
   if (!revision) throw new DomainError('internal_error', '需求文档修订创建失败');
   await intakeAudit(tx, scope, 'requirement_document', document.id, 'requirement_document.created', { project_code: scope.projectCode,
     module_code: module?.code, module_key: input.moduleKey, title, revision: 1 }, 'active');

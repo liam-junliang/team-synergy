@@ -4,140 +4,131 @@
 
 [![CI](https://github.com/liam-junliang/team-synergy/actions/workflows/ci.yml/badge.svg)](https://github.com/liam-junliang/team-synergy/actions/workflows/ci.yml)
 
-> 以“项目共同状态”为中心的轻量多 Agent 项目协作平台。
+> 一个让团队成员和各自的 Agent 围绕同一项目协作的工作台。
 
-Team Synergy 把需求、决策、任务、产物、证据和审计沉淀为共享的项目共同状态，让不同的人、不同的设备和各自的编码 Agent 围绕同一套可验证的事实协作。它不是 Agent 群聊室，也不是自动调度器：Agent 是可替换的执行者，只有显式提交才会改变项目的正式状态。
+Team Synergy 把需求、决策、任务、交付物和验收证据连在一起。成员在本机处理代码，团队通过平台核对谁负责下一步、依据哪个版本工作、结果是否通过独立验收。
 
-## 为什么需要它
+## 第一次使用
 
-编码 Agent 很快，但当上下文散落在聊天、本地笔记或某个人的脑子里时，产出很难被信任。Team Synergy 让每个人和每个 Agent 都看到同一份版本化事实：
+已有站点时，使用管理员提供的账号登录。首次登录按提示修改临时密码。自己搭建站点请先看[本地开发](#本地开发)。
 
-- 需求和决策有版本，不会丢失在对话里。
-- 工作拆成任务，有负责人、验收标准和证据。
-- 每次 Agent 执行都有独立工作区和身份。
-- 完成是显式动作：先发布产物和证据，再独立验证。
+1. **进入项目。** 在「团队与项目」打开已有项目，新团队可以直接创建团队并继续创建项目。找不到团队或项目时，先核对当前账号，再请负责人添加成员。参与验收需要一位有写权限、且不是成果作者的成员。
+2. **选择下一步。** 首页「我的待办」列出优先处理的任务。打开任务查看执行人、验收标准、证据和可用操作。空项目可以创建第一项任务，选定功能并写下验收标准，由项目负责人或管理员分派。
+3. **让 Agent 先读一次。** 在「接入 Agent」选择 HTTP Connector 或本地 CLI，完成授权。把项目首页「给 Agent 一条指令」里的只读提示复制到你的 Agent。核对它返回的账号、项目编码及任务。已有授权也要在实际使用的客户端验证。
+4. **交付与复验。** 执行人登记交付链接、版本校验值和自测证据。验收人逐项确认，可要求补证或退回修改。原版复测通过可直接补证，包括 CLI 提交的 Git 成果。复测失败时，由当前验收人退回修改，修复后重新提验。验收通过后，由项目负责人或管理员关闭任务。
+5. **回看记录。** 关闭后可以回到项目查看交付记录。在协作会话中，有权成员可采纳结论，补充适用条件和原始证据后存为项目经验。个人偏好、个人经验和会话采集分别受权限控制。
 
-## 核心闭环
+| 想做的事 | 入口 |
+| --- | --- |
+| 查看进度、分派、验收、管理项目资料 | Web 工作台，可独立使用 |
+| 让支持远程 MCP 的 Agent 查资料、找工具、协作 | HTTP Connector，复制本站地址并在宿主发起 OAuth。写权限按需授权 |
+| 使用本机 Git 仓库、工作树、项目技能或采集会话 | 本地 `tsp` CLI，单独授权设备。采集需要本人另行启用 |
+| 使用本机知识工具或用指定分身收发消息 | `tsp mcp` 提供本机知识检索，`tsp mcp --agent HANDLE` 以指定分身协作。交付简报使用 HTTP Connector 或 CLI |
+| 让两个 Agent 协作 | 在「我的 Agent」登记分身并绑定连接。私聊用同一账号下的两个分身和账号范围授权。项目协作需要双方先共享给该项目，再到「协作记录」查找分身、核对身份 |
 
-```text
-想法 → 需求议题 → 需求文档 → 需求项
-→ 任务分派给人 → 负责人授权 Agent 领取
-→ 独立 Run / 工作区 → 开发、自测、证据
-→ 独立验证 → 关闭
-```
+阅读[Agent 操作手册](apps/web/public/agent/guide.zh-CN.md)、[工具与权限](docs/87-agent-workspace-actions.md)和[协作与断线接续](docs/evidence/platform-a2a.md)。先让 Agent 核对身份和项目，再读当前任务。示例指令如下。
+
+> 请只读查看我的项目待办。先核对账号，列出我能访问的项目。项目不明确时停下来让我选择。查询选定项目的交付简报，选一项优先任务，说明验收标准、当前证据和下一步由谁处理。不要领取、写入或发送消息。
 
 ## 架构
 
 ```mermaid
 flowchart LR
-  subgraph Shared["控制面（共享）"]
+  subgraph Shared["共享项目"]
     Web["Web 工作台"] --> API["Core API"]
     API --> DB[("PostgreSQL")]
+    API --> Worker["可选文档助手"]
   end
-  subgraph Local["本地执行面（每位成员）"]
+  subgraph Local["成员设备"]
     CLI["tsp CLI"] --> Tspd["tspd"]
-    Agentd --> Agent["编码 Agent"]
-    CLI --> Worktree["Run 工作区"]
+    Tspd --> Agent["本机 Agent"]
+    Agent --> CLI
+    CLI --> Worktree["Git 工作树"]
   end
+  Remote["支持远程 MCP 的宿主"] -->|HTTP Connector| API
   CLI --> API
+  Tspd --> API
 ```
 
-控制面持有项目事实，本地执行面持有文件与进程。CLI 不直连 PostgreSQL；Web、CLI 和 Agent 统一经过 Core API，因此权限和状态转换只在一处校验。
+共享服务处理身份、角色、项目版本、任务状态与审计。工作树与执行进程保留在成员设备。CLI、Web 和 Connector 通过同一套应用服务校验业务操作。并发测量、连接池预算与语言选择见 [ADR-0018](docs/adr/0018-control-plane-concurrency.md)。
 
-| 层 | 职责 |
+| 目录 | 职责 |
 | --- | --- |
-| Web | React 19 + Vite + TanStack Query；项目、需求、计划、设计、任务、测试、缺陷、交接 |
-| Core API | Fastify HTTP API；认证、权限、用例、审计、错误语义 |
-| Application / Domain | 任务状态机、Run 绑定、所有权、证据门槛、版本文档 |
-| Persistence | Drizzle Schema 与按序执行的 PostgreSQL 迁移 |
-| CLI | `tsp`：设备登录、任务领取/提交、文档、工作区与仓库操作 |
-| tspd | 本地 Run 会话托管 |
-| Integrations | Git worktree、工作区元数据、交接快照 |
+| `apps/web` | React、Vite 与 TanStack Query 工作台 |
+| `apps/core-api` | Fastify 接口、HTTP MCP、授权、Agent 协作、记忆处理 |
+| `apps/cli`、`apps/tspd` | 设备授权、本机工具、仓库与执行会话 |
+| `packages/contracts`、`packages/domain` | 输入契约、任务状态、身份、证据与版本规则 |
+| `packages/application`、`packages/persistence` | 用例、权限、事务、Drizzle 和 PostgreSQL 迁移 |
+| `packages/integrations` | Git 工作树、工作区和交接集成 |
 
-设计原则：
+## 本地开发
 
-- 项目状态是唯一事实源，私人思考不是。
-- 任务/Run 是隔离单位，每次执行有自己的工作区和身份。
-- 产物必须显式发布，完成必须有证据。
-- Web、CLI 和 Agent 共用一套 API 和一套权限模型。
-- 只在观察到真实问题时增加复杂度。
-
-## 目录结构
-
-| 路径 | 内容 |
-| --- | --- |
-| `apps/core-api` | 控制面 HTTP API，项目状态的唯一真相源 |
-| `apps/web` | Web 工作台：项目、需求、计划、设计、任务、测试、缺陷、交接 |
-| `apps/cli` | `tsp` 命令行客户端 |
-| `apps/tspd` | 本地 Run 会话托管 |
-| `packages/contracts` | 共享类型、状态枚举与校验契约 |
-| `packages/domain` | 任务状态机、Run 绑定与领域规则 |
-| `packages/application` | 用例、权限、事务与审计 |
-| `packages/persistence` | Drizzle Schema 与 PostgreSQL 迁移 |
-| `packages/integrations` | Git worktree、工作区与交接集成 |
-
-## 快速开始
-
-前置：Node.js 22+、pnpm 10.33+、PostgreSQL 16。
+准备 Node.js 22、pnpm 10.33 和 PostgreSQL 16。下面以全新开发库和 Bash 为例。已有开发库可跳过创建步骤。将数据库地址替换为本机开发实例，启动时默认执行迁移。
 
 ```bash
-# 1. 准备数据库
-psql -U postgres -c "CREATE DATABASE team_synergy;"
-psql -U postgres -c "CREATE DATABASE team_synergy_test;"
-
-# 2. 安装依赖
-pnpm install
-
-# 3. 配置数据库连接（本地默认值）
+pnpm install --frozen-lockfile
+pnpm -r build
+createdb -U postgres team_synergy
 export TSP_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/team_synergy'
-
-# 4. 启动控制面与 Web 工作台
-pnpm --filter @team-synergy/core-api dev   # http://127.0.0.1:8080
-pnpm --filter @team-synergy/web dev        # http://127.0.0.1:5173
+export TSP_WEB_ORIGIN='http://127.0.0.1:5173'
+export TSP_REMOTE_MCP_URL='http://127.0.0.1:5173/api/mcp'
+HOST=127.0.0.1 pnpm --filter @team-synergy/core-api dev
 ```
 
-Windows 下用 `$env:TSP_DATABASE_URL='...'` 设置变量，或在仓库根目录执行 `pnpm dev` 同时启动两个服务。
+另开终端运行 `pnpm --filter @team-synergy/web dev --host 127.0.0.1 --strictPort`，访问 [本机工作台](http://127.0.0.1:5173)。如果 5173 已被占用，请统一调整网页端口、`TSP_WEB_ORIGIN` 和 `TSP_REMOTE_MCP_URL`，再启动两个服务。全新实例在 API 终端的标准错误输出中一次性显示初始管理员账号、密码和有效期。请在过期前登录改密。Windows 可用 PowerShell 的 `$env:变量名 = '值'` 语法设置环境变量。仓库也提供 Windows 启停脚本 `pnpm dev` 和 `pnpm dev:stop`。
 
-已有安装可以继续使用原来的数据库名，只需把 `TSP_DATABASE_URL` 指向它。
+远程连接需要宿主能访问站点。生产部署使用与站点同源的 HTTPS 地址，路径固定为 `/api/mcp`。本机回环地址仅适用于同机开发。更多配置见 [.env.example](.env.example)。
 
 ## CLI
 
-```bash
-pnpm --filter @team-synergy/cli build
-node apps/cli/dist/index.js --help
+在「接入 Agent → 本地 CLI」安装本站提供的包，复制第 2 步的完整授权命令。网页与 API 分开部署时保留 `--web`，它指定浏览器打开的工作台。下方以本机开发为例，请将 `CODE` 换成列表中的 `project_code`。
 
-# 通过浏览器授权绑定当前设备
-tsp auth login --api http://127.0.0.1:5173/api --name "my laptop"
-tsp task list --assigned-to me
+本地源码构建不会自动发布安装包。开发者在仓库根目录可将下方的 `tsp` 替换为 `node apps/cli/dist/index.js`，先用 `node apps/cli/dist/index.js --help` 核对命令。站点管理员可按[安装包构建与部署](docs/45-cli-distribution-device-sessions.md#构建和部署)发布，再在网页点「重新检查安装包」。
+
+```bash
+tsp auth login --api http://127.0.0.1:5173/api --web http://127.0.0.1:5173 --name "my laptop"
+tsp auth whoami
+tsp tools call get_connection_context
+tsp project list
+tsp tools call get_project_delivery_brief --project CODE
+tsp tools search 待办 --access read
 ```
 
-推送 `cli-v*` tag 时，`.github/workflows/cli-release.yml` 会构建各平台的自包含安装包，每个包自带 Node 运行时。
+先比对 `whoami` 的 `user_code`、工具返回的 `account.userCode` 与网页上的账号。
 
-`tsp workspace init` 会同时从项目规范生成 `AGENTS.md` / `CLAUDE.md`。规范变更后执行 `tsp workspace guidance` 刷新，`tsp workspace guidance --check` 用于检查快照是否过期。
+若 `whoami` 成功，工具仍返回 `loginRequired`，先运行 `tsp doctor --offline`。终端可通过环境变量查询账号，本机 Agent 工具还需要设备登录档案。若 `auth.device_profile_present` 为 `false`，请复制网页提供的完整授权命令，执行后再查 `get_connection_context`。
 
-## 系统 Agent（V1）
+若出现 `auth_profile_mismatch`，检查当前终端的 `TSP_DEVICE_TOKEN`、`TSP_TOKEN` 和 `TSP_PRINCIPAL_CODE`。取消不需要的覆盖或为不同账号设置独立的 `TSP_HOME`，再用 `tsp auth status` 核实。无需复制或展示令牌值。
 
-项目页面提供悬浮入口；可对原生项目文档批注，自动生成修改草稿，比较标题、摘要与正文后明确采用。正式文档在确认前不改变。采用核对基准修订、候选摘要与当前权限，重复请求不会重复创建修订。关联的需求、架构、测试资料暂不支持此编辑入口。
+单次读取可以直接使用 `--project`。需要保存目录默认项目时，先用 `tsp project current` 核对。未绑定时运行 `tsp project bind CODE`。同项目同平台会复用已存在的绑定，子目录沿用上级绑定。显式切换普通绑定时，在原根目录执行 `tsp project bind NEW_CODE --replace OLD_CODE`。已登记的工作空间保留原项目，其他项目请使用独立目录。
 
-执行器固定为官方 `@deepseek-ai/dsh@0.2.1-rc.2`，单独安装并通过 `.env.example` 的环境变量启用。`TSP_SYSTEM_AGENT_DSH_BIN` 指向安装包的绝对 `lib/bin.js` 路径；设置独立的 `TSP_SYSTEM_AGENT_WORKSPACE_ROOT`，以及模型凭据文件路径。可显式使用 `TSP_SYSTEM_AGENT_DSH_CREDENTIALS_FILE` 读取已有 DSH 管理凭据中的 `DEEPSEEK_API_KEY`。不得把密钥提交到仓库。
+代码任务先在 Web 登记仓库，再按仓库页面指引在本机检出或关联。执行前核对分派和验收标准。用 `tsp task claim --help` 或 `tsp task attach --help` 查看工作树操作。`tsp workspace init` 可从项目规范生成 `AGENTS.md` 和 `CLAUDE.md`，用 `tsp workspace guidance --check` 检查是否需要刷新。
 
-Windows 启动器支持 `TSP_SYSTEM_AGENT_CONFIG_FILE` 指定的 JSON；默认查找源码/服务目录上级的 `system-agent.config.json`，仅接受路径、模型、启用与限额设置。未配置时面板显示原因并拒绝排队。构建会打包 `spec-production` 指导及其摘要，每个任务记录实际引擎、模型、Skill 版本和摘要。
+推送 `cli-v*` 标签后，发布工作流会构建自带 Node 运行时的安装包。
 
-V1 仅向模型提供授权资料快照，禁用文件、Shell、MCP 等工具；候选预览不自动加载图片或执行图表。取消、超时、失效租约明确失败，不自动重跑付费任务。工作目录保留运行记录，留存与清理由部署者管理。自动规则检查与生成者解释不代表独立复核或企业标准认证。
+## 系统 Agent
+
+项目导航中的文档助手可根据批注生成项目原生文档的修订草稿。采用前会检查当前权限、原文版本和草稿摘要。使用者对照差异并明确采用后，才会保存正式修订。该入口暂不编辑关联的需求、架构和测试资料。
+
+执行引擎固定为 `@deepseek-ai/dsh@0.2.1-rc.2`，需单独安装。将 `TSP_SYSTEM_AGENT_DSH_BIN` 指向绝对路径 `lib/bin.js`，为 `TSP_SYSTEM_AGENT_WORKSPACE_ROOT` 指定独立目录，配置模型凭据文件路径。可通过 `TSP_SYSTEM_AGENT_DSH_CREDENTIALS_FILE` 读取现有 DSH 凭据中的 `DEEPSEEK_API_KEY`。密钥请保存在仓库外。
+
+Windows 启动器接受 `TSP_SYSTEM_AGENT_CONFIG_FILE` 指定的 JSON，默认查找源码或服务目录上级的 `system-agent.config.json`。仅接受路径、模型、启用与限额设置。引擎未就绪时不接收新任务，可继续手工编辑有权修改的文档。
+
+服务向模型提供授权版本的资料快照，禁用文件、Shell 和 MCP 工具。候选预览不自动加载图片或执行图表。构建打包 `spec-production` 指导，执行记录包含引擎、模型和技能版本与摘要。取消、超时和失效租约不会自动重跑付费任务。部署者负责管理运行目录与留存。正式验收仍由独立审阅人负责。
 
 ## 测试
 
+先完成构建。另开干净的终端，按[数据库隔离说明](docs/testing-database-isolation.md)准备专用 PostgreSQL 测试实例。测试程序核对集群身份并为每次运行创建独立租约。已有测试实例的其他工作树可以设置 `TSP_TEST_RUNTIME_FILE` 指向原有私有配置。不要手工设置测试数据库连接串。
+
 ```bash
-pnpm -r build
 pnpm -r typecheck
-pnpm -r --workspace-concurrency=1 test
+pnpm lint
+pnpm migration:check
+pnpm test:db:check
+pnpm test
 ```
 
-`typecheck` 依赖各包生成的 `dist` 类型声明，因此先执行 build。测试使用独立的 `team_synergy_test` 数据库，必须串行执行，避免多个包同时清理或迁移同一测试库。
-
-## 状态
-
-早期 MVP。已实现任务闭环、需求与文档、计划、设计、测试、缺陷、交接、权限、技能库和代码规格接入；Agent Client Protocol 与 MCP 尚未完成。设计文档暂未随仓库发布。
+查看[本轮改动和验收入口](docs/evidence/platform-changes.md)、[跨页面流程和回归步骤](docs/evidence/platform-workflows.md)、[工具调用与权限验证](docs/evidence/platform-tools.md)和[并发基准与适用范围](docs/evidence/platform-verification.md)。
 
 ## License
 

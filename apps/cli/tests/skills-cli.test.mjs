@@ -12,7 +12,8 @@ import { readSkillDirectory, skillPackageHash } from '../dist/skill-sync.js';
 const cli = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 const runCode = 'A'.repeat(20);
 async function setup(t) {
-  const root = mkdtempSync(path.join(tmpdir(), 'tsp-skills-cli-')); const calls = [];
+  const sandbox = mkdtempSync(path.join(tmpdir(), 'tsp-skills-cli-')); const calls = [];
+  const root = path.join(sandbox, 'checkout');
   const source = path.join(root, 'source'); mkdirSync(path.join(source, 'references'), { recursive: true });
   writeFileSync(path.join(source, 'SKILL.md'), '---\nname: review\ndescription: Review changes\n---\n# Review safely');
   writeFileSync(path.join(source, 'references', 'rules.md'), 'Check ownership and evidence.');
@@ -27,7 +28,10 @@ async function setup(t) {
     const send = data => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ ok: true, data })); };
     const fail = code => { res.statusCode = 403; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ ok: false, error: { code, message: code } })); };
     if (url.pathname.endsWith('/denied')) return fail('skill_forbidden');
-    if (url.pathname === '/projects/project-one/skills/manifest' || url.pathname === `/runs/${runCode}/skills`) return state.blocked ? fail('skill_delivery_blocked') : send(state.manifests);
+    if (url.pathname === '/projects/project-one/skills/manifest' || url.pathname === `/runs/${runCode}/skills`) {
+      state.beforeManifest?.();
+      return state.blocked ? fail('skill_delivery_blocked') : send(state.manifests);
+    }
     if (url.pathname === '/projects/project-one/skills') return send({ project_code: 'project-one', generation: state.generation, can_manage: true, installations: state.installations });
     if (url.pathname === '/projects/project-one/skills/skill-one') {
       if (body.base_generation !== state.generation) return fail('skill_generation_conflict');
@@ -40,14 +44,14 @@ async function setup(t) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const api = `http://127.0.0.1:${server.address().port}`; bindProject(root, 'project-one', api);
-  async function run(...args) {
-    const child = spawn(process.execPath, [cli, 'skill', ...args], { cwd: root, env: { ...process.env, TSP_HOME: path.join(root, 'auth'), TSP_API_URL: api, TSP_TOKEN: 'skill-test-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  async function runAt(cwd, ...args) {
+    const child = spawn(process.execPath, [cli, 'skill', ...args], { cwd, env: { ...process.env, TSP_HOME: path.join(root, 'auth'), TSP_API_URL: api, TSP_TOKEN: 'skill-test-token', TSP_DEVICE_TOKEN: '', TSP_PRINCIPAL_CODE: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; let err = ''; child.stdout.on('data', chunk => { out += chunk; }); child.stderr.on('data', chunk => { err += chunk; });
     const status = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
     return { status, ...JSON.parse(out || assert.fail(err)) };
   }
-  t.after(async () => { await new Promise(resolve => server.close(resolve)); assert.ok(calls.every(call => call.auth === 'Bearer skill-test-token')); rmSync(root, { recursive: true, force: true }); });
-  return { root, source, calls, state, run };
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); assert.ok(calls.every(call => call.auth === 'Bearer skill-test-token')); rmSync(sandbox, { recursive: true, force: true }); });
+  return { root, source, calls, state, api, runAt, run: (...args) => runAt(root, ...args) };
 }
 
 test('skill CLI imports full directory, revisions, publish, share and revoke through existing identity', async t => {
@@ -99,6 +103,88 @@ test('sync supports dry run and pinned Run paths; revoked grant fails closed wit
   const synced = await run('sync', '--run', runCode); assert.equal(synced.status, 0); assert.equal(synced.data.skills_directory, path.join(runRoot, '.tsp', 'skills'));
   assert.deepEqual(readFileSync(path.join(runRoot, '.tsp', 'skills', 'review', 'SKILL.md')), bytes);
   assert.equal((await run('manifest', '--run', runCode)).data.skills[0].revision, 2);
+});
+
+test('sync target rejects the wrong project before a first write or preview, including inherited bindings', async t => {
+  const { root, source, api, calls, run, runAt } = await setup(t);
+  const binding = bindProject(root, 'project-two', api, { replace: 'project-one' });
+  const before = readFileSync(binding.path);
+  for (const [cwd, flags] of [[root, []], [source, ['--check']], [root, ['--workspace', 'source']]]) {
+    const result = await runAt(cwd, 'sync', '--project', 'project-one', ...flags);
+    assert.equal(result.status, 1);
+    assert.equal(result.error.code, 'project_binding_conflict');
+    assert.equal(result.error.details.current_project_code, 'project-two');
+    assert.equal(result.error.details.requested_project_code, 'project-one');
+    assert.match(result.error.message, /tsp project current/);
+    assert.match(result.error.message, /--workspace/);
+    assert.match(result.error.message, /--check/);
+    assert.doesNotMatch(result.error.message, /--replace/);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(existsSync(path.join(root, '.tsp')), false);
+  assert.equal(existsSync(path.join(source, '.tsp')), false);
+  assert.deepEqual(readFileSync(binding.path), before);
+  assert.equal((await run('manifest', '--project', 'project-one')).status, 0);
+});
+
+test('sync target checks the selected workspace API even with the same project code and no skill lock', async t => {
+  const { root, api, calls, run } = await setup(t);
+  const other = path.resolve(root, '..', 'other site');
+  const binding = bindProject(other, 'project-one', api + '/other-site');
+  const before = readFileSync(binding.path);
+  for (const flags of [['--check'], ['--project', 'project-one'], ['--run', runCode]]) {
+    const result = await run('sync', '--workspace', path.relative(root, other), ...flags);
+    assert.equal(result.status, 1);
+    assert.equal(result.error.code, 'project_binding_conflict');
+    assert.equal(result.error.details.api_changed, true);
+    assert.match(result.error.message, /tsp auth status/);
+    assert.doesNotMatch(JSON.stringify(result.error), /other-site|skill-test-token/);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(existsSync(path.join(other, '.tsp')), false);
+  assert.equal(existsSync(path.join(other, '.agent', 'runs')), false);
+  assert.deepEqual(readFileSync(binding.path), before);
+});
+
+test('sync target uses the actual directory for inherited, explicit and unbound workspaces without rebinding', async t => {
+  const { root, source, api, run, runAt } = await setup(t);
+  const binding = path.join(root, '.agent', 'bound-project.yaml');
+  const legacy = `project_id: project-one\napi_url: ${api}///\nbound_at: initial\n`;
+  writeFileSync(binding, legacy);
+  const preview = await runAt(source, 'sync', '--check');
+  assert.equal(preview.data.directory, path.join(source, '.tsp', 'skills'));
+  assert.equal(existsSync(path.join(source, '.tsp')), false);
+  assert.equal((await runAt(source, 'sync', '--project', 'project-one')).data.directory, preview.data.directory);
+  assert.equal(existsSync(path.join(root, '.tsp')), false);
+  assert.equal(readFileSync(binding, 'utf8'), legacy);
+  const target = path.resolve(root, '..', 'clean copy');
+  mkdirSync(target);
+  const flags = ['--workspace', path.relative(root, target)];
+  assert.equal((await run('sync', ...flags, '--check')).error.code, 'project_code_required');
+  const check = await run('sync', ...flags, '--project', 'project-one', '--check');
+  assert.deepEqual(check.data.added, ['review']);
+  assert.equal(check.data.directory, path.join(target, '.tsp', 'skills'));
+  assert.equal(existsSync(path.join(target, '.tsp')), false);
+  const result = await run('sync', ...flags, '--project', 'project-one');
+  assert.equal(result.data.directory, check.data.directory);
+  assert.equal(existsSync(path.join(target, '.agent')), false);
+  const lock = readFileSync(result.data.lock_path);
+  bindProject(root, 'project-two', api, { replace: 'project-one' });
+  bindProject(target, 'project-one', api + '/', { schemaVersion: 2, projectWorkspaceCode: 'workspace-one' });
+  assert.equal((await run('sync', ...flags)).data.changed, false);
+  assert.deepEqual(readFileSync(result.data.lock_path), lock);
+});
+
+test('sync target rechecks the project after loading a manifest and for pinned Run directories', async t => {
+  const { root, api, state, run } = await setup(t);
+  state.beforeManifest = () => bindProject(root, 'project-two', api, { replace: 'project-one' });
+  const result = await run('sync');
+  assert.equal(result.error?.code, 'project_binding_conflict');
+  assert.equal(existsSync(path.join(root, '.tsp')), false);
+  state.beforeManifest = undefined;
+  const pinned = await run('sync', '--run', runCode);
+  assert.equal(pinned.error?.code, 'project_binding_conflict');
+  assert.equal(existsSync(path.join(root, '.agent', 'runs')), false);
 });
 
 test('invalid input fails before network mutations', async t => {

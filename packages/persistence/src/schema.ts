@@ -367,6 +367,7 @@ export const requirementDocumentRevisions = pgTable(
     code: publicCode(),
     document_id: bigint('document_id', { mode: 'bigint' }).notNull(),
     revision: integer('revision').notNull(),
+    title: text('title'),
     summary: text('summary').notNull(),
     content: text('content').notNull(),
     keywords: text('keywords').notNull().default('[]'),
@@ -1204,6 +1205,7 @@ export const taskRequirements = pgTable(
     task_id: bigint('task_id', { mode: 'bigint' }).notNull(),
     requirement_id: bigint('requirement_id', { mode: 'bigint' }).notNull(),
     source_requirement_revision_id: bigint('source_requirement_revision_id', { mode: 'bigint' }),
+    source_document_revision_id: bigint('source_document_revision_id', { mode: 'bigint' }),
     sort_order: integer('sort_order').notNull().default(0),
     created_at: isoTimestamp('created_at').notNull().default(sql`now()`),
   },
@@ -1211,10 +1213,12 @@ export const taskRequirements = pgTable(
     foreignKey({ name: 'fk_task_requirements_task', columns: [t.task_id], foreignColumns: [tasks.id] }).onDelete('no action').onUpdate('no action'),
     foreignKey({ name: 'fk_task_requirements_requirement', columns: [t.requirement_id], foreignColumns: [requirements.id] }).onDelete('no action').onUpdate('no action'),
     foreignKey({ name: 'fk_task_requirements_source_revision', columns: [t.source_requirement_revision_id], foreignColumns: [requirementRevisions.id] }).onDelete('no action').onUpdate('no action'),
+    foreignKey({ name: 'fk_task_requirements_source_document_revision', columns: [t.source_document_revision_id], foreignColumns: [requirementDocumentRevisions.id] }),
     uniqueIndex('uq_task_requirements_task_requirement').on(t.task_id, t.requirement_id),
     index('idx_task_requirements_task_order').on(t.task_id, t.sort_order, t.id),
     index('idx_task_requirements_requirement').on(t.requirement_id),
     index('idx_task_requirements_source_revision').on(t.source_requirement_revision_id),
+    index('idx_task_requirements_source_document_revision').on(t.source_document_revision_id).where(sql`${t.source_document_revision_id} IS NOT NULL`),
     check('ck_task_requirements_sort_order', sql`${t.sort_order} >= 0`),
     check('ck_task_requirements_created_at_finite', sql`isfinite(${t.created_at}) and ${t.created_at} >= '0001-01-01T00:00:00Z'::timestamptz and ${t.created_at} < '10000-01-01T00:00:00Z'::timestamptz`),
   ],
@@ -1626,6 +1630,7 @@ export const testExecutionResults = pgTable('test_execution_results', {
   actual_result: text('actual_result').notNull(), notes: text('notes').notNull(), report_urls_json: text('report_urls_json').notNull(),
   snapshot_json: text('snapshot_json').notNull(), defect_code: text('defect_code'),
 }, t => [...codeConstraints('test_execution_results', t), uniqueIndex('uq_test_execution_results_case').on(t.execution_id, t.case_code),
+  index('idx_test_execution_results_defect').using('hash', t.defect_code).where(sql`${t.defect_code} IS NOT NULL`),
   check('ck_test_execution_results_revision', sql`${t.case_revision} > 0`), check('ck_test_execution_results_result', sql`${t.result} in ('not_run', 'pass', 'fail', 'blocked', 'skipped')`)]);
 
 export const skills = pgTable('skills', {

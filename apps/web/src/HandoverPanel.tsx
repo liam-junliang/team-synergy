@@ -24,7 +24,7 @@ const NOTE_LABELS: Array<[string, string]> = [
 const SOURCE_LABELS: Record<string, string> = {
   project: '项目说明', requirement: '需求', requirement_document: '需求文档',
   project_document: '项目文档', prototype: '设计原型', decision: '已确认决策',
-  topic: '需求议题', repository: '代码仓库', task: '任务合同',
+  topic: '需求议题', repository: '代码仓库', task: '任务要求',
 };
 function recordOf(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -137,12 +137,12 @@ export function HandoverPanel({ task, initialHandoverCode = '', onSelectHandover
     <section aria-labelledby="handover-heading" className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
       <header className="border-b border-slate-100 px-4 py-3.5">
         <h3 id="handover-heading" className="text-sm font-semibold text-slate-800">{t("共享上下文与跨人交接")}</h3>
-        <p className="mt-1 text-xs text-slate-500">{t("接手者使用自己的电脑与 Agent；交接保留原 Run 和证据，恢复后创建新 Run。")}</p>
+        <p className="mt-1 text-xs text-slate-500">{t("接手人可在自己的电脑上用 Agent 继续工作。恢复后会创建新的执行记录，原记录和证据会保留。")}</p>
       </header>
       <div className="space-y-4 p-4 sm:p-5">
         {list.isPending && <p className="text-xs text-slate-500">{t("正在读取交接记录…")}</p>}
         {list.error && <p role="alert" className="text-xs text-rose-700">{t(list.error.message)}</p>}
-        {list.data?.length === 0 && <p className="text-xs text-slate-500">{t("暂无交接。执行人先在本机准备快照和摘要，再由项目 Owner 发布。")}</p>}
+        {list.data?.length === 0 && <p className="text-xs text-slate-500">{t("暂无交接。执行人先在本机准备快照和摘要，再由项目负责人发布。")}</p>}
         {Boolean(list.data?.length) && (
           <label className="block text-xs text-slate-600">{t("交接记录")}<select className="mt-1 block w-full rounded-lg border border-slate-200 p-2" value={code} onChange={(event) => { setSelectedCode(event.target.value); onSelectHandover?.(event.target.value); }}>
               {entries.map((entry) => <option key={entry.handover_code} value={entry.handover_code}>{t(LABELS[entry.status] || entry.status)} · {entry.handover_code}</option>)}
@@ -155,7 +155,7 @@ export function HandoverPanel({ task, initialHandoverCode = '', onSelectHandover
             <dl className="grid grid-cols-2 gap-3">
               <div><dt>{t("状态")}</dt><dd className="mt-1 font-semibold">{t(LABELS[item.status] || item.status)} · v{item.version}</dd></div>
               <div><dt>{t("交接双方")}</dt><dd className="mt-1 font-semibold">{memberName(item.source_user_code)} → {memberName(item.target_user_code)}</dd></div>
-              <div><dt>{t("来源 Run")}</dt><dd className="mt-1 break-all font-mono">{item.source_run_code}</dd></div>
+              <div><dt>{t("原执行记录")}</dt><dd className="mt-1 break-all font-mono">{item.source_run_code}</dd></div>
               <div><dt>{t("上下文版本")}</dt><dd className="mt-1 break-all font-mono">{item.context_snapshot_code || t('发布时固定')}</dd></div>
               <div><dt>{t("固定需求基线")}</dt><dd className="mt-1 font-semibold">{item.requirement_baseline_code ? `v${item.requirement_baseline_version} · ${item.requirement_baseline_name || item.requirement_baseline_code}` : t('此交接未绑定需求基线')}</dd></div>
             </dl>
@@ -169,16 +169,16 @@ export function HandoverPanel({ task, initialHandoverCode = '', onSelectHandover
             </details>
             {(context.error || drift.error) && <p role="alert" className="text-rose-700">{(context.error || drift.error)?.message}</p>}
             <p className="rounded-lg bg-amber-50 p-3 text-amber-800">{t("历史测试与证据保留供参考。接手后需在自己的代码与环境中重新验证，交接不表示验收通过。")}</p>
-            {item.status === 'preparing' && (!item.workspace_manifest || !item.stop_ack) && <p className="text-amber-800">{t("准备尚未完成。源执行人需要在本机确认 Agent 已停止、上传代码快照与审阅后的摘要，Owner 才能发布。")}</p>}
+            {item.status === 'preparing' && (!item.workspace_manifest || !item.stop_ack) && <p className="text-amber-800">{t("准备尚未完成。原执行人需在本机确认 Agent 已停止，并上传代码快照和审阅后的摘要。完成后项目负责人即可发布。")}</p>}
             <div className="flex flex-wrap gap-2">
               {!terminal && canWrite && item.can_publish && <button type="button" className={buttonClass} disabled={mutation.isPending || !item.workspace_manifest || !item.stop_ack} onClick={() => mutation.mutate('publish')}>{t("发布交接")}</button>}
               {!terminal && canWrite && item.can_accept && <button type="button" className={buttonClass} disabled={mutation.isPending} onClick={() => mutation.mutate('accept')}>{t("接收交接")}</button>}
               {!terminal && canWrite && item.can_cancel && <button type="button" className={buttonClass} disabled={mutation.isPending} onClick={() => mutation.mutate('cancel')}>{t("取消交接")}</button>}
             </div>
             {!terminal && canWrite && hasDrift && item.can_approve_drift && <form className="space-y-2 rounded-lg border border-amber-200 p-3" onSubmit={(event) => { event.preventDefault(); driftApproval.mutate(); }}>
-              <label className="block">{t("Owner 确认沿用固定上下文")}<textarea className="mt-1 block w-full rounded-lg border border-slate-200 p-2" value={driftReason} maxLength={4000} onChange={(event) => setDriftReason(event.target.value)} placeholder={t("说明为何允许在相关资料变化后继续旧基线")} required />
+              <label className="block">{t("项目负责人确认沿用原有资料版本")}<textarea className="mt-1 block w-full rounded-lg border border-slate-200 p-2" value={driftReason} maxLength={4000} onChange={(event) => setDriftReason(event.target.value)} placeholder={t("说明为何允许在相关资料变化后继续旧基线")} required />
               </label>
-              <p className="text-amber-800">{t("确认不会修改交接包。任务合同变化仍要求重新交接；资料再次变化后需要重新确认。")}</p>
+              <p className="text-amber-800">{t("确认不会修改交接包。任务要求变化后需要重新交接。资料再次变化后需要重新确认。")}</p>
               <button type="submit" className={buttonClass} disabled={driftApproval.isPending || !driftReason.trim()}>{t("记录确认与理由")}</button>
               {driftApproval.error && <p role="alert" className="text-rose-700">{t(driftApproval.error.message)}</p>}
             </form>}
@@ -186,7 +186,7 @@ export function HandoverPanel({ task, initialHandoverCode = '', onSelectHandover
           </div>
         )}
         {mutation.error && <p role="alert" className="text-xs text-rose-700">{t(mutation.error.message)}</p>}
-        {canWrite && run && (!item || terminal) && <div className="text-xs text-slate-500"><p className="mb-1">{t("当前执行人先停止 Agent，审阅摘要后在本机准备交接，再由 Owner 发布：")}</p><code className="block break-all rounded-lg bg-slate-100 p-3">tsp task handover prepare {task.code} {t("--target <成员编码> --run ")}{run.run_code} {t("--summary <摘要.json> --repo <本机仓库> --repository <仓库编码> --agent-stopped")}</code></div>}
+        {canWrite && run && (!item || terminal) && <div className="text-xs text-slate-500"><p className="mb-1">{t("原执行人先停止 Agent，审阅摘要后在本机准备交接，再由项目负责人发布。")}</p><code className="block break-all rounded-lg bg-slate-100 p-3">tsp task handover prepare {task.code} {t("--target <成员编码> --run ")}{run.run_code} {t("--summary <摘要.json> --repo <本机仓库> --repository <仓库编码> --agent-stopped")}</code></div>}
       </div>
     </section>
   );

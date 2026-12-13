@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { code, inputText, type AgentActionDefinition } from './agent-action-definition.js';
 import { ProjectMemberPolicySchema } from './schemas.js';
+import { ProjectDeliveryBriefQuerySchema } from './task-web-workflow.js';
 
 const managers = ['owner', 'admin'] as const;
 const owners = ['owner'] as const;
@@ -93,6 +94,11 @@ export const governanceActions: readonly AgentActionDefinition[] = [
   {
     name: 'get_project_home', module: 'projects', description: '查看项目首页绑定的项目说明、参与指引和规范目录。',
     method: 'GET', path: '/projects/:projectCode/home', schema: z.strictObject({}), scope: 'project',
+  },
+  {
+    name: 'get_project_delivery_brief', module: 'projects',
+    description: '查看项目交付简报与我的待办。总数含已取消任务，返回执行、验收、管理待办的数量和优先项，默认 5 项。可按 responsibility 筛选，有 next_offset 时翻页。needs_evidence 表示待补证，assignee_unavailable 或 reviewer_unavailable 需要负责人协调。操作前用任务编码核对当前状态和证据。',
+    method: 'GET', path: '/projects/:projectCode/delivery-brief', schema: ProjectDeliveryBriefQuerySchema, scope: 'project',
   },
   {
     name: 'update_project_home', module: 'projects', description: '项目负责人或管理员将项目文档关联到首页。传 null 解除对应绑定。',

@@ -42,6 +42,7 @@ test('new team records immutable creator and unique owner while storing an admin
   const [membership] = await db.select().from(schema.teamMembers).where(eq(schema.teamMembers.team_id, team.id));
   assert.equal(membership.role, 'admin');
   assert.equal((await teams.listMembers(team.code, creator.code)).data[0].role, 'owner');
+  assert.equal((await teams.listTeams(creator.code))[0].role, 'owner');
   await db.update(schema.users).set({ pending_deletion: true }).where(eq(schema.users.id, creator.id));
   assert.equal((await teams.createTeam({ name: 'Blocked', principalCode: creator.code })).error.code, 'account_pending_deletion');
 });
@@ -126,6 +127,18 @@ test('team removal protects any project owner and project role changes protect e
   assert.equal((await ctx.members.removeMember(command(ctx, 'admin', 'member'))).error.code, 'project_owner_protected');
   const [project] = await ctx.db.select().from(schema.projects).where(eq(schema.projects.id, ctx.project.id));
   assert.equal(project.owner_principal_id, ctx.users.member.id);
+});
+
+test('removal preview links assigned tasks to projects and active runs to their own tasks', async () => {
+  const ctx = await setup();
+  const feature = await insertFeature(ctx.db, { projectId: ctx.project.id, title: 'Feature' });
+  const task = await insertTask(ctx.db, { featureId: feature.id, title: 'Task', profile: 'builder', assigneePrincipalId: ctx.users.member.id, acceptance: [] });
+  const other = await insertTask(ctx.db, { featureId: feature.id, title: 'Other task', profile: 'builder', acceptance: [] });
+  const [run] = await ctx.db.insert(schema.runs).values({ task_id: other.id, principal_id: ctx.users.member.id, profile: 'builder', workspace_id: 1n, status: 'active', base_snapshot: 0, started_at: 't0' }).returning();
+  const impact = await ctx.teams.memberRemovalImpact(command(ctx, 'admin', 'member'));
+  assert.equal(impact.ok, true, JSON.stringify(impact));
+  assert.deepEqual(impact.data.open_tasks, [{ task_code: task.code, project_code: ctx.project.code, status: task.status }]);
+  assert.deepEqual(impact.data.active_runs, [{ run_code: run.code, task_code: other.code, status: run.status }]);
 });
 
 test('open work blocks readonly downgrades and removals atomically', async () => {

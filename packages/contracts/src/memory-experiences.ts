@@ -48,7 +48,12 @@ export interface ExperienceView {
   conditions: ExperienceConditions;
   recommendation: string;
   observation: string;
-  evidence: Array<ExperienceEvidence & { outcome: 'support' | 'contradict' | 'context'; requiresReview?: boolean }>;
+  evidence: Array<ExperienceEvidence & {
+    outcome: 'support' | 'contradict' | 'context';
+    requiresReview?: boolean;
+    /** Read-only link for a currently accessible project test result. */
+    executionCode?: string;
+  }>;
   independentCount: number;
   reviewAt: string;
   canManage: boolean;

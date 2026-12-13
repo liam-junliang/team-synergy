@@ -135,6 +135,9 @@ test('功能结构与项目计划子命令公开 code-only 参数', () => {
   assert.match(milestone.stdout, /--start-date <date>/);
   assert.match(milestone.stdout, /--target-date <date>/);
   assert.match(milestone.stdout, /--clear-target-date/);
+  for (const output of [feature.stdout, phase.stdout, milestone.stdout]) {
+    assert.match(output, /项目负责人或管理员/);
+  }
 });
 
 test('外部 Agent 可以通过 task attach 绑定平台 Run', () => {
@@ -155,4 +158,25 @@ test('任务契约支持 brief 文件并在执行前更新', () => {
   assert.match(update.stdout, /<task_code>/);
   assert.match(update.stdout, /--brief-file <path>/);
   assert.match(update.stdout, /执行前/);
+  assert.match(create.stdout, /ad-hoc.*写权限/);
+  const assign = spawnSync(process.execPath, [cliEntry, 'task', 'assign', '--help'], { encoding: 'utf8' });
+  assert.equal(assign.status, 0);
+  for (const output of [update.stdout, assign.stdout]) {
+    assert.match(output, /项目负责人或管理员/);
+    assert.match(output, /--base-snapshot <version>/);
+    assert.match(output, /task workflow/);
+  }
+});
+
+test('补证流程指引区分复测成功和需要修改的原交付', () => {
+  function help(command) {
+    const result = spawnSync(process.execPath, [cliEntry, 'task', command, '--help'], { encoding: 'utf8', windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  }
+  assert.match(help('workflow'), /needs_evidence[\s\S]*review_reason[\s\S]*review_report_uri/);
+  assert.match(help('supplement'), /复测通过[\s\S]*复测失败[\s\S]*验收人/);
+  const finish = help('review-finish');
+  assert.match(finish, /can_return_review[\s\S]*--result return/);
+  assert.match(finish, /--acceptance-refs-file/);
 });

@@ -1,7 +1,45 @@
+import { isPublicCode } from '../../../packages/contracts/src/public-code.ts';
 import { getLocale } from './i18n.ts';
 
 // Translate stable service error codes, never arbitrary server/user-provided prose.
 const chineseErrors: Record<string, string> = {
+  memory_experience_duplicate: '已有相同条件与建议的经验，请先核对再追加证据。',
+  memory_experience_revision_conflict: '经验已变化，请重新核对当前修订。',
+  memory_experience_evidence_invalid: '请核对原始证据的编号和原文。测试结果需要对应当前用例版本和实际执行条件。',
+  memory_experience_evidence_limit: '证据数量已达上限。请联系项目负责人整理现有证据。',
+  memory_experience_unavailable: '这条经验已不可用，请核对项目和访问权限。',
+  experience_scope_mismatch: '经验与所选范围不一致。',
+  memory_experience_event_conflict: '写入请求已变化。请核对现有记录后再试。',
+  architecture_document_revision_not_found: '找不到此版本，请从版本记录中重新选择。',
+  architecture_document_revision_invalid: '架构图版本号无效，请从版本记录中重新选择。',
+  project_document_not_found: '文档不存在，请从文档库重新选择。',
+  project_document_revision_not_found: '找不到此版本，请从版本记录中重新选择。',
+  project_document_revision_invalid: '文档版本号无效，请从版本记录中重新选择。',
+  document_revision_mismatch: '读取到的版本与选择不一致。请返回当前版本，重新打开版本记录。',
+  unauthorized: '登录失败或会话已过期，请重新登录。',
+  internal_error: '服务出错，请稍后重试。',
+  module_archived: '所选模块已归档，请选择其他模块或清空模块。',
+  design_prototype_revision_conflict: '原型已有新版本，请核对后合并修改。',
+  design_prototype_revision_invalid: '原型版本号无效，请重新读取当前版本。',
+  project_document_folder_cycle: '请将文件夹移到其他位置，不能移入自身或下级目录。',
+  project_document_folder_duplicate: '同级目录已有此名称，请换一个文件夹名称。',
+  project_document_folder_not_found: '找不到该目录，请刷新后重新选择。',
+  module_has_active_features: '请先归档模块下的功能，或将这些功能移到其他模块。',
+  module_not_found: '找不到该模块，请刷新后重新选择。',
+  milestone_completion_blocked: '请先创建里程碑并关联至少一项未归档的功能。所有未归档功能均已交付后，才能完成里程碑。',
+  milestone_owner_invalid: '里程碑负责人必须是项目成员，请重新选择。',
+  phase_not_found: '找不到该阶段，请刷新项目计划并重新选择。',
+  project_document_revision_conflict: '文档已有新版本。你的修改已保留，请核对最新正文再继续。',
+  testing_defect_changed: '缺陷状态已变化，请重新选择并核对后再关联。',
+  defect_feature_archived: '所选功能已归档，请刷新并选择一个可用功能。',
+  defect_transition_invalid: '缺陷状态或修复轮次已变化，请刷新后核对最新进展。',
+  defect_forbidden: '只有项目负责人或管理员可以执行此操作。',
+  fix_task_required: '请创建或选择本轮可用的修复任务。',
+  fix_task_not_completed: '本轮至少有一个修复任务通过验收后，才能进入回归。',
+  task_document_revision_conflict: '同一份文档关联了多个版本，请先核对任务的来源文档。',
+  context_source_missing: '任务所需的资料已不可用，请核对关联的需求、文档和基线。',
+  requirement_document_revision_not_found: '找不到该版本，请核对文档及版本号。',
+  requirement_document_revision_conflict: '文档已有新版本。你的修改已保留，请核对最新正文再继续。',
   csrf_invalid: '会话安全校验失败，请刷新后重试。',
   csrf_origin_invalid: '请求来源无效，请从平台页面重新登录。',
   web_auth_https_required: '浏览器登录需要安全连接，请使用 HTTPS。',
@@ -26,6 +64,43 @@ const chineseErrors: Record<string, string> = {
   intake_not_found: '当前项目中没有可访问的接入批次。',
 };
 const englishErrors: Record<string, string> = {
+  memory_experience_duplicate: 'An experience already covers these conditions and recommendation. Review it before adding evidence.',
+  memory_experience_revision_conflict: 'This experience changed. Review the latest revision.',
+  memory_experience_evidence_invalid: 'Check the source ID and quote. A test result must match the current case revision and the actual test conditions.',
+  memory_experience_evidence_limit: 'The evidence limit has been reached. Ask a project owner to review the existing evidence.',
+  memory_experience_unavailable: 'This experience is unavailable. Check the project and your access.',
+  experience_scope_mismatch: 'This experience does not match the selected scope.',
+  memory_experience_event_conflict: 'The request has changed. Check the saved record before retrying.',
+  repository_remote_duplicate: 'This repository is already registered. Check the project repository list.',
+  repository_remote_invalid: 'Enter an HTTPS, SSH, Git, or SCP-style repository address without spaces.',
+  repository_remote_contains_credentials: 'Remove credentials, query parameters and fragments from the repository address.',
+  repository_name_required: 'Enter a repository name.',
+  repository_revision_conflict: 'This repository changed. Refresh and review its details before continuing.',
+  repository_revision_invalid: 'The repository version is invalid. Refresh and try again.',
+  repository_mismatch: 'This repository does not match the current project. Sync again.',
+  architecture_document_revision_not_found: 'This version is unavailable. Choose another from version history.',
+  architecture_document_revision_invalid: 'Invalid diagram version. Choose a version from the history.',
+  project_document_not_found: 'Document unavailable. Choose one from the library.',
+  project_document_revision_not_found: 'This version is unavailable. Choose another from version history.',
+  project_document_revision_invalid: 'Invalid document version. Choose a version from the history.',
+  document_revision_mismatch: 'The response did not match the selected version. Return to the current version and reopen the history.',
+  module_archived: 'This module is archived. Select a different module or clear the selection.',
+  design_prototype_revision_conflict: 'A newer prototype version is available. Review it before merging your changes.',
+  design_prototype_revision_invalid: 'Invalid prototype version. Reload the current version.',
+  project_document_folder_cycle: 'Choose a parent outside this folder and its subfolders.',
+  project_document_folder_duplicate: 'A folder with this name already exists here. Choose a different name.',
+  project_document_folder_not_found: 'This folder is unavailable. Refresh and select another folder.',
+  module_has_active_features: 'Archive the remaining features or move them out of this module first.',
+  module_not_found: 'This module is unavailable. Refresh and choose another module.',
+  milestone_completion_blocked: 'Create the milestone and link at least one unarchived feature. Deliver all unarchived features before marking the milestone complete.',
+  milestone_owner_invalid: 'Choose a project member as the milestone owner.',
+  phase_not_found: 'This phase is unavailable. Refresh the project plan and select a phase.',
+  project_document_revision_conflict: 'A newer document version is available. Your changes are still here. Review the latest text before continuing.',
+  memory_source_mismatch: 'This memory does not match the selected record. Reload the details.',
+  task_document_revision_conflict: 'This task references different versions of one document. Check its linked documents first.',
+  context_source_missing: 'Required task material is unavailable. Check the linked requirements, documents and baselines.',
+  requirement_document_revision_not_found: 'This version was not found. Check the document and version number.',
+  requirement_document_revision_conflict: 'A newer version is available. Your changes are still here. Review the latest text before continuing.',
   csrf_invalid: 'Session security validation failed. Refresh and try again.',
   csrf_origin_invalid: 'Invalid request origin. Sign in from the platform page.',
   web_auth_https_required: 'Browser sign-in requires a secure HTTPS connection.',
@@ -74,6 +149,8 @@ const englishErrors: Record<string, string> = {
   project_home_standards_managed: 'Manage project standards in the Project standards folder.',
   architecture_document_revision_conflict: 'A newer diagram version exists. Reload it before saving your changes.',
   testing_revision_conflict: 'A newer test version exists. Reload it and merge your changes before saving.',
+  testing_defect_changed: 'The defect status has changed. Select the defect again and check its status before linking.',
+  defect_feature_archived: 'This feature was archived. Refresh the feature list and select an available feature.',
   testing_defect_conflict: 'This test result already has a linked defect. Reload the execution record.',
   testing_invalid: 'Check the test content, referenced versions, file details, and required execution fields.',
   intake_invalid: 'Check the candidate format, source fingerprints, project references and size limits. Run tsp intake validate for local diagnostics.',
@@ -93,8 +170,10 @@ const englishErrors: Record<string, string> = {
   feature_schedule_outside_milestone: 'Feature dates must fall within the milestone dates.',
   milestone_feature_schedule_conflict: 'Milestone dates conflict with linked feature dates.',
   milestone_date_range_invalid: 'Check the milestone start and end dates.',
-  fix_task_required: 'Link a fix task before continuing.',
-  fix_task_not_completed: 'Complete the fix task before continuing.',
+  defect_transition_invalid: 'The defect status or repair round changed. Refresh to check the latest progress.',
+  defect_forbidden: 'Only a project owner or administrator can perform this action.',
+  fix_task_required: 'Create or choose an active fix task for this round.',
+  fix_task_not_completed: 'Verify at least one fix task from this round before retesting.',
   design_prototype_file_too_large: 'The uploaded file exceeds the size limit.',
   design_prototype_url_invalid: 'Enter a valid HTTP or HTTPS URL.',
   design_prototype_file_required: 'Select a file to upload.',
@@ -114,21 +193,47 @@ export class ApiError extends Error {
   readonly originalMessage: string;
   readonly status: number;
 
-  constructor(code: string, message: string, status: number) {
+  readonly existingExperience?: string;
+
+  constructor(code: string, message: string, status: number, details?: unknown) {
     super();
     this.name = 'ApiError';
     this.code = code;
     this.originalMessage = message;
     this.status = status;
-    Object.defineProperty(this, 'message', { configurable: true, get: () => {
-      let displayed = getLocale() === 'zh-CN' && Object.hasOwn(chineseErrors, this.code) ? chineseErrors[this.code] : this.originalMessage;
-      if (getLocale() === 'en-US') {
-        const known = Object.hasOwn(englishErrors, this.code);
-        displayed = known ? englishErrors[this.code] : displayed;
-        if (!known && /(?:^|_)forbidden$/.test(this.code)) displayed = 'You do not have permission to perform this action.';
-        if (!known && /(?:^|_)not_found$/.test(this.code)) displayed = 'The requested resource was not found.';
-      }
-      return `${this.code}: ${displayed}`;
-    } });
+    if (code === 'memory_experience_duplicate' && status === 409 && details && typeof details === 'object'
+      && 'experience' in details && isPublicCode(details.experience)) this.existingExperience = details.experience;
+    Object.defineProperty(this, 'message', { configurable: true, get: () => `${this.code}: ${this.displayMessage}` });
   }
+
+  get displayMessage(): string {
+    const english = getLocale() === 'en-US';
+    const known = english ? englishErrors : chineseErrors;
+    if (Object.hasOwn(known, this.code)) return known[this.code];
+    if (english && /(?:^|_)forbidden$/.test(this.code)) return 'You do not have permission to perform this action.';
+    if (english && /(?:^|_)not_found$/.test(this.code)) return 'The requested resource was not found.';
+    return this.originalMessage;
+  }
+}
+
+export function connectionFailed(error: unknown) {
+  if (error instanceof TypeError) return /^(?:Failed to fetch|fetch failed|Load failed|NetworkError\b)/i.test(error.message);
+  return error instanceof ApiError && (error.status === 408 || error.status >= 500) &&
+    ['unavailable', 'service_unavailable', 'http_error', 'internal_error', 'request_timeout'].includes(error.code);
+}
+
+export function userFacingError(error: unknown, operation: 'read' | 'write' = 'read'): string {
+  const english = getLocale() === 'en-US';
+  if (connectionFailed(error)) {
+    if (operation === 'write') return english
+      ? 'We could not confirm the result. Check whether the change took effect before retrying.'
+      : '暂时无法确认操作结果。请先核对修改是否已生效，再决定是否重试。';
+    return english ? 'The service is unavailable. Check your connection and try again.' : '暂时无法连接服务，请检查网络后重试。';
+  }
+  if (!(error instanceof ApiError)) return error instanceof Error ? error.message : String(error);
+  if (error.status === 403 && (error.code === 'http_error' || (!english && /(?:^|_)forbidden$/.test(error.code)
+    && !Object.hasOwn(chineseErrors, error.code) && !/[\u4e00-\u9fff]/.test(error.originalMessage)))) {
+    return english ? 'You do not have permission to perform this action.' : '当前账号没有操作权限，请确认登录身份和项目权限。';
+  }
+  return error.displayMessage;
 }

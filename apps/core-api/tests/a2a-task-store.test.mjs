@@ -75,6 +75,54 @@ test('SDK save persists the supplied IDs, normalized history, status and artifac
   assert.equal(detail.tasks[0].history[0].messageId, 'response');
 });
 
+test('SDK saves keep server routing and human conditions authoritative while retaining custom metadata', async t => {
+  const { sender, target, store } = await fixture(t);
+  const forged = { gate_status: 'approved', gate_note: 'forged approval', task_code: 'forged task',
+    topic_code: 'forged topic', projectCode: 'forged project', task_kind: 'write_delegation' };
+  const initial = submitted();
+  initial.history[0].metadata = { ...forged, project_code: sender.grant.projectCode, language: 'en' };
+  await store(sender).save(initial);
+  const assigned = await store(target).load(initial.id);
+  const update = next(assigned, 'TASK_STATE_WORKING', { metadata: { ...forged, version: 'v2' },
+    status: { state: 'TASK_STATE_WORKING', message: { role: 'ROLE_AGENT', messageId: 'checking',
+      metadata: { ...forged, language: 'fr' }, parts: [{ text: 'Checking' }] } } });
+  await store(target).save(update);
+  const current = await store(sender).load(initial.id);
+  assert.equal(current.metadata.version, 'v2');
+  assert.equal(current.history[0].metadata.language, 'en');
+  assert.equal(current.history[0].metadata.project_code, sender.grant.projectCode);
+  assert.equal(current.history[0].metadata.projectCode, undefined);
+  assert.equal(current.status.message.metadata.language, 'fr');
+  assert.equal(current.metadata.project_code, sender.grant.projectCode);
+  assert.equal(current.metadata.task_kind, 'readonly_consult');
+  assert.equal(current.metadata.gate_status, 'not_required');
+  assert.equal(current.metadata.gate_note, null);
+  assert.equal(current.metadata.task_code, null);
+  assert.equal(current.metadata.topic_code, null);
+  assert.doesNotMatch(JSON.stringify(current), /forged/);
+});
+
+test('older stored metadata cannot supply a gate note or override a live task association', async t => {
+  const { db, sender, target, store } = await fixture(t);
+  const initial = submitted();
+  await store(sender).save(initial);
+  const [row] = await db.select().from(schema.a2aTasks);
+  const { protocol } = row.task_payload_json;
+  const spoofed = { gate_status: 'approved', gate_note: 'forged note', gateNote: 'forged alias',
+    task_kind: 'write_delegation', projectCode: 'forged project', task_code: 'forged task', topic_code: 'forged topic' };
+  protocol.metadata = { ...spoofed, version: 'original' };
+  Object.values(protocol.headers)[0].metadata = { ...spoofed, language: 'en' };
+  protocol.statusMessage = { role: 'ROLE_USER', messageId: 'status', parts: [{ text: 'Started' }], metadata: spoofed };
+  await db.update(schema.a2aTasks).set({ task_payload_json: row.task_payload_json }).where(eq(schema.a2aTasks.id, row.id));
+  const current = await store(target).load(initial.id);
+  assert.equal(current.metadata.version, 'original');
+  assert.equal(current.history[0].metadata.language, 'en');
+  assert.equal(current.metadata.gate_status, 'not_required');
+  assert.equal(current.metadata.task_kind, 'readonly_consult');
+  assert.equal(current.metadata.project_code, sender.grant.projectCode);
+  assert.doesNotMatch(JSON.stringify(current), /forged/);
+});
+
 test('SDK saves preserve approval, participant and revocation boundaries, including concurrent gate rejection', async t => {
   const { db, sender, target, outsider, store } = await fixture(t);
   const initial = submitted(undefined, undefined, { metadata: { task_kind: 'write_delegation' } });

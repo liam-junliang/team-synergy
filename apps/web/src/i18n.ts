@@ -1,27 +1,9 @@
-import core from './locales/core.ts';
-import workspace from './locales/workspace.ts';
-import knowledge from './locales/knowledge.ts';
-import execution from './locales/execution.ts';
-import projectSwitcher from './locales/projectSwitcher.ts';
-import permissions from './locales/permissions.ts';
-import testing from './locales/testing.ts';
-import skills from './locales/skills.ts';
-import agentConnection from './locales/agentConnection.ts';
-import agentGuide from './locales/agentGuide.ts';
-import admin from './locales/admin.ts';
-import intake from './locales/intake.ts';
-import documentQuality from './locales/documentQuality.ts';
-import systemAgent from './locales/systemAgent.ts';
-import codeUnderstanding from './locales/codeUnderstanding.ts';
-import memory from './locales/memory.ts';
-import plugins from './locales/plugins.ts';
-import agentCenter from './locales/agentCenter.ts';
-import agentFleet from './locales/agentFleet.ts';
-import agentCollab from './locales/agentCollab.ts';
-
 export type Locale = 'zh-CN' | 'en-US';
 export const LOCALE_STORAGE_KEY = 'tsp:web:locale';
-export const englishMessages: Readonly<Record<string, string>> = { ...plugins, ...documentQuality, ...workspace, ...knowledge, ...execution, ...projectSwitcher, ...permissions, ...testing, ...skills, ...core, ...agentConnection, ...agentGuide, ...admin, ...intake, ...systemAgent, ...codeUnderstanding, ...memory, ...agentCenter, ...agentFleet, ...agentCollab };
+// Servers can translate either language synchronously. Browsers fetch English on first use.
+const emptyCatalog: Readonly<Record<string, string>> = {};
+export let englishMessages: Readonly<Record<string, string>> = import.meta.env?.SSR === false
+  ? emptyCatalog : (await import('./locales/english.ts')).default;
 type Parameters = Record<string, string | number>;
 let currentLocale: Locale = 'zh-CN';
 const listeners = new Set<() => void>();
@@ -48,6 +30,14 @@ export function t(message: string, parameters?: Parameters): string {
   return translate(currentLocale, message, parameters);
 }
 
+// Only the first revision can carry one of these platform-generated summaries.
+export function formatRevisionSummary({ revision, change_summary }: { revision: number; change_summary: string }): string {
+  if (revision === 1 && ['初始版本', '初始原型', '创建交接文档', '创建需求文档'].includes(change_summary)) {
+    return t(change_summary);
+  }
+  return change_summary;
+}
+
 export function getLocale(): Locale { return currentLocale; }
 export function getServerLocale(): Locale { return currentLocale; }
 export function subscribeLocale(listener: () => void): () => void {
@@ -61,30 +51,56 @@ function updateDocument(): void {
   document.title = `Team Synergy · ${t('项目协作工作台')}`;
 }
 
-export function setLocale(locale: Locale, persist = true): void {
+/** A later click or storage event takes precedence over a slow language download. */
+let localeRequest = 0;
+let loadState: 'ready' | 'loading' | 'failed' = 'ready';
+export const getLanguageLoadState = () => loadState;
+
+function notifyLocale() {
+  listeners.forEach(listener => listener());
+}
+
+export async function setLocale(locale: Locale, persist = true): Promise<void> {
   if (locale !== 'zh-CN' && locale !== 'en-US') return;
+  const request = ++localeRequest;
+  if (locale === 'en-US' && englishMessages === emptyCatalog) {
+    loadState = 'loading';
+    notifyLocale();
+    try {
+      englishMessages = (await import('./locales/english.ts')).default;
+    } catch {
+      if (request === localeRequest) {
+        loadState = 'failed';
+        updateDocument();
+        notifyLocale();
+      }
+      return;
+    }
+    if (request !== localeRequest) return;
+  }
   if (persist && typeof window !== 'undefined') {
     try { window.localStorage.setItem(LOCALE_STORAGE_KEY, locale); } catch { /* Storage may be disabled. */ }
   }
-  const changed = currentLocale !== locale;
+  const changed = currentLocale !== locale || loadState !== 'ready';
+  loadState = 'ready';
   currentLocale = locale;
   updateDocument();
-  if (changed) listeners.forEach((listener) => listener());
+  if (changed) notifyLocale();
 }
 
-/** Initialize once at the application entry point, keeping imports safe in SSR and tests. */
-export function initializeLocale(): () => void {
+/** Keep startup and subsequent language changes coherent, including in other tabs. */
+export async function initializeLocale(): Promise<() => void> {
   if (typeof window === 'undefined') return () => {};
   const languages = window.navigator.languages ?? [window.navigator.language];
   let saved: string | null = null;
   try { saved = window.localStorage.getItem(LOCALE_STORAGE_KEY); } catch { /* In-memory switching still works. */ }
-  setLocale(resolveLocale(saved, languages), false);
   const onStorage = (event: StorageEvent) => {
     if (event.key === LOCALE_STORAGE_KEY || event.key === null) {
-      setLocale(resolveLocale(event.newValue, languages), false);
+      void setLocale(resolveLocale(event.newValue, languages), false);
     }
   };
   window.addEventListener('storage', onStorage);
+  await setLocale(resolveLocale(saved, languages), false);
   return () => window.removeEventListener('storage', onStorage);
 }
 

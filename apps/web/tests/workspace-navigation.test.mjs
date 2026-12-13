@@ -1,15 +1,29 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 let navigation;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   navigation = await vite.ssrLoadModule('/src/workspaceNavigation.ts');
 });
 after(async () => { await vite?.close(); });
+
+test('the header keeps whole tabs with the current view and quick links before opening the page directory', async () => {
+  const { fitWorkspaceLinks } = await vite.ssrLoadModule('/src/WorkspaceNavLinks.tsx');
+  const links = [
+    { width: 75.5 }, { width: 52, quick: true }, { width: 43.25 }, { width: 40, quick: true }, { width: 85, current: true },
+  ];
+  const fit = width => fitWorkspaceLinks(links, width);
+  assert.deepEqual(fit(295.75), [true, true, true, true, true]);
+  assert.deepEqual(fit(295.5), [true, true, false, true, true]);
+  assert.deepEqual(fit(177), [false, true, false, true, true]);
+  assert.deepEqual(fit(90), [false, false, false, false, true]);
+  assert.deepEqual(fit(70), [false, false, false, false, true], 'a very long page name stays accessible');
+  assert.deepEqual(fitWorkspaceLinks([{ width: 0 }, { width: 80 }, { width: 75 }], 90), [false, true, false]);
+  assert.deepEqual(fit(300), [true, true, true, true, true], 'expanding the window restores hidden tabs');
+});
 
 function browserAt(href) {
   const events = new EventTarget();
@@ -52,6 +66,26 @@ function browserAt(href) {
 }
 
 function normalClick() { return { defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false }; }
+
+test('browser history restores the selected source, conversation, and project memory panel', () => {
+  const browser = browserAt('https://app.example/agent/memory?project=P&memory_view=projects&panel=sources');
+  const routes = [];
+  const stop = navigation.listenWorkspaceNavigation(route => routes.push(route), browser);
+  try {
+    browser.click({ href: '/projects/P/requirements?tab=topics&topic=B&entry=B2&from=memory' });
+    const selected = { code: 'B', entryCode: 'B2', origin: 'memory' };
+    assert.deepEqual(routes.at(-1).topicTarget, selected);
+    browser.click({ href: '/projects/P/requirements?tab=topics&topic=A&thread=THREAD-1' });
+    assert.deepEqual(routes.at(-1).topicTarget, { code: 'A', origin: { threadCode: 'THREAD-1' } });
+    browser.history.back();
+    assert.deepEqual(routes.at(-1).topicTarget, selected);
+    browser.history.back();
+    assert.equal(routes.at(-1).memorySources, true);
+    browser.history.forward();
+    assert.deepEqual(routes.at(-1).topicTarget, selected);
+    assert.equal(routes.at(-1).projectCode, 'P');
+  } finally { stop(); }
+});
 
 test('History navigation updates route subscriptions and supports Back/Forward, replace and cleanup', () => {
   const browser = browserAt('https://app.example/teams');
@@ -149,4 +183,47 @@ test('旧需求功能模块入口替换为项目入口，保留查询上下文�
   const browser = browserAt('https://app.example/projects/A/overview?tab=architecture&document=D#notes');
   assert.equal(navigation.canonicalizeWorkspaceLocation(browser), false);
   assert.equal(browser.location.hash, '#notes');
+});
+
+test('leaving an unsaved draft checks permission before logout and commits only after success', () => {
+  const original = 'https://app.example/agent/memory?memory_view=personal';
+  const browser = browserAt(original);
+  let checks = 0;
+  const stop = navigation.registerWorkspaceNavigationGuard(path => {
+    assert.equal(path, '/teams');
+    return ++checks > 1;
+  });
+  try {
+    assert.equal(navigation.prepareWorkspaceNavigation('/teams', { replace: true }, browser), null);
+    assert.equal(browser.location.href, original);
+    const finish = navigation.prepareWorkspaceNavigation('/teams', { replace: true }, browser);
+    assert.equal(typeof finish, 'function');
+    assert.equal(browser.location.href, original);
+    finish();
+    assert.equal(browser.location.pathname, '/teams');
+    assert.equal(browser.history.length, 1);
+    assert.equal(checks, 2, 'do not prompt a second time after ending the session');
+  } finally { stop(); }
+});
+
+test('Back preserves the draft route on dismissal and publishes the chosen memory source or tab only after confirmation', () => {
+  for (const previous of ['memory_view=personal&source_project=PROJECT-A', 'memory_view=overview']) {
+    const browser = browserAt('https://app.example/agent/memory?' + previous);
+    const routes = [];
+    const unlisten = navigation.listenWorkspaceNavigation(route => routes.push(route), browser);
+    const editing = '/agent/memory?memory_view=personal&source_project=PROJECT-B';
+    navigation.navigateWorkspace(editing, {}, browser);
+    let confirmed = false;
+    const stop = navigation.registerWorkspaceNavigationGuard(() => confirmed);
+    try {
+      browser.history.back();
+      assert.equal(browser.location.href, 'https://app.example' + editing);
+      assert.equal(routes.length, 2);
+      assert.equal(routes.at(-1).personalMemoryProject, 'PROJECT-B');
+      confirmed = true;
+      browser.history.back();
+      assert.equal(routes.length, 3);
+      assert.deepEqual(routes.at(-1), routes[0]);
+    } finally { stop(); unlisten(); }
+  }
 });

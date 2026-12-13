@@ -1,5 +1,6 @@
 import { lockAggregate } from './aggregate-lock.js';
-import { and, asc, desc, eq, inArray, isNull, max, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, max, notInArray, or, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { schema, type Db } from '@team-synergy/persistence';
 import { DomainError, assertAuditedChange, toAuditEvent } from '@team-synergy/domain';
 import { fail, insertAudit, now } from './task-service.js';
@@ -81,27 +82,43 @@ export function createOwnershipUseCases(db: Db) {
     return record;
   }
 
+  const sender = alias(schema.users, 'ownership_sender');
+  const recipient = alias(schema.users, 'ownership_recipient');
+  const initiator = alias(schema.users, 'ownership_initiator');
+
+  function transferRows(ctx: AccessDb) {
+    const { ownershipTransfers: transfer, teams, projects } = schema;
+    return ctx.select({
+      code: transfer.code, scope: transfer.scope,
+      scope_code: sql<string>`coalesce(${teams.code}, ${projects.code}, '')`,
+      scope_name: sql<string>`coalesce(${teams.name}, ${projects.name}, '')`,
+      target_user_code: sql<string>`coalesce(${recipient.code}, '')`,
+      from_user_code: sql<string>`coalesce(${sender.code}, '')`,
+      initiated_by_code: sql<string>`coalesce(${initiator.code}, '')`,
+      is_recovery: transfer.is_recovery, reason: transfer.reason, status: transfer.status,
+      created_at: transfer.created_at, expires_at: transfer.expires_at, completed_at: transfer.completed_at,
+    }).from(transfer)
+      .leftJoin(teams, and(eq(transfer.scope, 'team'), eq(teams.id, transfer.scope_id)))
+      .leftJoin(projects, and(eq(transfer.scope, 'project'), eq(projects.id, transfer.scope_id)))
+      .leftJoin(sender, eq(sender.id, transfer.from_principal_id))
+      .leftJoin(recipient, eq(recipient.id, transfer.to_principal_id))
+      .leftJoin(initiator, eq(initiator.id, transfer.initiated_by));
+  }
+
   async function transferDto(ctx: AccessDb, transfer: Transfer) {
-    const [scope, users] = await Promise.all([
-      scopeById(ctx, transfer.scope, transfer.scope_id),
-      ctx.select().from(schema.users).where(inArray(schema.users.id, [transfer.from_principal_id, transfer.to_principal_id, transfer.initiated_by])),
-    ]);
-    const byId = new Map(users.map(user => [user.id, user]));
-    return {
-      code: transfer.code, scope: transfer.scope, scope_code: scope?.code ?? '', scope_name: scope?.name ?? '',
-      target_user_code: byId.get(transfer.to_principal_id)?.code ?? '', from_user_code: byId.get(transfer.from_principal_id)?.code ?? '',
-      initiated_by_code: byId.get(transfer.initiated_by)?.code ?? '', is_recovery: transfer.is_recovery, reason: transfer.reason,
-      status: transfer.status, created_at: transfer.created_at, expires_at: transfer.expires_at, completed_at: transfer.completed_at,
-    };
+    const [row] = await transferRows(ctx).where(eq(schema.ownershipTransfers.id, transfer.id));
+    if (!row) throw new DomainError('ownership_transfer_not_found', '所有权转移申请不存在');
+    return row;
   }
 
   async function listTransfers(principalCode: string) {
     try {
       const actor = await findUserByCode(db, principalCode);
       assertActive(actor);
-      const rows = await db.select().from(schema.ownershipTransfers).where(or(eq(schema.ownershipTransfers.from_principal_id, actor.id), eq(schema.ownershipTransfers.to_principal_id, actor.id), eq(schema.ownershipTransfers.initiated_by, actor.id)))
-        .orderBy(desc(schema.ownershipTransfers.created_at));
-      return { ok: true as const, data: await Promise.all(rows.map(row => transferDto(db, row))) };
+      const data = await transferRows(db).where(or(eq(schema.ownershipTransfers.from_principal_id, actor.id),
+        eq(schema.ownershipTransfers.to_principal_id, actor.id)))
+        .orderBy(desc(schema.ownershipTransfers.created_at), desc(schema.ownershipTransfers.id));
+      return { ok: true as const, data };
     } catch (error) { return fail(error); }
   }
 
@@ -110,19 +127,20 @@ export function createOwnershipUseCases(db: Db) {
       const [initial, actor, target] = await Promise.all([getScope(cmd.scope, cmd.scopeCode), findUserByCode(db, cmd.actorPrincipalCode), findUserByCode(db, cmd.targetUserCode)]);
       assertActive(actor);
       assertActive(target);
-      if (initial.ownerId === null) throw new DomainError('ownership_resolution_required', '历史负责人尚未确认，请先完成所有权确认');
-      if (initial.ownerId === target.id) throw new DomainError('ownership_same_owner', '接收人已是当前负责人');
+      const { ownerId } = initial;
+      if (ownerId === null) throw new DomainError('ownership_resolution_required', '历史负责人尚未确认，请先完成所有权确认');
+      if (ownerId === target.id) throw new DomainError('ownership_same_owner', '接收人已是当前负责人');
       const reason = cmd.reason?.trim() || null;
       if (cmd.recovery && !reason) throw new DomainError('ownership_recovery_reason_required', '恢复所有权必须填写原因');
       const data = await db.transaction(async tx => {
         if (initial.scope === 'project') await lockAggregate(tx, 'project', initial.id);
-        const users = await lockUsers(tx, [actor.id, target.id, initial.ownerId!]);
+        const users = await lockUsers(tx, [actor.id, target.id, ownerId]);
         const currentActor = users.get(actor.id);
         assertActive(currentActor);
         const current = await lockScope(tx, initial);
-        if (current.ownerId !== initial.ownerId) throw new DomainError('ownership_changed', '负责人已变更，请刷新后重试');
-        if (cmd.recovery) await assertRecoveryAuthority(tx, current, currentActor, users.get(current.ownerId!));
-        else if (current.ownerId !== currentActor.id) throw new DomainError('ownership_forbidden', '只有当前负责人可以发起所有权转移');
+        if (current.ownerId !== ownerId) throw new DomainError('ownership_changed', '负责人已变更，请刷新后重试');
+        if (cmd.recovery) await assertRecoveryAuthority(tx, current, currentActor, users.get(ownerId));
+        else if (ownerId !== currentActor.id) throw new DomainError('ownership_forbidden', '只有当前负责人可以发起所有权转移');
         await assertRecipient(tx, current, users.get(target.id));
         const [pending] = await tx.select().from(schema.ownershipTransfers).where(and(eq(schema.ownershipTransfers.scope, current.scope), eq(schema.ownershipTransfers.scope_id, current.id), eq(schema.ownershipTransfers.status, 'pending'))).for('update');
         const timestamp = now();
@@ -131,9 +149,9 @@ export function createOwnershipUseCases(db: Db) {
           await tx.update(schema.ownershipTransfers).set({ status: 'cancelled', completed_at: timestamp }).where(eq(schema.ownershipTransfers.id, pending.id));
           await audit(tx, current.scope, current.id, currentActor.id, 'ownership.transfer_expired', { transfer_code: pending.code });
         }
-        const [transfer] = await tx.insert(schema.ownershipTransfers).values({ code: createPublicCode(), scope: current.scope, scope_id: current.id, from_principal_id: current.ownerId!, to_principal_id: target.id, initiated_by: currentActor.id, is_recovery: cmd.recovery ?? false, reason, status: 'pending', created_at: timestamp, expires_at: new Date(Date.parse(timestamp) + 7 * 24 * 60 * 60 * 1000).toISOString() }).returning();
+        const [transfer] = await tx.insert(schema.ownershipTransfers).values({ code: createPublicCode(), scope: current.scope, scope_id: current.id, from_principal_id: ownerId, to_principal_id: target.id, initiated_by: currentActor.id, is_recovery: cmd.recovery ?? false, reason, status: 'pending', created_at: timestamp, expires_at: new Date(Date.parse(timestamp) + 7 * 24 * 60 * 60 * 1000).toISOString() }).returning();
         if (!transfer) throw new DomainError('internal_error', '转移请求创建失败');
-        await audit(tx, current.scope, current.id, currentActor.id, cmd.recovery ? 'ownership.recovery_requested' : 'ownership.transfer_requested', { transfer_code: transfer.code, from_user_code: users.get(current.ownerId!)?.code, target_user_code: target.code, reason });
+        await audit(tx, current.scope, current.id, currentActor.id, cmd.recovery ? 'ownership.recovery_requested' : 'ownership.transfer_requested', { transfer_code: transfer.code, from_user_code: users.get(ownerId)?.code, target_user_code: target.code, reason });
         return transferDto(tx, transfer);
       });
       return { ok: true as const, data };
@@ -173,11 +191,12 @@ export function createOwnershipUseCases(db: Db) {
           if (oldOwner) await storeAdminMembership(tx, current, oldOwner);
         }
         const [updated] = await tx.update(schema.ownershipTransfers).set({ status: operation === 'accept' ? 'accepted' : 'cancelled', completed_at: now() }).where(eq(schema.ownershipTransfers.id, transfer.id)).returning();
+        if (!updated) throw new DomainError('internal_error', '转移请求更新失败');
         await audit(tx, current.scope, current.id, actor.id, operation === 'accept' ? transfer.is_recovery ? 'ownership.recovery_accepted' : 'ownership.transfer_accepted' : 'ownership.transfer_cancelled', {
           transfer_code: transfer.code, from_user_code: users.get(transfer.from_principal_id)?.code, target_user_code: users.get(transfer.to_principal_id)?.code,
           initiated_by_code: users.get(transfer.initiated_by)?.code, is_recovery: transfer.is_recovery, reason: transfer.reason,
         });
-        return transferDto(tx, updated!);
+        return transferDto(tx, updated);
       });
       return { ok: true as const, data };
     } catch (error) { return fail(error); }
@@ -224,21 +243,23 @@ export function createOwnershipUseCases(db: Db) {
   }
 
   async function closureData(ctx: AccessDb, user: User) {
-    const [ownedTeams, ownedProjects, legacyTeams, legacyProjects, tasks, runs] = await Promise.all([
-      ctx.select().from(schema.teams).where(eq(schema.teams.owner_principal_id, user.id)),
-      ctx.select().from(schema.projects).where(eq(schema.projects.owner_principal_id, user.id)),
-      ctx.select({ team: schema.teams }).from(schema.teamMembers).innerJoin(schema.teams, eq(schema.teams.id, schema.teamMembers.team_id)).where(and(eq(schema.teamMembers.principal_id, user.id), eq(schema.teamMembers.role, 'owner'), isNull(schema.teams.owner_principal_id))),
-      ctx.select({ project: schema.projects }).from(schema.members).innerJoin(schema.projects, eq(schema.projects.id, schema.members.project_id)).where(and(eq(schema.members.principal_id, user.id), eq(schema.members.role, 'owner'), isNull(schema.projects.owner_principal_id))),
-      ctx.select().from(schema.tasks).where(eq(schema.tasks.assignee_principal_id, user.id)),
-      ctx.select().from(schema.runs).where(and(eq(schema.runs.principal_id, user.id), inArray(schema.runs.status, ['active', 'preparing', 'suspended']))),
-    ]);
-    return {
-      pending_deletion: user.pending_deletion,
-      teams: [...ownedTeams.map(team => ({ code: team.code, name: team.name, ownership_pending: false })), ...legacyTeams.map(({ team }) => ({ code: team.code, name: team.name, ownership_pending: true }))],
-      projects: [...ownedProjects.map(project => ({ code: project.code, name: project.name, status: project.status, ownership_pending: false })), ...legacyProjects.map(({ project }) => ({ code: project.code, name: project.name, status: project.status, ownership_pending: true }))],
-      open_tasks: tasks.filter(task => !['closed', 'failed', 'cancelled'].includes(task.status)).map(task => ({ code: task.code, title: task.title, status: task.status })),
-      active_runs: runs.map(run => ({ code: run.code, status: run.status })),
-    };
+    // During closure these all use the same transaction connection.
+    const { teams, projects, teamMembers, members, tasks, runs } = schema;
+    const ownedTeams = await ctx.select({ code: teams.code, name: teams.name,
+      ownership_pending: sql<boolean>`${teams.owner_principal_id} is null` }).from(teams)
+      .leftJoin(teamMembers, and(eq(teamMembers.team_id, teams.id), eq(teamMembers.principal_id, user.id), eq(teamMembers.role, 'owner')))
+      .where(or(eq(teams.owner_principal_id, user.id), and(isNull(teams.owner_principal_id), isNotNull(teamMembers.principal_id))))
+      .orderBy(asc(isNull(teams.owner_principal_id)), asc(teams.id));
+    const ownedProjects = await ctx.select({ code: projects.code, name: projects.name, status: projects.status,
+      ownership_pending: sql<boolean>`${projects.owner_principal_id} is null` }).from(projects)
+      .leftJoin(members, and(eq(members.project_id, projects.id), eq(members.principal_id, user.id), eq(members.role, 'owner')))
+      .where(or(eq(projects.owner_principal_id, user.id), and(isNull(projects.owner_principal_id), isNotNull(members.principal_id))))
+      .orderBy(asc(isNull(projects.owner_principal_id)), asc(projects.id));
+    const openTasks = await ctx.select({ code: tasks.code, title: tasks.title, status: tasks.status }).from(tasks)
+      .where(and(eq(tasks.assignee_principal_id, user.id), notInArray(tasks.status, ['closed', 'failed', 'cancelled'])));
+    const activeRuns = await ctx.select({ code: runs.code, status: runs.status }).from(runs)
+      .where(and(eq(runs.principal_id, user.id), inArray(runs.status, ['active', 'preparing', 'suspended'])));
+    return { pending_deletion: user.pending_deletion, teams: ownedTeams, projects: ownedProjects, open_tasks: openTasks, active_runs: activeRuns };
   }
 
   async function closureStatus(principalCode: string) {
@@ -271,10 +292,8 @@ export function createOwnershipUseCases(db: Db) {
           if (others.every(user => user.id === current.id)) throw new DomainError('last_system_admin_protected', '请先配置其他有效平台管理员');
         }
         const timestamp = now();
-        const [devices, runs] = await Promise.all([
-          tx.select({ id: schema.devices.id }).from(schema.devices).where(eq(schema.devices.principal_id, current.id)),
-          tx.select({ id: schema.runs.id }).from(schema.runs).where(eq(schema.runs.principal_id, current.id)),
-        ]);
+        const devices = await tx.select({ id: schema.devices.id }).from(schema.devices).where(eq(schema.devices.principal_id, current.id));
+        const runs = await tx.select({ id: schema.runs.id }).from(schema.runs).where(eq(schema.runs.principal_id, current.id));
         const leaseConditions = [];
         if (devices.length) leaseConditions.push(inArray(schema.runLeases.device_id, devices.map(device => device.id)));
         if (runs.length) leaseConditions.push(inArray(schema.runLeases.run_id, runs.map(run => run.id)));

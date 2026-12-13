@@ -75,7 +75,7 @@ export function listMcpConnections(signal?: AbortSignal): Promise<McpConnection[
   return fetchEnvelope('/account/mcp-connections', { signal, cache: 'no-store' });
 }
 
-export function createMcpConnection(input: CreateMcpConnectionInput): Promise<NewMcpConnection> {
+export function createMcpConnection(input: CreateMcpConnectionInput & { agentCode?: string }): Promise<NewMcpConnection> {
   return fetchEnvelope('/account/mcp-connections', { method: 'POST', body: JSON.stringify(input), cache: 'no-store' });
 }
 

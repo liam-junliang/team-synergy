@@ -45,7 +45,7 @@ function IntakeProject({ projectCode }: { projectCode: string }) {
   }
   return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50">
     <section className="mx-auto max-w-[1440px] p-4 sm:p-6">
-      <header className="mb-5 flex flex-wrap items-end justify-between gap-3"><div><h1 className="text-2xl font-bold text-slate-950">{t('代码规格')}</h1><p className="mt-2 text-sm leading-6 text-slate-500">{t('从代码和团队资料生成可追溯规格，检查能力覆盖后审阅发布。')}</p></div>{list.data?.can_submit && !list.error && !viewerDenied && <button type="button" className="ui-button ui-button-secondary" aria-expanded={showSetup} onClick={() => setShowSetup(!showSetup)}>{t('接入已有代码')}</button>}</header>
+      <header className="mb-5 flex flex-wrap items-end justify-between gap-3"><div><h1 className="ui-page-title">{t('代码规格')}</h1><p className="ui-page-description">{t('从代码和团队资料生成可追溯规格，检查能力覆盖后审阅发布。')}</p></div>{list.data?.can_submit && !list.error && !viewerDenied && <button type="button" className="ui-button ui-button-secondary" aria-expanded={showSetup} onClick={() => setShowSetup(!showSetup)}>{t('接入已有代码')}</button>}</header>
       {!viewerDenied && actionNotice && <p role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm leading-6 text-amber-800">{actionNotice}</p>}
       {viewerDenied ? (
         <CodeSourceAccessNotice projectCode={projectCode} resource="candidates" />

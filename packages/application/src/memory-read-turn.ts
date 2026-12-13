@@ -27,7 +27,9 @@ type Identity = { principalCode: string; projectCode: string; binding: string; a
 type Options = Omit<MemoryReadTurnInputType, 'action'>;
 type Command = Identity & { input: MemoryReadTurnInputType };
 type EvidenceKind = 'preference' | 'discussed' | 'confirmed' | 'documented' | 'navigation' | 'observed' | 'deferred' | 'clue' | 'verified' | 'needs_review' | 'write_receipt';
-type Evidence = { kind: EvidenceKind; source: string; data: Record<string, unknown> };
+type Evidence =
+  | { kind: Exclude<EvidenceKind, 'deferred'>; source: string; data: Record<string, unknown> }
+  | { kind: 'deferred'; source: string; data: { reason: 'character_budget'; lookup: ReturnType<typeof lookup> } };
 type Status = Turn['status'] | 'duplicate';
 
 const eligibility: Record<Exclude<EvidenceKind, 'deferred'>, string> = {
@@ -93,7 +95,9 @@ function queryHash(action: ReadAction | WriteAction | { kind: 'finish' }): strin
   const query = normal(action.query);
   const alternates = [...new Set(action.alternates?.map(normal))].filter(wording => wording !== query).sort();
   const date = (value: string | undefined) => value === undefined ? null : Date.parse(value);
-  return fingerprint([action.scope, query, isPublicCode(action.query), alternates, date(action.dateFrom), date(action.dateTo)]);
+  // A larger step budget can reveal an item previously returned only as a locator.
+  const budget = Math.min(action.budgetChars ?? maxChars, maxChars);
+  return fingerprint([action.scope, query, isPublicCode(action.query), alternates, date(action.dateFrom), date(action.dateTo), budget]);
 }
 
 function appendGap(metadata: Turn['metadata'], gap: string) {
@@ -137,7 +141,7 @@ function collectEvidence(rows: unknown[], action: ReadAction | WriteAction, turn
     if (personal && (!allowPersonal || !('scope' in action) || action.scope !== 'personal')) continue;
     if (!personal && 'scope' in action && action.scope === 'personal') continue;
     if ((action.kind === 'source' || action.kind === 'material') && source !== action.source) continue;
-    if ((action.kind === 'source' || action.kind === 'experiences') && kind === 'clue' &&
+    if ((action.kind === 'source' || action.kind === 'experiences' || action.kind === 'wiki_graph') && kind === 'clue' &&
         (turn.goal === 'release' || turn.goal === 'format')) continue;
     found = true;
     const usage = turn.goal === 'release' ? `${eligibility[kind]} 发布状态需核对实际发布记录。` : eligibility[kind];
@@ -185,12 +189,14 @@ function proofProgress(turn: Turn, status: Status, evidence: Evidence[], allowPe
   const missing = entries.filter(([, source]) => !source).map(([need]) => need);
   const citations = Object.fromEntries(entries.filter(([, source]) => source));
   const collecting = status === 'continue' || status === 'duplicate';
-  const card = evidence.find(row => row.kind === 'navigation' && row.data.sourceKind === 'project_material');
   const available = [];
   const guidance: string[] = [];
   if (collecting && missing.includes('project_original')) {
-    available.push(card ? { kind: 'material', source: card.source } : { kind: 'search', scope: 'project' });
-    guidance.push(card ? '用 read_project_material 或来源读取工具展开目录卡的 source。' : '检索并核对当前项目原文。');
+    const card = evidence.find(row => row.kind === 'navigation' && row.data.sourceKind === 'project_material');
+    const deferred = evidence.find(row => row.kind === 'deferred' && row.data.lookup.kind === 'material');
+    const target = card ? { kind: 'material', source: card.source } : deferred?.kind === 'deferred' ? deferred.data.lookup : undefined;
+    available.push(target ?? { kind: 'search', scope: 'project' });
+    guidance.push(target ? '用 read_project_material 按 available 中的来源和分页参数核对原文。' : '检索并核对当前项目原文。');
   }
   if (collecting && missing.includes('personal_preference')) {
     if (allowPersonal) available.push({ kind: 'brief', scope: 'personal' });

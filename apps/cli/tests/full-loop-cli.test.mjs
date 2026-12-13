@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -171,12 +172,29 @@ test('CLI 全链路：feature → task → assign → claim → submit → verif
     ], envWang);
     assert.equal(JSON.parse(submit.out).ok, true, submit.out);
 
-    const verifierClaim = await ctx.runCli(['task', 'claim', taskCode, '--profile', 'verifier', '--repo', repoDir], envWang);
+    // The independent reviewer signs in with a device session, as required by the workflow endpoint.
+    const reviewer = { TSP_TOKEN: 'isolated-full-loop-reviewer', TSP_DEVICE_TOKEN: '' };
+    await ctx.db.insert(schema.devices).values({ code: testCode(405), principal_id: fixture.chen.id, device_name: 'review',
+      credential_hash: createHash('sha256').update(reviewer.TSP_TOKEN).digest('hex'), created_at: new Date().toISOString() });
+    const verifierClaim = await ctx.runCli(['task', 'claim', taskCode, '--profile', 'verifier', '--repo', repoDir], reviewer);
     const claimV = JSON.parse(verifierClaim.out);
     assert.equal(claimV.ok, true, verifierClaim.out);
     assert.equal(claimV.data.status, 'submitted');
-
-    const verify = await ctx.runCli(['task', 'verify', taskCode, '--run-code', claimV.data.run_code, '--evidence-result', 'pass', '--acceptance-refs', 'AC-1,AC-2', '--evidence-summary', '独立复核通过'], envWang);
+    assert.equal(claimV.data.verification_run, true);
+    const verifyBrief = readFileSync(claimV.data.pack, 'utf8');
+    assert.match(verifyBrief, /Profile: `verifier`/);
+    assert.match(verifyBrief, /独立验收/);
+    assert.match(verifyBrief, /git:HEAD/);
+    const inspect = verifyBrief.match(/`(tsp task workflow [^`]+)`/);
+    assert.equal(inspect?.[1], `tsp task workflow ${taskCode}`);
+    const delivery = await ctx.runCli(inspect[1].split(' ').slice(1), reviewer);
+    assert.ok(JSON.parse(delivery.out).data?.delivery?.submission_code, delivery.out);
+    assert.doesNotMatch(verifyBrief, /tsp task submit|代码改动在/);
+    const pass = verifyBrief.match(/`(tsp task verify [^`]+)`/);
+    assert.ok(pass, 'verifier brief must contain the command for a complete pass');
+    assert.equal(pass[1], `tsp task verify ${taskCode} --run-code ${claimV.data.run_code} --evidence-result pass --acceptance-refs AC-1,AC-2`);
+    // Exercise the exact command in the generated brief through HTTP.
+    const verify = await ctx.runCli(pass[1].split(' ').slice(1), reviewer);
     assert.equal(JSON.parse(verify.out).ok, true, verify.out);
 
     const builderVerify = await ctx.runCli(['task', 'verify', taskCode, '--run-code', claimed.data.run_code, '--evidence-result', 'pass', '--acceptance-refs', 'AC-1,AC-2'], envWang);

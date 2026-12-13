@@ -5,15 +5,15 @@ import { canCancelTaskExecution, canTransition, DomainError, toAuditEvent, trans
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
 import { assertNoPendingHandover, UNRESOLVED_HANDOVER_STATUSES } from './execution-guard.js';
-import { assertProjectAccess, isProjectManager } from './project-access.js';
-import { createPublicCode, findTaskByCode, findUserByCode } from './public-code.js';
+import { assertProjectAccess, isProjectManager, type AccessDb } from './project-access.js';
+import { codeCondition, createPublicCode, findUserByCode } from './public-code.js';
 import { insertAudit, parseAcceptance } from './task-service.js';
+import { authorizeTaskWrite, type TaskWriteOrigin } from './task-write-authorization.js';
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type ReadDb = Pick<Db, 'select'>;
 type Task = typeof schema.tasks.$inferSelect;
-type ExecutionRun = Pick<typeof schema.runs.$inferSelect,
-  'id' | 'code' | 'status' | 'execution_epoch' | 'started_at' | 'workspace_id'>;
+type ExecutionRun = Pick<typeof schema.runs.$inferSelect, 'id' | 'code' | 'status' | 'execution_epoch'>;
 type ExecutionHealth = 'active' | 'expired' | 'unknown' | 'none';
 const liveRunStatuses = ['active', 'preparing', 'suspended'] as const;
 
@@ -26,22 +26,28 @@ interface ExecutionResult {
   stopped_run_codes: string[];
 }
 
-async function loadTaskScope(db: Db, taskCode: string) {
-  const task = await findTaskByCode(db, taskCode);
-  if (!task) throw new DomainError('task_not_found', '任务不存在');
-  const [project] = await db.select({ id: schema.projects.id, team_id: schema.projects.team_id, status: schema.projects.status })
-    .from(schema.features).innerJoin(schema.projects, eq(schema.projects.id, schema.features.project_id))
-    .where(eq(schema.features.id, task.feature_id)).limit(1);
-  if (!project) throw new DomainError('project_not_found', '任务项目不存在');
-  return { task, project };
+async function loadTaskScope(db: AccessDb, taskCode: string, connectorProject?: string) {
+  const { tasks, features, projects } = schema;
+  const match = connectorProject === undefined ? codeCondition(tasks, taskCode) : and(
+    eq(tasks.code, taskCode), eq(projects.code, connectorProject), eq(projects.status, 'active'));
+  const [scope] = match ? await db.select({
+    task: { id: tasks.id, feature_id: tasks.feature_id, status: tasks.status, base_snapshot: tasks.base_snapshot,
+      execution_epoch: tasks.execution_epoch, assignee_principal_id: tasks.assignee_principal_id },
+    project: { id: projects.id, team_id: projects.team_id, status: projects.status },
+  }).from(tasks).innerJoin(features, eq(features.id, tasks.feature_id))
+    .innerJoin(projects, eq(projects.id, features.project_id)).where(match).limit(1) : [];
+  if (scope) return scope;
+  if (connectorProject !== undefined) throw new DomainError('connector_object_not_found', '当前连接授权的项目中没有此记录');
+  throw new DomainError('task_not_found', '任务不存在');
 }
 
 function liveRuns(db: ReadDb, taskId: bigint) {
-  const { runs } = schema;
+  const { runs, workspaces } = schema;
   return db.select({
     id: runs.id, code: runs.code, status: runs.status, execution_epoch: runs.execution_epoch,
-    started_at: runs.started_at, workspace_id: runs.workspace_id,
-  }).from(runs).where(and(eq(runs.task_id, taskId), inArray(runs.status, liveRunStatuses)))
+    started_at: runs.started_at, gitBase: workspaces.git_base, profile: runs.profile, principalId: runs.principal_id,
+  }).from(runs).leftJoin(workspaces, eq(workspaces.id, runs.workspace_id))
+    .where(and(eq(runs.task_id, taskId), inArray(runs.status, liveRunStatuses)))
     .orderBy(desc(runs.started_at), desc(runs.id));
 }
 
@@ -60,7 +66,7 @@ export function classifyWebTaskExecutionHealth(
   return run.status === 'active' ? 'active' : 'unknown';
 }
 
-async function leaseHealth(db: ReadDb, run: ExecutionRun | undefined, task: Task) {
+async function leaseHealth(db: ReadDb, run: ExecutionRun | undefined, task: Pick<Task, 'execution_epoch'>) {
   if (!run) return { health: 'none' as const, expiresAt: null };
   if (run.execution_epoch !== task.execution_epoch) return { health: 'expired' as const, expiresAt: null };
   const { runLeases } = schema;
@@ -79,82 +85,90 @@ function canCancelStartedTask(status: Task['status'], hasLiveRun: boolean): bool
   return canCancelTaskExecution(status) && (status !== 'blocked' || hasLiveRun);
 }
 
-function needsCancellationConfirmation(run: ExecutionRun, task: Task, health: ExecutionHealth): boolean {
+function needsCancellationConfirmation(run: ExecutionRun, task: Pick<Task, 'execution_epoch'>, health: ExecutionHealth): boolean {
   // assertExecutionWrite allows an active epoch-zero Run to write without a lease.
   return health !== 'expired' || (run.status === 'active' && run.execution_epoch === 0 && task.execution_epoch === 0);
 }
 
-async function runRequiringCancellationConfirmation(db: ReadDb, task: Task, runs: ExecutionRun[]) {
+async function runRequiringCancellationConfirmation(db: ReadDb, task: Pick<Task, 'execution_epoch'>, runs: ExecutionRun[]) {
   for (const run of runs) {
     if (needsCancellationConfirmation(run, task, (await leaseHealth(db, run, task)).health)) return run;
   }
 }
 
-async function observedRun(db: ReadDb, run: ExecutionRun | undefined) {
-  if (!run) return { lastHeartbeatAt: null, gitBase: null };
-  const { agentSessions, auditEvents, workspaces } = schema;
+async function lastHeartbeat(db: ReadDb, run: ExecutionRun) {
+  const { agentSessions, auditEvents } = schema;
   const sessions = db.select({ id: agentSessions.id }).from(agentSessions).where(and(
     eq(agentSessions.run_id, run.id), eq(agentSessions.execution_epoch, run.execution_epoch)));
-  const [[heartbeat], [workspace]] = await Promise.all([
-    db.select({ at: auditEvents.timestamp }).from(auditEvents).where(and(
-      eq(auditEvents.entity_type, 'agent_session'), inArray(auditEvents.entity_id, sessions),
-      eq(auditEvents.run_id, run.id), eq(auditEvents.action, 'agent_session.status'), eq(auditEvents.to_state, 'running')))
-      .orderBy(desc(auditEvents.timestamp), desc(auditEvents.id)).limit(1),
-    db.select({ gitBase: workspaces.git_base }).from(workspaces).where(eq(workspaces.id, run.workspace_id)).limit(1),
-  ]);
-  return { lastHeartbeatAt: heartbeat?.at ?? null, gitBase: workspace?.gitBase ?? null };
+  const [heartbeat] = await db.select({ at: auditEvents.timestamp }).from(auditEvents).where(and(
+    eq(auditEvents.entity_type, 'agent_session'), inArray(auditEvents.entity_id, sessions),
+    eq(auditEvents.run_id, run.id), eq(auditEvents.action, 'agent_session.status'), eq(auditEvents.to_state, 'running')))
+    .orderBy(desc(auditEvents.timestamp), desc(auditEvents.id)).limit(1);
+  return heartbeat?.at ?? null;
+}
+
+/** Both workflow views must use the same membership, live runs and handover. */
+export async function loadTaskInspection(db: AccessDb, taskCode: string, principalCode: string, connectorProject?: string) {
+  const { task, project } = await loadTaskScope(db, taskCode, connectorProject);
+  const identity = codeCondition(schema.users, principalCode);
+  const [actor] = identity ? await db.select({ id: schema.users.id }).from(schema.users).where(identity).limit(1) : [];
+  if (!actor) throw new DomainError('user_not_found', '操作账号不存在');
+  const { role } = await assertProjectAccess(db, project.id, actor.id);
+  const runs = await liveRuns(db, task.id);
+  const [pending] = await db.select({ id: schema.taskHandovers.id }).from(schema.taskHandovers).where(and(
+    eq(schema.taskHandovers.task_id, task.id),
+    inArray(schema.taskHandovers.status, [...UNRESOLVED_HANDOVER_STATUSES])))
+    .limit(1);
+  return { task, project, actor, role, runs, pending };
+}
+
+export type TaskInspection = Awaited<ReturnType<typeof loadTaskInspection>>;
+
+export async function inspectTaskWebExecution(db: ReadDb, { task, project, role, runs, pending }: TaskInspection) {
+  const active = runs.find(run => run.status === 'active');
+  const run = active ?? runs[0];
+  const lease = await leaseHealth(db, run, task);
+  const canManage = project.status === 'active' && isProjectManager(role);
+  const canRecover = canManage && !pending && isTaskWebExecutionRecoverable(task.status, run !== undefined);
+  const canRelease = canManage && !pending && task.status === 'assigned' && !run;
+  const canCancelExecution = canManage && !pending && canCancelStartedTask(task.status, run !== undefined);
+  const canCancel = canCancelExecution || (canManage && !pending && canTransition(task.status, 'cancelled'));
+  const cancellationRequiresConfirmation = canCancel && run !== undefined &&
+    (needsCancellationConfirmation(run, task, lease.health) ||
+      Boolean(await runRequiringCancellationConfirmation(db, task, runs.filter(item => item !== run))));
+  const reason = project.status !== 'active' ? 'project_archived'
+    : !canManage ? 'project_forbidden'
+      : pending ? 'task_handover_pending'
+        : !canRecover && !canRelease ? 'task_recovery_unavailable' : undefined;
+  return {
+    status: task.status,
+    base_snapshot: task.base_snapshot,
+    can_manage: canManage,
+    can_recover: canRecover,
+    recovery_requires_confirmation: canRecover && active !== undefined && lease.health !== 'expired',
+    can_release: canRelease,
+    can_cancel: canCancel,
+    can_cancel_execution: canCancelExecution,
+    cancellation_requires_confirmation: cancellationRequiresConfirmation,
+    execution_health: lease.health,
+    running_since: run?.started_at ?? null,
+    run_code: run?.code ?? null,
+    last_heartbeat_at: run ? await lastHeartbeat(db, run) : null,
+    git_base: run?.gitBase ?? null,
+    lease_expires_at: lease.expiresAt,
+    ...(reason ? { reason } : {}),
+  };
 }
 
 /** Serializes with execution writes, handover and governance on this task only. */
 export function createTaskWebExecution(db: Db) {
   async function inspect(taskCode: string, principalCode: string) {
-    const [{ task, project }, actor] = await Promise.all([loadTaskScope(db, taskCode), findUserByCode(db, principalCode)]);
-    if (!actor) throw new DomainError('user_not_found', '操作账号不存在');
-    const access = await assertProjectAccess(db, project.id, actor.id);
-    const [runs, [pending]] = await Promise.all([
-      liveRuns(db, task.id),
-      db.select({ id: schema.taskHandovers.id }).from(schema.taskHandovers).where(and(
-        eq(schema.taskHandovers.task_id, task.id),
-        inArray(schema.taskHandovers.status, [...UNRESOLVED_HANDOVER_STATUSES])))
-        .limit(1),
-    ]);
-    const active = runs.find(run => run.status === 'active');
-    const run = active ?? runs[0];
-    const [lease, observed] = await Promise.all([leaseHealth(db, run, task), observedRun(db, run)]);
-    const canManage = project.status === 'active' && isProjectManager(access.role);
-    const canRecover = canManage && !pending && isTaskWebExecutionRecoverable(task.status, run !== undefined);
-    const canRelease = canManage && !pending && task.status === 'assigned' && !run;
-    const canCancelExecution = canManage && !pending && canCancelStartedTask(task.status, run !== undefined);
-    const canCancel = canCancelExecution || (canManage && !pending && canTransition(task.status, 'cancelled'));
-    const cancellationRequiresConfirmation = canCancel && run !== undefined &&
-      (needsCancellationConfirmation(run, task, lease.health) ||
-        Boolean(await runRequiringCancellationConfirmation(db, task, runs.filter(item => item !== run))));
-    const reason = project.status !== 'active' ? 'project_archived'
-      : !canManage ? 'project_forbidden'
-        : pending ? 'task_handover_pending'
-          : !canRecover && !canRelease ? 'task_recovery_unavailable' : undefined;
-    return {
-      status: task.status,
-      base_snapshot: task.base_snapshot,
-      can_manage: canManage,
-      can_recover: canRecover,
-      recovery_requires_confirmation: canRecover && active !== undefined && lease.health !== 'expired',
-      can_release: canRelease,
-      can_cancel: canCancel,
-      can_cancel_execution: canCancelExecution,
-      cancellation_requires_confirmation: cancellationRequiresConfirmation,
-      execution_health: lease.health,
-      running_since: run?.started_at ?? null,
-      run_code: run?.code ?? null,
-      last_heartbeat_at: observed.lastHeartbeatAt,
-      git_base: observed.gitBase,
-      lease_expires_at: lease.expiresAt,
-      ...(reason ? { reason } : {}),
-    };
+    return inspectTaskWebExecution(db, await loadTaskInspection(db, taskCode, principalCode));
   }
 
   async function apply(taskCode: string, principalCode: string, command: TaskWebExecutionCommand,
-    source: 'web' | 'mcp' | 'cli' = 'web'): Promise<ExecutionResult> {
+    origin: TaskWriteOrigin = 'web'): Promise<ExecutionResult> {
+    const source = typeof origin === 'string' ? origin : origin.source;
     const reason = command.reason.trim();
     if (!reason || reason.length > 2000) throw new DomainError('validation_failed', '请填写 1 至 2000 个字符的操作原因');
     if (!Number.isSafeInteger(command.base_snapshot) || command.base_snapshot < 0) {
@@ -180,6 +194,7 @@ export function createTaskWebExecution(db: Db) {
       await assertProjectAccess(tx, project.id, actor.id, 'manage');
       const [currentTask] = await tx.select().from(schema.tasks).where(eq(schema.tasks.id, task.id)).for('update').limit(1);
       if (!currentTask || currentTask.feature_id !== task.feature_id) throw new DomainError('task_not_found', '任务不存在或所属功能已变化');
+      await authorizeTaskWrite(tx, origin, actor.id, project.id, currentTask.feature_id);
 
       const operation = 'task.web_execution.' + currentTask.code;
       if (command.idempotency_key) {

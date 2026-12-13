@@ -1,14 +1,13 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, config, agent;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   [config, agent] = await Promise.all(['platformClientConfig.ts', 'AgentWorkspace.tsx'].map(file => vite.ssrLoadModule(`/src/${file}`)));
 });
 after(async () => vite?.close());

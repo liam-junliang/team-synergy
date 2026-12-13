@@ -11,6 +11,23 @@ export type TestResultStatus = 'not_run' | 'pass' | 'fail' | 'blocked' | 'skippe
 export interface TestStep { action: string; expected: string }
 export interface TestFile { file_name: string; mime_type: string; content_base64: string; size_bytes: number; sha256: string }
 export interface TestGit { repository_code: string; path: string; ref: string; commit: string; command: string; setup: string }
+
+export function isFullTestCommit(value: string) {
+  return /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(value);
+}
+
+/** An execution-wide commit can fill missing Git pins only for a single repository. */
+export function testGitRequirements(versions: readonly (Pick<TestAssetContent, 'git'> | undefined)[]) {
+  const repositories = new Set<string>();
+  let unpinned = false;
+  for (const version of versions) {
+    if (!version?.git) continue;
+    repositories.add(version.git.repository_code);
+    if (!version.git.commit) unpinned = true;
+  }
+  return { repositories, commitRequired: unpinned && repositories.size === 1, mustPin: unpinned && repositories.size > 1 };
+}
+
 export interface TestCaseContent {
   title: string; summary: string; module_code: string | null; requirement_codes: string[];
   priority: TestPriority; method: TestMethod; suite: string; tags: string[];
@@ -44,7 +61,7 @@ export interface TestExecutionInput {
 export interface TestExecutionSummary {
   code: string; project_code: string; title: string; environment: string; tested_version: string;
   commit_sha: string; source: 'manual' | 'agent' | 'ci'; task_code: string | null;
-  notes_markdown: string; executor_user_code: string; created_at: string;
+  notes_markdown: string; executor_user_code: string; executor_display_name?: string | null; created_at: string;
   counts: Record<TestResultStatus, number>;
 }
 export interface TestExecutionResult extends Required<TestExecutionResultInput> {
@@ -56,4 +73,16 @@ export interface TestExecutionAsset {
   };
 }
 export interface TestExecutionDetail extends TestExecutionSummary { results: TestExecutionResult[]; assets: TestExecutionAsset[] }
-export interface TestResultDefectInput { defect_code?: string; feature_code?: string; title?: string; severity?: 'critical' | 'high' | 'medium' | 'low' }
+export interface DefectTestResults {
+  project_code: string; defect_code: string; has_more: boolean;
+  items: Array<{
+    execution_code: string; result_code: string; case_code: string; case_revision: number;
+    execution_title: string; tested_version: string; created_at: string;
+  }>;
+}
+export interface TestResultDefectInput {
+  defect_code?: string;
+  /** Status viewed when choosing an existing defect. Older clients may omit this check. */
+  expected_defect_status?: string;
+  feature_code?: string; title?: string; severity?: 'critical' | 'high' | 'medium' | 'low';
+}

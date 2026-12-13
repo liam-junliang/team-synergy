@@ -185,7 +185,7 @@ async function main() {
         const foreignSource=await capture('另一个隔离演练项目正在讨论工作台查询超时设为13秒，尚未确认且未实施。','discussion',foreignActor);
         report.sources.foreign=foreignSource.source;
         for(let i=0;i<2;i++) {
-          assert.equal((await invoke(arms[i].member,['project','bind',f.foreign.code])).ok,true);
+          assert.equal((await invoke(arms[i].member,['project','bind',f.foreign.code,'--replace',f.projectCode])).ok,true);
           await runTurn(arms[i],hosts[i],'switch',protocol.prompts.switch);
           await hosts[i].restartResume();
           await runTurn(arms[i],hosts[i],'afterSwitchResume',protocol.prompts.afterSwitchResume);

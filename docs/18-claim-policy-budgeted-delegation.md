@@ -1,5 +1,7 @@
 # Claim Policy：带预算的委托设计
 
+> 这份历史设计保留了当时的协议和命令示意。实际接入请从[第一次使用](../README.zh-CN.md#第一次使用)开始，按[账号与项目上下文](80-mcp-account-project-context.md)选择连接。当前命令、参数和验证步骤见[操作手册](../apps/web/public/agent/guide.zh-CN.md)。
+
 - 状态：Adopted（已采纳；进入 docs/07 P2 条目）
 - 日期：2026-08-13
 - 关联：[团队 Vibe Coding 的上下文同步与 Agent 执行模式](12-team-vibe-coding-context-sync.md)、[CLI、MCP、Agent Client Protocol 与身份识别](06-cli-mcp-integration.md)

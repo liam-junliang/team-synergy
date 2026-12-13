@@ -1,31 +1,32 @@
 import { useProjectAccess } from './useProjectAccess';
 import { t, getLocale, systemFolderName } from './i18n.ts';
 import { useLocale } from './useLocale';
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { useDeferredValue, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode, type Ref } from 'react';
+import { userFacingError } from './apiError';
+import { WorkbenchError } from './WorkspaceFeedback';
+import { skipToken, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
-  createHandoffDocument,
   createHandoffFolder,
   getHandoffDocument,
   listHandoffLibrary,
-  reviseHandoffDocument,
   updateHandoffFolder,
   type HandoffDocumentDetail,
   type HandoffDocumentRevision,
-  type HandoffDocumentInput,
-  type HandoffDocumentKind,
   type HandoffDocumentSummary,
   type HandoffFolder,
   type ArchitectureDocumentDetail,
   type TestAssetDetail,
 } from './api';
 import { useProjectDisplayNames } from './ProjectDisplayNames';
-import { MarkdownDocument } from './MarkdownDocument';
+import { focusMarkdownBlock, MarkdownDocument, nearestMarkdownBlock } from './MarkdownDocument';
 import { ArchitectureDocumentEditor, ArchitectureDocumentReader } from './ArchitectureWorkbench';
 import { TestAssetEditor, TestAssetReader } from './TestAssets';
-import { DocumentVersionHistory as ProjectDocumentHistory, formatDocumentDate as formatDate } from './DocumentVersionHistory';
+import { DocumentVersionContent, DocumentVersionHistory as ProjectDocumentHistory, formatDocumentDate as formatDate } from './DocumentVersionHistory';
 import { DocumentReaderHeader } from './DocumentReaderHeader';
-import { DialogLayer } from './DialogLayer';
+import { WorkspaceFormDialog } from './WorkspaceDialog';
+import { ProjectSyncBoundary, projectReadErrors } from './taskRefresh';
+import { canonicalDocumentKind, HandoffDocumentEditor, kindMeta } from './HandoffDocumentEditor';
+export { canonicalDocumentKind, handoffRevisionInput } from './HandoffDocumentEditor';
 import { DocumentQualityPanel } from './DocumentQualityPanel';
 import { ProjectMemoryPanel } from './ProjectMemoryPanel';
 import { isDocumentLibraryTestAsset } from '../../../packages/contracts/src/testing';
@@ -50,23 +51,24 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
   const { projectName, memberName } = useProjectDisplayNames();
   const queryClient = useQueryClient();
   const activeProjectCode = projectCode ?? projectId ?? '';
-  const { canWrite } = useProjectAccess(activeProjectCode);
+  const { project, canWrite, keepWriteDraft } = useProjectAccess(activeProjectCode);
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
   const [selectedDocumentCode, setSelectedDocumentCode] = useState<string | null>(documentCode ?? null);
   const [selectedFolderCode, setSelectedFolderCode] = useState<string | null>(folderCode ?? null);
   const [collapsedFolderCodes, setCollapsedFolderCodes] = useState<Set<string>>(() => new Set());
-  const [viewRevision, setViewRevision] = useState<number | null>(null);
+  const [selectedVersion, setSelectedVersion] = useState<{ code: string; revision: number } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [mobileDirectoryOpen, setMobileDirectoryOpen] = useState(false);
-  const [dialog, setDialog] = useState<'folder' | 'document' | null>(createDocument ? 'document' : null);
-  const [editingFolder, setEditingFolder] = useState<HandoffFolder | null>(null);
-  const [editingDocument, setEditingDocument] = useState<HandoffDocumentDetail | null>(null);
-  const [folderName, setFolderName] = useState('');
-  const [folderParent, setFolderParent] = useState<string | null>(null);
-  const [documentDraft, setDocumentDraft] = useState<HandoffDocumentInput>({
-    folder_code: folderCode ?? null, kind: 'doc', title: '', summary: '', content: '',
-  });
+  const [dialog, setDialog] = useState<LibraryDialog | null>(() =>
+    createDocument ? { kind: 'document', folder: folderCode ?? null } : null);
+  const [destination, setDestination] = useState<string>();
+  // Navigate once the closed editor has released its unsaved-change guard.
+  useEffect(() => {
+    if (!destination) return;
+    setDestination(undefined);
+    navigateWorkspace(destination, { replace: true });
+  }, [destination]);
   const documentPaneRef = useRef<HTMLElement>(null);
   const pageRef = useRef<HTMLElement>(null);
   const mobileDirectoryToggle = useRef<HTMLButtonElement>(null);
@@ -79,19 +81,28 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
     placeholderData: previous => previous?.project_code === activeProjectCode ? previous : undefined,
     enabled: Boolean(activeProjectCode),
   });
-  const library = useMemo(() => libraryQuery.data ? { ...libraryQuery.data, can_create: canWrite && libraryQuery.data.can_create, folders: libraryQuery.data.folders.map(folder => ({ ...folder, can_edit: canWrite && folder.can_edit })) } : undefined, [libraryQuery.data, canWrite]);
-  const activeFolders = useMemo(() => library?.folders.filter((folder) => folder.status === 'active') ?? [], [library]);
-  const folderParents = useMemo(() => handoffFolderParents(activeFolders, editingFolder), [activeFolders, editingFolder]);
-  const documentFolders = useMemo(() => activeFolders.filter((folder) => (
-    folder.system_role !== 'root' && !isSourceDocumentFolder(activeFolders, folder.folder_code)
-  )), [activeFolders]);
-  const activeDocuments = useMemo(() => library?.documents.filter((document) => document.status === 'active') ?? [], [library]);
+  const { failed, retry } = projectReadErrors([libraryQuery]);
+  const source = !failed && libraryQuery.data?.project_code === activeProjectCode ? libraryQuery.data : undefined;
+  const library = useMemo(() => source ? {
+    ...source, can_create: canWrite && source.can_create,
+    folders: source.folders.map(folder => ({ ...folder, can_edit: canWrite && folder.can_edit })),
+  } : undefined, [source, canWrite]);
+  const activeFolders = useMemo(() => library?.folders.filter(folder => folder.status === 'active') ?? [], [library]);
+  const index = useMemo(() => folderIndex(activeFolders), [activeFolders]);
+  const documentFolders = useMemo(() => activeFolders.filter(folder =>
+    folder.system_role !== 'root' && !index.source(folder.folder_code)), [activeFolders, index]);
+  const activeDocuments = useMemo(() => library?.documents.filter(document => document.status === 'active') ?? [], [library]);
+  const byFolder = useMemo(() => groupByParent(activeDocuments, document => document.folder_code), [activeDocuments]);
   const folderDocuments = useMemo(() => handoffFolderDocuments(activeDocuments, activeFolders, selectedFolderCode), [activeDocuments, activeFolders, selectedFolderCode]);
-  const selectedFolder = activeFolders.find((folder) => folder.folder_code === selectedFolderCode);
+  const selectedFolder = selectedFolderCode ? index.byCode.get(selectedFolderCode) : undefined;
   const missingFolder = Boolean(selectedFolderCode && !selectedFolder);
-  const selectedSystemRole = handoffSystemFolderRole(activeFolders, selectedFolderCode);
-  const sourceFolderSelected = isSourceDocumentFolder(activeFolders, selectedFolderCode);
+  const selectedSystemRole = index.role(selectedFolderCode);
+  const sourceFolderSelected = index.source(selectedFolderCode);
   const effectiveDocumentCode = selectedDocumentCode ?? folderDocuments[0]?.document_code ?? null;
+  const viewRevision = selectedVersion && selectedVersion.code === effectiveDocumentCode ? selectedVersion.revision : null;
+  function setViewRevision(revision: number | null) {
+    setSelectedVersion(revision !== null && effectiveDocumentCode ? { code: effectiveDocumentCode, revision } : null);
+  }
 
   useEffect(() => {
     if (!library || (documentCode && selectedDocumentCode === documentCode)) return;
@@ -101,11 +112,16 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
 
   const documentQuery = useQuery({
     queryKey: ['handoff-document', effectiveDocumentCode],
-    queryFn: () => getHandoffDocument(effectiveDocumentCode!),
-    enabled: Boolean(effectiveDocumentCode),
+    queryFn: effectiveDocumentCode ? () => getHandoffDocument(effectiveDocumentCode, 'metadata') : skipToken,
+    refetchOnWindowFocus: effectiveDocumentCode ? 'always' : false,
   });
-  const documentProjectMismatch = Boolean(documentQuery.data && documentQuery.data.project_code !== activeProjectCode);
-  const document = documentProjectMismatch || !documentQuery.data ? undefined : { ...documentQuery.data, can_edit: canWrite && documentQuery.data.can_edit, source_can_edit: canWrite && documentQuery.data.source_can_edit };
+  const documentRead = projectReadErrors([documentQuery]);
+  const documentProjectMismatch = Boolean(documentQuery.data && (documentQuery.data.project_code !== activeProjectCode ||
+    documentQuery.data.document_code !== effectiveDocumentCode));
+  const document = documentRead.failed || documentProjectMismatch || !documentQuery.data ? undefined : {
+    ...documentQuery.data, can_edit: canWrite && documentQuery.data.can_edit,
+    source_can_edit: keepWriteDraft && documentQuery.data.source_can_edit,
+  };
   const documentFolder = activeFolders.find(folder => folder.folder_code === document?.folder_code);
   const evidencePath = testingEvidencePath(document);
 
@@ -124,7 +140,7 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
   }, [activeProjectCode, libraryQuery.isLoading, libraryQuery.isError]);
 
   useEffect(() => {
-    setViewRevision(null);
+    setSelectedVersion(null);
     setHistoryOpen(false);
     const page = pageRef.current, pane = documentPaneRef.current;
     if (page && pane && page.scrollTop) {
@@ -136,12 +152,11 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
   useEffect(() => {
     const selectedDocument = activeDocuments.find((item) => item.document_code === effectiveDocumentCode);
     if (!selectedDocument?.folder_code) return;
-    const folderByCode = new Map(activeFolders.map((folder) => [folder.folder_code, folder]));
     const pathCodes = new Set<string>();
     let folderCode: string | null = selectedDocument.folder_code;
     while (folderCode && !pathCodes.has(folderCode)) {
       pathCodes.add(folderCode);
-      folderCode = folderByCode.get(folderCode)?.parent_folder_code ?? null;
+      folderCode = index.byCode.get(folderCode)?.parent_folder_code ?? null;
     }
     setCollapsedFolderCodes((current) => {
       if (![...pathCodes].some((code) => current.has(code))) return current;
@@ -149,95 +164,42 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
       pathCodes.forEach((code) => next.delete(code));
       return next;
     });
-  }, [activeDocuments, activeFolders, effectiveDocumentCode]);
+  }, [activeDocuments, effectiveDocumentCode, index]);
 
-  const folderMutation = useMutation({
-    mutationFn: () => editingFolder
-      ? updateHandoffFolder(editingFolder.folder_code, { name: folderName.trim(), parent_folder_code: folderParent })
-      : createHandoffFolder(activeProjectCode, { name: folderName.trim(), parent_folder_code: folderParent }),
-    onSuccess: async (folder) => {
-      setSelectedFolderCode(folder.folder_code);
-      setSelectedDocumentCode(null);
-      setDialog(null);
-      await invalidateProjectDocumentQueries(queryClient, activeProjectCode);
-    },
-  });
-
-  const documentMutation = useMutation({
-    mutationFn: () => editingDocument
-      ? reviseHandoffDocument(editingDocument.document_code, handoffRevisionInput(editingDocument, documentDraft))
-      : createHandoffDocument(activeProjectCode, documentDraft),
-    onSuccess: async (saved) => {
-      setSelectedDocumentCode(saved.document_code);
-      setSelectedFolderCode(saved.folder_code);
-      setDialog(null);
-      const route = readWorkspaceRoute(window.location);
-      if (createDocument && route.view === 'documents' && route.projectCode === activeProjectCode && route.folderCode === folderCode && route.createDocument) {
-        navigateWorkspace(projectDocumentWorkspacePath(activeProjectCode, saved.document_code), { replace: true });
-      }
-      await invalidateProjectDocumentQueries(queryClient, activeProjectCode, saved.document_code);
-    },
-  });
-
-  function closeDocumentDialog() {
-    setDialog(null);
-    if (createDocument && folderCode) navigateWorkspace(projectFolderWorkspacePath(activeProjectCode, folderCode), { replace: true });
-  }
+  const keepDialog = keepWriteDraft && source && dialog && (dialog.kind === 'folder'
+    ? (dialog.current ? source.folders.some(folder => folder.folder_code === dialog.current?.folder_code
+        && folder.status === 'active' && folder.can_edit && !folder.system_role) : source.can_create)
+    : (dialog.code
+        ? document?.document_code === dialog.code && documentQuery.data?.can_edit && !isSourceDocument(document)
+        : source.can_create && !sourceFolderSelected && !missingFolder && selectedSystemRole !== 'root'));
+  useEffect(() => {
+    if (dialog && !keepDialog && !libraryQuery.isLoading && !project.isLoading) setDialog(null);
+  }, [dialog, keepDialog, libraryQuery.isLoading, project.isLoading]);
 
   function openFolderDialog(folder?: HandoffFolder, parentCode: string | null = selectedFolderCode) {
-    if (folder?.system_role || (!folder && !canCreateHandoffSubfolder(activeFolders, parentCode))) return;
-    setEditingFolder(folder ?? null);
-    setFolderName(folder?.name ?? '');
-    setFolderParent(folder ? folder.parent_folder_code : parentCode);
-    folderMutation.reset();
-    setDialog('folder');
+    if (folder?.system_role || (!folder && !index.canCreate(parentCode))) return;
+    setDialog({ kind: 'folder', current: folder ?? null, parent: folder ? folder.parent_folder_code : parentCode });
   }
 
   function openDocumentDialog(current?: HandoffDocumentDetail) {
-    if (!current && selectedSystemRole === 'root') return;
-    if (isSourceDocument(current) || isSourceDocumentFolder(activeFolders, current?.folder_code ?? selectedFolderCode)) return;
-    setEditingDocument(current ?? null);
-    setDocumentDraft(current ? {
-      folder_code: current.folder_code,
-      kind: canonicalDocumentKind(current.kind),
-      title: current.title,
-      summary: current.summary,
-      content: current.content,
-      change_summary: '',
-      status: current.status,
-    } : {
-      folder_code: selectedFolderCode,
-      kind: 'doc',
-      title: '',
-      summary: '',
-      content: '',
-    });
-    documentMutation.reset();
-    setDialog('document');
+    if ((!current && selectedSystemRole === 'root') || isSourceDocument(current) || index.source(current?.folder_code ?? selectedFolderCode)) return;
+    setDialog({ kind: 'document', code: current?.document_code, folder: selectedFolderCode });
   }
 
-  function submitFolder(event: FormEvent) {
-    event.preventDefault();
-    if (editingFolder ? !editingFolder.can_edit || Boolean(editingFolder.system_role) : !library?.can_create) return;
-    if (folderParent && !folderParents.some((folder) => folder.folder_code === folderParent)) return;
-    folderMutation.mutate();
+  function documentSaved(saved: HandoffDocumentSummary) {
+    setSelectedDocumentCode(saved.document_code);
+    setSelectedFolderCode(saved.folder_code);
+    setDialog(null);
+    const route = readWorkspaceRoute(window.location);
+    if (createDocument && route.view === 'documents' && route.projectCode === activeProjectCode && route.folderCode === folderCode && route.createDocument) {
+      setDestination(projectDocumentWorkspacePath(activeProjectCode, saved.document_code));
+    }
+    void invalidateProjectDocumentQueries(queryClient, activeProjectCode, saved.document_code);
   }
 
-  function submitDocument(event: FormEvent) {
-    event.preventDefault();
-    if (editingDocument ? !editingDocument.can_edit || isSourceDocument(editingDocument) : !library?.can_create) return;
-    if (documentDraft.folder_code && !documentFolders.some((folder) => folder.folder_code === documentDraft.folder_code)) return;
-    documentMutation.mutate();
-  }
-
-  function loadMarkdownFile(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    void file.text().then((content) => setDocumentDraft((current) => ({
-      ...current,
-      content,
-      title: current.title || file.name.replace(/\.(md|markdown|txt)$/i, ''),
-    })));
+  function closeDocumentDialog() {
+    setDialog(null);
+    if (createDocument && folderCode) setDestination(projectFolderWorkspacePath(activeProjectCode, folderCode));
   }
 
   function toggleFolder(folderCode: string) {
@@ -268,7 +230,7 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
   }
 
   function renderDocuments(folderCode: string | null, depth: number) {
-    return activeDocuments.filter((item) => item.folder_code === folderCode).map((item) => (
+    return (byFolder.get(folderCode) ?? []).map((item) => (
       <button
         key={item.document_code}
         type="button"
@@ -286,7 +248,7 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
   }
 
   function renderFolders(parentCode: string | null, depth = 0): ReactNode[] {
-    return activeFolders.filter((folder) => folder.parent_folder_code === parentCode).flatMap((folder) => {
+    return (index.children.get(parentCode) ?? []).flatMap((folder) => {
       const expanded = Boolean(deferredQuery.trim()) || !collapsedFolderCodes.has(folder.folder_code);
       return [<div key={`folder-${folder.folder_code}`}>
         <div
@@ -307,7 +269,7 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
             <DocumentTreeIcon /><span className="min-w-0 wrap-anywhere leading-5">{systemFolderName(folder)}</span>
           </button>
           {folder.system_role && <span className="ui-meta shrink-0" title={t("系统固定目录，不可改名、移动、删除或新建子文件夹")}>{t("系统")}</span>}
-          {library?.can_create && canCreateHandoffSubfolder(activeFolders, folder.folder_code) && <button type="button" aria-label={t("在{0}下新建文件夹", { "0": systemFolderName(folder) })} title={t("新建子文件夹")} onClick={() => openFolderDialog(undefined, folder.folder_code)} className="rounded px-1 text-xs text-slate-500 hover:bg-white hover:text-cyan-700">＋</button>}
+          {library?.can_create && index.canCreate(folder.folder_code) && <button type="button" aria-label={t("在{0}下新建文件夹", { "0": systemFolderName(folder) })} title={t("新建子文件夹")} onClick={() => openFolderDialog(undefined, folder.folder_code)} className="rounded px-1 text-xs text-slate-500 hover:bg-white hover:text-cyan-700">＋</button>}
           {folder.can_edit && !folder.system_role && <button type="button" title={t("编辑文件夹")} onClick={() => openFolderDialog(folder)} className="invisible rounded px-1 text-xs text-slate-400 hover:bg-white hover:text-cyan-700 group-hover:visible">•••</button>}
         </div>
         {expanded && renderDocuments(folder.folder_code, depth + 1)}
@@ -318,18 +280,19 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
 
   if (!activeProjectCode) return <main className="grid flex-1 place-items-center text-sm text-slate-500">{t('选择项目')}</main>;
   if (libraryQuery.isLoading) return <div className="grid flex-1 place-items-center text-sm text-slate-500">{t("正在加载项目文档库…")}</div>;
-  if (libraryQuery.error) return <div className="m-6 rounded-xl border border-red-200 bg-red-50 p-5 text-sm text-red-700">{t("项目文档库加载失败：{0}", { "0": libraryQuery.error.message })}</div>;
+  if (failed && libraryQuery.error) return <WorkbenchError error={libraryQuery.error} retry={failed.refetch} />;
 
   return (
+    <ProjectSyncBoundary retry={documentRead.failed ? retry : projectReadErrors([libraryQuery, documentQuery]).retry}>
     <main ref={pageRef} tabIndex={0} aria-label={t('文档库')} className="project-document-library min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50 focus-visible:outline-cyan-600">
       <section className="mx-auto max-w-[1640px] p-3 sm:p-4">
         <header className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-3">
-            <h1 className="wrap-anywhere text-xl font-bold text-slate-950">{t("{0} · 文档", { "0": projectName || t('项目') })}</h1>
+            <h1 className="ui-page-title">{t("{0} · 文档", { "0": projectName || t('项目') })}</h1>
             <span className="text-xs text-slate-500">{t("{0} 文件夹 · {1} 文档", { "0": activeFolders.length, "1": activeDocuments.length })}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {library?.can_create && <button type="button" disabled={missingFolder || !canCreateHandoffSubfolder(activeFolders, selectedFolderCode)} onClick={() => openFolderDialog()} className="ui-button ui-button-secondary">{t("新建文件夹")}</button>}
+            {library?.can_create && <button type="button" disabled={missingFolder || !index.canCreate(selectedFolderCode)} onClick={() => openFolderDialog()} className="ui-button ui-button-secondary">{t("新建文件夹")}</button>}
             {library?.can_create && <button type="button" disabled={missingFolder || sourceFolderSelected || selectedSystemRole === 'root'} onClick={() => openDocumentDialog()} className="ui-button ui-button-primary">{t("新建文档")}</button>}
           </div>
         </header>
@@ -365,53 +328,50 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
           </aside>
 
           <section ref={documentPaneRef} tabIndex={-1} aria-label={t('文档正文')} className={`${mobileDirectoryOpen ? 'hidden lg:block' : ''} project-library-reader min-w-0 rounded-xl border border-slate-200 bg-white focus:outline-none`}>
-            {documentQuery.isLoading ? <div className="grid h-full place-items-center text-sm text-slate-400">{t("正在读取文档…")}</div> : documentProjectMismatch || documentQuery.error ? <div role="alert" className="m-5 rounded-xl bg-rose-50 p-4 text-sm text-rose-700">{documentProjectMismatch ? t("该文档不属于当前项目，请从文档库重新选择。") : t("读取文档失败：{0}", { "0": documentQuery.error?.message ?? '' })}</div> : document ? (() => {
+            {documentQuery.isLoading ? <div className="grid h-full place-items-center text-sm text-slate-400">{t("正在读取文档…")}</div>
+              : documentRead.failed ? <WorkbenchError error={documentRead.failed.error} retry={documentRead.failed.refetch} />
+              : documentProjectMismatch ? <WorkbenchError error={t("该文档不属于当前项目，请从文档库重新选择。")} /> : document ? (() => {
               if (document.source_kind === 'architecture') return <ProjectArchitectureDocument key={document.document_code} document={document} />;
               if (evidencePath) return <p role="status" className="m-5 text-sm text-slate-600"><a href={evidencePath} className="text-cyan-700 underline">{t('前往原始测试资料')}</a></p>;
               if (document.source_kind === 'testing') return <ProjectTestingDocument key={document.document_code} document={document} />;
-              const historical = viewRevision === null ? null : document.revisions.find((revision) => revision.revision === viewRevision) ?? null;
-              const shownContent = historical?.content ?? document.content;
-              return <article>
-                <ProjectDocumentHeader document={document} historical={historical} folderLabel={documentFolder ? systemFolderName(documentFolder) : undefined} historyOpen={historyOpen} historyToggleRef={historyToggleRef}
-                  authorName={memberName(historical?.created_by_user_code ?? document.updated_by_user_code ?? '')}
-                  onToggleHistory={() => setHistoryOpen(open => !open)} onReturnCurrent={() => setViewRevision(null)} onEdit={() => openDocumentDialog(document)}
-                  notice={<DocumentQualityPanel key={`${document.document_code}:${historical?.revision ?? document.current_revision}`} projectCode={document.project_code} documentCode={document.document_code} revision={historical?.revision ?? document.current_revision} onLocate={line => locateDocumentQualityLine(documentPaneRef.current, line)} />} />
-                <div className="mx-auto max-w-[920px] px-4 py-3 sm:px-6 sm:py-4 lg:px-8">{!historical && systemAgentDocumentEligible(document) ? <SystemAgentAnnotation key={`${document.document_code}:${document.current_revision}`} target={{ project_code: document.project_code, document_code: document.document_code, title: document.title, base_revision: document.current_revision }} content={shownContent}><MarkdownDocument content={shownContent} outline={document.outline} /></SystemAgentAnnotation> : <MarkdownDocument content={shownContent} outline={historical ? undefined : document.outline} />}</div>
-              </article>;
+              const renderVersion = (historical: (HandoffDocumentRevision & { content: string }) | null) => {
+                const shownContent = historical ? historical.content : document.content;
+                return <article>
+                  <ProjectDocumentHeader document={document} historical={historical} folderLabel={documentFolder ? systemFolderName(documentFolder) : undefined} historyOpen={historyOpen} historyToggleRef={historyToggleRef}
+                    authorName={memberName(historical?.created_by_user_code ?? document.updated_by_user_code ?? '')}
+                    onToggleHistory={() => setHistoryOpen(open => !open)} onReturnCurrent={() => setViewRevision(null)} onEdit={() => openDocumentDialog(document)}
+                    notice={<DocumentQualityPanel key={`${document.document_code}:${historical?.revision ?? document.current_revision}`} projectCode={document.project_code} documentCode={document.document_code} revision={historical?.revision ?? document.current_revision} onLocate={line => locateDocumentQualityLine(documentPaneRef.current, line)} />} />
+                  <div className="mx-auto max-w-[920px] px-4 py-3 sm:px-6 sm:py-4 lg:px-8">{!historical && systemAgentDocumentEligible(document) ? <SystemAgentAnnotation key={`${document.document_code}:${document.current_revision}`} target={{ project_code: document.project_code, document_code: document.document_code, title: document.title, base_revision: document.current_revision }} content={shownContent}><MarkdownDocument content={shownContent} outline={document.outline} /></SystemAgentAnnotation> : <MarkdownDocument content={shownContent} outline={historical ? undefined : document.outline} />}</div>
+                </article>;
+              };
+              return viewRevision === null ? renderVersion(null) : <DocumentVersionContent kind="library" document={document}
+                revision={viewRevision} onReturn={() => setViewRevision(null)}>{renderVersion}</DocumentVersionContent>;
             })() : <div className="grid h-full place-items-center px-8 text-center"><div><div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-cyan-50 text-2xl text-cyan-700">{t("文")}</div><h2 className="mt-4 text-lg font-bold text-slate-900">{t("选择一份项目文档")}</h2><p className="mt-2 text-sm text-slate-500">{t("从左侧目录查阅，或新建接口、部署、数据等项目资料。")}</p></div></div>}
           </section>
 
-          {historyOpen && document && !['architecture', 'testing'].includes(document.source_kind ?? '') && <ProjectDocumentHistory document={document} viewRevision={viewRevision} onSelect={setViewRevision}
-            onClose={() => { setHistoryOpen(false); historyToggleRef.current?.focus(); }} />}
+          {historyOpen && document && !['architecture', 'testing'].includes(document.source_kind ?? '') &&
+            <ProjectDocumentHistory document={document} viewRevision={viewRevision} onSelect={setViewRevision}
+              onClose={reason => {
+                setHistoryOpen(false);
+                if (reason === 'selection') documentPaneRef.current?.focus({ preventScroll: true });
+                else historyToggleRef.current?.focus();
+              }} />}
         </div>
       </section>
 
-      {canWrite && dialog === 'folder' && <Dialog title={editingFolder ? t("编辑文件夹") : t("新建文件夹")} pending={folderMutation.isPending} onClose={() => setDialog(null)}>
-        <form onSubmit={submitFolder} className="space-y-4">
-          <label className="ui-field-label block">{t("文件夹名称")}<input autoFocus required value={folderName} onChange={(event) => setFolderName(event.target.value)} className="form-control mt-1.5" /></label>
-          <label className="ui-field-label block">{t("上级文件夹")}<select value={folderParent ?? ''} onChange={(event) => setFolderParent(event.target.value || null)} className="form-control mt-1.5"><option value="">{t("文档库根目录")}</option>{folderParents.filter((folder) => folder.folder_code !== editingFolder?.folder_code).map((folder) => <option key={folder.folder_code} value={folder.folder_code}>{systemFolderName(folder)}</option>)}</select></label>
-          {folderMutation.error && <p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{folderMutation.error.message}</p>}
-          <DialogActions pending={folderMutation.isPending} disabled={!folderName.trim()} onCancel={() => setDialog(null)} label={editingFolder ? t("保存修改") : t("创建文件夹")} />
-        </form>
-      </Dialog>}
-
-      {canWrite && dialog === 'document' && !missingFolder && !sourceFolderSelected && !isSourceDocument(editingDocument) && (editingDocument?.can_edit || library?.can_create) && <Dialog title={editingDocument ? t("编辑项目文档") : t("新建项目文档")} wide pending={documentMutation.isPending} onClose={closeDocumentDialog}>
-        <form onSubmit={submitDocument} className="space-y-4">
-          <div className="grid grid-cols-2 gap-4">
-            <label className="ui-field-label block">{t("文档类型")}<select value={documentDraft.kind} onChange={(event) => setDocumentDraft((current) => ({ ...current, kind: event.target.value as HandoffDocumentKind }))} className="form-control mt-1.5">{Object.entries(kindMeta).map(([kind, meta]) => <option key={kind} value={kind}>{t(meta.label)}</option>)}</select></label>
-            <label className="ui-field-label block">{t("所属文件夹")}<select value={documentDraft.folder_code ?? ''} onChange={(event) => setDocumentDraft((current) => ({ ...current, folder_code: event.target.value || null }))} className="form-control mt-1.5"><option value="">{t("文档库根目录")}</option>{documentFolders.map((folder) => <option key={folder.folder_code} value={folder.folder_code}>{systemFolderName(folder)}</option>)}</select></label>
-          </div>
-          {documentDraft.kind === 'diagram' && <p className="ui-help">{t("使用 Markdown 的 Mermaid 代码块编写图表；需要 draw.io 或独立图源版本时，在项目的架构设计中创建。")}</p>}
-          <label className="ui-field-label block">{t("标题")}<input autoFocus required value={documentDraft.title} onChange={(event) => setDocumentDraft((current) => ({ ...current, title: event.target.value }))} className="form-control mt-1.5" /></label>
-          <label className="ui-field-label block">{t("摘要")}<input value={documentDraft.summary ?? ''} onChange={(event) => setDocumentDraft((current) => ({ ...current, summary: event.target.value }))} placeholder={t("说明这份文档解决什么协作问题，帮助 Agent 快速判断是否需要读取")} className="form-control mt-1.5" /></label>
-          <div className="flex items-center justify-between"><span className="ui-field-label">{t("Markdown 正文")}</span><label className="cursor-pointer text-xs font-bold text-cyan-700 hover:text-cyan-900">{t("导入本地文件")}<input type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" onChange={loadMarkdownFile} className="sr-only" /></label></div>
-          <textarea required value={documentDraft.content} onChange={(event) => setDocumentDraft((current) => ({ ...current, content: event.target.value }))} rows={18} placeholder={documentDraft.kind === 'api' ? t(apiDocumentTemplate) : t("# 文档标题\n\n## 目标\n\n## 约定\n\n## 注意事项")} className="form-control resize-y font-mono leading-6" />
-          {editingDocument && <label className="ui-field-label block">{t("本次修订说明")}<input required value={documentDraft.change_summary ?? ''} onChange={(event) => setDocumentDraft((current) => ({ ...current, change_summary: event.target.value }))} placeholder={t("例如：补充鉴权错误码与重试约定")} className="form-control mt-1.5" /></label>}
-          {documentMutation.error && <p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{documentMutation.error.message}</p>}
-          <DialogActions pending={documentMutation.isPending} disabled={!documentDraft.title.trim() || !documentDraft.content.trim() || Boolean(editingDocument && !documentDraft.change_summary?.trim())} onCancel={closeDocumentDialog} label={editingDocument ? t("保存新 Revision") : t("创建文档")} />
-        </form>
-      </Dialog>}
+      {keepDialog && dialog?.kind === 'folder' && <FolderForm projectCode={activeProjectCode}
+        current={dialog.current} folders={activeFolders} parent={dialog.parent} onClose={() => setDialog(null)}
+        onSaved={folder => {
+          setSelectedFolderCode(folder.folder_code);
+          setSelectedDocumentCode(null);
+          setDialog(null);
+          void invalidateProjectDocumentQueries(queryClient, activeProjectCode);
+        }} />}
+      {keepDialog && dialog?.kind === 'document' && <HandoffDocumentEditor projectCode={activeProjectCode}
+        documentCode={dialog.code} folderCode={dialog.folder} folders={documentFolders}
+        onClose={closeDocumentDialog} onSaved={documentSaved} />}
     </main>
+    </ProjectSyncBoundary>
   );
 }
 
@@ -419,22 +379,28 @@ export function ProjectArchitectureDocument({ document }: { document: HandoffDoc
   useLocale();
   const [editing, setEditing] = useState<ArchitectureDocumentDetail | null>(null);
   const architecture = document.architecture_document;
+  const editable = document.source_can_edit && architecture?.can_edit && architecture.document_code === document.document_code &&
+    architecture.project_code === document.project_code;
+  useEffect(() => { if (!editable) setEditing(null); }, [editable]);
   if (!architecture || architecture.document_code !== document.document_code || architecture.project_code !== document.project_code) {
     return <p role="alert" className="m-5 rounded-xl bg-rose-50 p-4 text-sm text-rose-700">{t("架构资料读取不完整，请刷新文档后重试。")}</p>;
   }
   const readable = { ...architecture, can_edit: document.source_can_edit === true && architecture.can_edit };
   return <>
     <ArchitectureDocumentReader document={readable} embedded renderNotice={revision => <DocumentQualityPanel key={`${document.document_code}:${revision}`} projectCode={document.project_code} documentCode={document.document_code} revision={revision} />} onEdit={() => { if (readable.can_edit) setEditing(readable); }} />
-    {editing && readable.can_edit && <ArchitectureDocumentEditor projectCode={document.project_code} initial={editing} onClose={() => setEditing(null)} onSaved={() => setEditing(null)} />}
+    {editing && readable.can_edit && <ArchitectureDocumentEditor projectCode={document.project_code} initial={editing} latest={readable} onClose={() => setEditing(null)} onSaved={() => setEditing(null)} />}
   </>;
 }
 
 export function ProjectTestingDocument({ document }: { document: HandoffDocumentDetail }) {
   const [editing, setEditing] = useState<TestAssetDetail | null>(null);
   const asset = document.testing_asset;
+  const editable = document.source_can_edit && asset?.can_edit && asset.code === document.document_code &&
+    asset.project_code === document.project_code;
+  useEffect(() => { if (!editable) setEditing(null); }, [editable]);
   if (!asset || asset.code !== document.document_code || asset.project_code !== document.project_code) return <p role="alert" className="m-5 rounded-xl bg-rose-50 p-4 text-sm text-rose-700">{t('测试资料读取不完整，请刷新后重试。')}</p>;
   const readable = { ...asset, can_edit: document.source_can_edit === true && asset.can_edit };
-  return <><TestAssetReader document={readable} embedded renderNotice={revision => <DocumentQualityPanel key={`${document.document_code}:${revision}`} projectCode={document.project_code} documentCode={document.document_code} revision={revision} />} onEdit={() => { if (readable.can_edit) setEditing(readable); }} />{editing && readable.can_edit && <TestAssetEditor projectCode={document.project_code} initial={editing} onClose={() => setEditing(null)} onSaved={() => setEditing(null)} />}</>;
+  return <><TestAssetReader document={readable} embedded renderNotice={revision => <DocumentQualityPanel key={`${document.document_code}:${revision}`} projectCode={document.project_code} documentCode={document.document_code} revision={revision} />} onEdit={() => { if (readable.can_edit) setEditing(readable); }} />{editing && readable.can_edit && <TestAssetEditor projectCode={document.project_code} initial={editing} latest={readable} onClose={() => setEditing(null)} onSaved={() => setEditing(null)} />}</>;
 }
 
 export function ProjectDocumentHeader({ document, historical, folderLabel, authorName, historyOpen, historyToggleRef, onToggleHistory, onReturnCurrent, onEdit, notice }: {
@@ -449,9 +415,17 @@ export function ProjectDocumentHeader({ document, historical, folderLabel, autho
   onEdit: () => void;
   notice?: ReactNode;
 }) {
-  return <DocumentReaderHeader title={historical?.title ?? document.title} summary={historical?.summary ?? document.summary} actionsLabel={t("文档操作")}
+  const unknown = historical?.historical_title_unknown;
+  const title = unknown ? t('历史版本') : historical?.title ?? document.title;
+  return <DocumentReaderHeader title={title} summary={historical?.summary ?? document.summary} actionsLabel={t("文档操作")}
     breadcrumb={<><span className="truncate">{folderLabel ?? document.folder_name ?? t("根目录")}</span><span>/</span><span className={`shrink-0 rounded px-1.5 py-0.5 font-semibold ${kindMeta[canonicalDocumentKind(document.kind)].badge}`}>{kindMeta[canonicalDocumentKind(document.kind)].short}</span></>}
-    metadata={<>Revision {historical?.revision ?? document.current_revision} · {formatDate(historical?.created_at ?? document.updated_at)} · {authorName}</>} notice={notice}>
+    metadata={<>
+      <span>{t('第 {version} 版', { version: historical?.revision ?? document.current_revision })}</span>
+      {historical && (unknown || title !== document.title) && <span className="min-w-0 [overflow-wrap:anywhere]">
+        {t('当前文档名：{name}', { name: document.title })}
+      </span>}
+      <span>{formatDate(historical?.created_at ?? document.updated_at)} · {authorName}</span>
+    </>} notice={notice}>
     {historical ? <button type="button" onClick={onReturnCurrent} className="ui-button ui-button-secondary min-w-28 justify-center">{t("返回当前版本")}</button> : document.source_kind === 'requirement' ? (
       document.source_can_edit && <a href={requirementWorkspacePath(document.project_code, { documentCode: document.document_code })} className="ui-button ui-button-secondary min-w-28 justify-center">{t("在需求页编辑")}</a>
     ) : document.can_edit && <button type="button" onClick={onEdit} className="ui-button ui-button-secondary min-w-28 justify-center">{t("编辑文档")}</button>}
@@ -460,14 +434,9 @@ export function ProjectDocumentHeader({ document, historical, folderLabel, autho
 }
 
 export function locateDocumentQualityLine(container: HTMLElement | null, line: number): boolean {
-  if (!container || line < 1) return false;
-  const candidates = Array.from(container.querySelectorAll<HTMLElement>('.markdown-document [data-source-line]'));
-  const target = candidates.filter(element => Number(element.dataset.sourceLine) <= line).sort((a, b) => Number(b.dataset.sourceLine) - Number(a.dataset.sourceLine))[0];
-  if (!target) return false;
-  target.scrollIntoView({ block: 'start', behavior: 'smooth' });
-  target.setAttribute('tabindex', '-1');
-  target.focus({ preventScroll: true });
-  return true;
+  if (!container) return false;
+  const nodes = container.querySelectorAll<HTMLElement>('.markdown-document [data-source-line]');
+  return focusMarkdownBlock(nearestMarkdownBlock(nodes, line));
 }
 
 function DocumentTreeIcon({ library = false }: { library?: boolean }) {
@@ -476,60 +445,89 @@ function DocumentTreeIcon({ library = false }: { library?: boolean }) {
   </svg>;
 }
 
-export function handoffSystemFolderRole(folders: HandoffFolder[], folderCode: string | null): HandoffFolder['system_role'] {
-  const foldersByCode = new Map(folders.map((folder) => [folder.folder_code, folder]));
-  const visited = new Set<string>();
-  while (folderCode && !visited.has(folderCode)) {
-    visited.add(folderCode);
-    const folder = foldersByCode.get(folderCode);
-    if (folder?.system_role) return folder.system_role;
-    folderCode = folder?.parent_folder_code ?? null;
+function groupByParent<T>(rows: T[], parent: (row: T) => string | null) {
+  const children = new Map<string | null, T[]>();
+  for (const row of rows) {
+    const key = parent(row);
+    const siblings = children.get(key);
+    if (siblings) siblings.push(row);
+    else children.set(key, [row]);
   }
-  return null;
+  return children;
 }
 
-export function isRequirementDocumentFolder(folders: HandoffFolder[], folderCode: string | null): boolean {
+function folderIndex(folders: HandoffFolder[]) {
+  const byCode = new Map(folders.map(folder => [folder.folder_code, folder]));
+  const children = groupByParent(folders, folder => folder.parent_folder_code);
+  const roles = new Map<string, HandoffFolder['system_role']>();
+
+  function role(code: string | null) {
+    const path = new Set<string>();
+    let current = code;
+    while (current && !roles.has(current) && !path.has(current)) {
+      path.add(current);
+      const folder = byCode.get(current);
+      if (folder?.system_role) {
+        roles.set(current, folder.system_role);
+        break;
+      }
+      current = folder?.parent_folder_code ?? null;
+    }
+    const value = current ? roles.get(current) ?? null : null;
+    for (const item of path) roles.set(item, value);
+    return value;
+  }
+  function descendants(code: string) {
+    const seen = new Set<string>();
+    if (byCode.has(code)) seen.add(code);
+    for (const parent of seen) {
+      for (const child of children.get(parent) ?? []) seen.add(child.folder_code);
+    }
+    return seen;
+  }
+  function canCreate(code: string | null) {
+    if (!code) return true;
+    const folder = byCode.get(code);
+    return Boolean(folder && folder.status !== 'archived' && folder.can_create_folder !== false && !role(code));
+  }
+  function source(code: string | null) {
+    const value = role(code);
+    return value === 'requirements' || value === 'architecture' || value === 'testing';
+  }
+  return { byCode, children, role, descendants, canCreate, source };
+}
+
+export function handoffSystemFolderRole(folders: HandoffFolder[], folderCode: string | null) {
+  return folderIndex(folders).role(folderCode);
+}
+
+export function isRequirementDocumentFolder(folders: HandoffFolder[], folderCode: string | null) {
   return handoffSystemFolderRole(folders, folderCode) === 'requirements';
 }
 
-export function canCreateHandoffSubfolder(folders: HandoffFolder[], folderCode: string | null): boolean {
-  if (!folderCode) return true;
-  const folder = folders.find((item) => item.folder_code === folderCode);
-  return Boolean(folder && folder.can_create_folder !== false && !handoffSystemFolderRole(folders, folderCode));
+export function canCreateHandoffSubfolder(folders: HandoffFolder[], folderCode: string | null) {
+  return folderIndex(folders).canCreate(folderCode);
 }
 
-export function handoffFolderParents(folders: HandoffFolder[], editingFolder: HandoffFolder | null = null): HandoffFolder[] {
-  return folders.filter((folder) => folder.folder_code !== editingFolder?.folder_code
-    && (canCreateHandoffSubfolder(folders, folder.folder_code) || folder.folder_code === editingFolder?.parent_folder_code));
+export function handoffFolderParents(folders: HandoffFolder[], editingFolder: HandoffFolder | null = null) {
+  const index = folderIndex(folders);
+  const excluded = editingFolder && index.descendants(editingFolder.folder_code);
+  return folders.filter(folder => !excluded?.has(folder.folder_code) && folder.status !== 'archived'
+    && (index.canCreate(folder.folder_code) || folder.folder_code === editingFolder?.parent_folder_code));
 }
 
-export function isSourceDocumentFolder(folders: HandoffFolder[], folderCode: string | null): boolean {
-  const role = handoffSystemFolderRole(folders, folderCode);
-  return role === 'requirements' || role === 'architecture' || role === 'testing';
+export function isSourceDocumentFolder(folders: HandoffFolder[], folderCode: string | null) {
+  return folderIndex(folders).source(folderCode);
 }
 
-function isSourceDocument(document: HandoffDocumentSummary | null | undefined): boolean {
+function isSourceDocument(document: HandoffDocumentSummary | null | undefined) {
   return document?.source_kind === 'requirement' || document?.source_kind === 'architecture' || document?.source_kind === 'testing';
 }
 
-export function canonicalDocumentKind(kind: HandoffDocumentSummary['kind']): HandoffDocumentKind {
-  return kind === 'api' || kind === 'diagram' ? kind : 'doc';
-}
-
-export function handoffRevisionInput(document: HandoffDocumentDetail, draft: HandoffDocumentInput): HandoffDocumentInput {
-  return { ...draft, base_revision: document.current_revision, kind: draft.kind === canonicalDocumentKind(document.kind) ? undefined : draft.kind };
-}
-
-export function handoffFolderDocuments(documents: HandoffDocumentSummary[], folders: HandoffFolder[], folderCode: string | null): HandoffDocumentSummary[] {
+export function handoffFolderDocuments(documents: HandoffDocumentSummary[], folders: HandoffFolder[], folderCode: string | null) {
   if (folderCode === null) return documents;
-  if (!folders.some((folder) => folder.folder_code === folderCode)) return [];
-  const codes = new Set([folderCode]);
-  let previousSize = 0;
-  while (codes.size !== previousSize) {
-    previousSize = codes.size;
-    folders.forEach((folder) => { if (folder.parent_folder_code && codes.has(folder.parent_folder_code)) codes.add(folder.folder_code); });
-  }
-  return documents.filter((document) => document.folder_code !== null && codes.has(document.folder_code));
+  const codes = folderIndex(folders).descendants(folderCode);
+  return documents.filter(document => document.folder_code !== null && codes.has(document.folder_code));
 }
 
 export async function invalidateProjectDocumentQueries(queryClient: QueryClient, projectCode: string, documentCode?: string): Promise<void> {
@@ -541,23 +539,49 @@ export async function invalidateProjectDocumentQueries(queryClient: QueryClient,
   ]);
 }
 
-const kindMeta: Record<HandoffDocumentKind, { label: string; short: string; badge: string }> = {
-  doc: { label: 'doc · 普通文档', short: 'doc', badge: 'bg-slate-100 text-slate-600' },
-  api: { label: 'api · 接口文档', short: 'api', badge: 'bg-violet-100 text-violet-700' },
-  diagram: { label: 'diagram · 图表', short: 'diagram', badge: 'bg-cyan-100 text-cyan-700' },
-};
-
-const apiDocumentTemplate = '# 接口名称\n\n## 使用场景\n\n## 鉴权与权限\n\n## 请求\n\n## 响应\n\n## 错误码\n\n## 幂等与重试\n\n## 联调示例\n\n## 变更注意事项';
-
-function Dialog({ title, wide = false, pending, onClose, children }: { title: string; wide?: boolean; pending: boolean; onClose: () => void; children: ReactNode }) {
-  return <DialogLayer className="grid place-items-center bg-slate-950/40 p-4" onDismiss={onClose} dismissDisabled={pending}>
-    <section role="dialog" aria-modal="true" aria-busy={pending || undefined} aria-label={title} className={`max-h-[calc(100dvh-2rem)] w-full overflow-y-auto rounded-2xl bg-white shadow-2xl ${wide ? 'max-w-4xl' : 'max-w-lg'}`}>
-      <header className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4"><h2 className="text-lg font-bold text-slate-950">{title}</h2><button type="button" disabled={pending} onClick={onClose} aria-label={t("关闭弹窗")} title={pending ? t("保存中…") : undefined} className="ui-icon-button text-xl">×</button></header>
-      <div className="p-6">{children}</div>
-    </section>
-  </DialogLayer>;
+export function folderUpdateInput(folder: HandoffFolder, name: string, parent: string | null) {
+  return {
+    ...(folder.name === name.trim() ? {} : { name: name.trim() }),
+    ...(folder.parent_folder_code === parent ? {} : { parent_folder_code: parent }),
+  };
 }
 
-function DialogActions({ pending, disabled, onCancel, label }: { pending: boolean; disabled: boolean; onCancel: () => void; label: string }) {
-  return <div className="flex justify-end gap-2 border-t border-slate-100 pt-4"><button type="button" disabled={pending} onClick={onCancel} className="ui-button ui-button-secondary">{t("取消")}</button><button disabled={pending || disabled} className="ui-button ui-button-primary">{pending ? t("保存中…") : label}</button></div>;
+type LibraryDialog =
+  | { kind: 'folder'; current: HandoffFolder | null; parent: string | null }
+  | { kind: 'document'; code?: string; folder: string | null };
+
+function FolderForm({ projectCode, folders, current, parent, onClose, onSaved }: {
+  projectCode: string; folders: HandoffFolder[]; current: HandoffFolder | null; parent: string | null;
+  onClose: () => void; onSaved: (folder: HandoffFolder) => void;
+}) {
+  const [name, setName] = useState(current?.name ?? '');
+  const [target, setTarget] = useState(parent);
+  const choices = useMemo(() => handoffFolderParents(folders, current), [folders, current]);
+  const dirty = target !== parent || name.trim() !== (current?.name ?? '');
+  const missing = Boolean(target && !choices.some(folder => folder.folder_code === target));
+  const save = useMutation({
+    mutationFn: () => current
+      ? updateHandoffFolder(current.folder_code, folderUpdateInput(current, name, target))
+      : createHandoffFolder(projectCode, { name: name.trim(), parent_folder_code: target }),
+    onSuccess: onSaved,
+  });
+  return <WorkspaceFormDialog title={current ? t('编辑文件夹') : t('新建文件夹')} size="default"
+    description={t('选择上级文件夹，或保留在文档库根目录。')} pending={save.isPending} dirty={dirty}
+    onClose={onClose} onSubmit={() => save.mutate()} submitDisabled={!dirty || !name.trim() || missing}
+    submitLabel={current ? t('保存修改') : t('创建文件夹')}>
+    <div className="space-y-4">
+      <label className="ui-field-label block">{t('文件夹名称')}
+        <input autoFocus required value={name} onChange={event => setName(event.target.value)} className="form-control mt-1.5" />
+      </label>
+      <label className="ui-field-label block">{t('上级文件夹')}
+        <select value={target ?? ''} onChange={event => setTarget(event.target.value || null)} className="form-control mt-1.5">
+          <option value="">{t('文档库根目录')}</option>
+          {missing && <option disabled value={target ?? ''}>{target}</option>}
+          {choices.map(folder => <option key={folder.folder_code} value={folder.folder_code}>{systemFolderName(folder)}</option>)}
+        </select>
+      </label>
+      {missing && <p role="alert" className="ui-help">{t('该文件夹不存在或已归档，请从文档库重新选择。')}</p>}
+      {save.error && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-700">{userFacingError(save.error, 'write')}</p>}
+    </div>
+  </WorkspaceFormDialog>;
 }

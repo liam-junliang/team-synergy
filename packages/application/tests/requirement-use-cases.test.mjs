@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { and, eq } from 'drizzle-orm';
 import { schema } from '@team-synergy/persistence';
 import { createRequirementUseCases } from '../dist/index.js';
-import { insertFeature, insertRequirementDocument, insertTask, seedWorkspaceProject, useTestDb } from './test-db.mjs';
+import { insertFeature, insertProject, insertRequirement, insertRequirementDocument, insertTask, seedWorkspaceProject, useTestDb } from './test-db.mjs';
 
 const fixture = useTestDb(import.meta.url);
 
@@ -88,6 +88,20 @@ test('需求用例：只有项目成员可以录入', async () => {
   });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'user_not_found');
+});
+
+test('需求缺少项目或关联多个项目时拒绝读取详情', async () => {
+  const ctx = await seededDb();
+  const uc = createRequirementUseCases(ctx.db);
+  const other = await insertProject(ctx.db, { teamId: ctx.team.id, name: 'Other project' });
+  const document = await insertRequirementDocument(ctx.db, {
+    projectId: other.id, moduleKey: 'OTHER', title: 'Other document', ownerPrincipalId: ctx.users.owner.id,
+  });
+  for (const links of [{}, { featureId: ctx.feature.id, documentId: document.id }]) {
+    const requirement = await insertRequirement(ctx.db, { ...links, title: '待确认项目', ownerPrincipalId: ctx.users.owner.id });
+    const result = await uc.getRequirement(requirement.code, ctx.users.owner.code);
+    assert.equal(result.error.code, 'project_not_found');
+  }
 });
 
 test('需求用例：可先绑定模块与文档，Feature 后续再补绑', async () => {

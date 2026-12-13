@@ -1,6 +1,6 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
 import { schema } from '@team-synergy/persistence';
 import { buildServer } from '../dist/server.js';
@@ -221,6 +221,78 @@ test('GET /tasks/:task_code returns structure names and public codes without big
   assert.equal(Object.hasOwn(response.json().data, 'phase_id'), false);
 });
 
+test('task writes require distinct, nonempty criteria before creating or revising a task', async () => {
+  const { app, db, owner, builder, feature } = await createFixture();
+  const task = await seedTask(db, feature, builder);
+  const headers = { 'x-principal-code': owner.code };
+  const create = acceptance => app.inject({ method: 'POST', url: '/tasks', headers,
+    payload: { title: 'Check orders', profile: 'builder', feature_code: feature.code, source: 'ad-hoc', acceptance } });
+  const edit = acceptance => app.inject({ method: 'PATCH', url: `/tasks/${task.code}/contract`, headers,
+    payload: { title: 'Check orders', base_snapshot: task.base_snapshot, acceptance } });
+  for (const acceptance of [
+    [{ id: 'AC-1', text: 'Create' }, { id: ' AC-1 ', text: 'Read' }],
+    [{ id: '  ', text: 'Create' }], [{ id: 'AC-1', text: '\n' }],
+    [null], [{ id: 1, text: 'Check' }], [{ id: 'AC-1' }],
+  ]) {
+    for (const command of [create, edit]) {
+      const response = await command(acceptance);
+      assert.equal(response.statusCode, 422, response.body);
+      assert.equal(response.json().error.code, 'acceptance_invalid');
+    }
+  }
+  for (const command of [create, edit]) assert.equal((await command([])).json().error.code, 'acceptance_required');
+  const rows = await db.select().from(schema.tasks).where(eq(schema.tasks.feature_id, feature.id));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].base_snapshot, task.base_snapshot);
+  assert.equal(rows[0].acceptance, task.acceptance);
+  const criteria = [{ id: ' AC-1 ', text: ' First check ' }, { id: 'AC-2', text: 'Second check' }];
+  const normalized = [{ id: 'AC-1', text: 'First check' }, criteria[1]];
+  const updated = await edit(criteria);
+  assert.equal(updated.statusCode, 200, updated.body);
+  assert.deepEqual(updated.json().data.acceptance, normalized);
+  const created = await create(criteria);
+  assert.equal(created.statusCode, 200, created.body);
+  const [row] = await db.select().from(schema.tasks).where(eq(schema.tasks.code, created.json().data.task_code));
+  assert.deepEqual(JSON.parse(row.acceptance), normalized);
+});
+
+test('POST /tasks validates optional idempotency keys and leaves unkeyed creates independent', async () => {
+  const { app, db, owner, builder, feature } = await createFixture();
+  const create = (fields, actor = owner) => app.inject({ method: 'POST', url: '/tasks',
+    headers: { 'x-principal-code': actor.code }, payload: { feature_code: feature.code, title: 'Check orders',
+      profile: 'builder', source: 'ad-hoc', acceptance: [{ id: 'AC-1', text: 'Read an order' }], ...fields } });
+  for (const value of [null, false, 0, 5, [], ['key'], {}, '', ' key', 'not/allowed', '键', 'x'.repeat(129)]) {
+    const invalid = await create({ idempotency_key: value });
+    assert.equal(invalid.statusCode, 422, invalid.body);
+    assert.equal(invalid.json().error.code, 'validation_failed');
+  }
+  assert.equal((await db.select().from(schema.tasks)).length, 0);
+  assert.equal((await db.select().from(schema.commandReceipts)).length, 0);
+  const input = { idempotency_key: 'A.b:c-_9'.repeat(16) };
+  const first = (await create(input)).json();
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.deepEqual((await create(input)).json(), first);
+  const another = (await create(input, builder)).json();
+  assert.equal(another.ok, true, JSON.stringify(another));
+  assert.notEqual(another.data.task_code, first.data.task_code);
+  assert.notEqual((await create({})).json().data.task_code, (await create({})).json().data.task_code);
+  assert.equal((await db.select().from(schema.tasks)).length, 4);
+  assert.equal((await db.select().from(schema.commandReceipts)).length, 2);
+});
+
+test('POST /tasks rejects a blank title before writing a draft or a receipt', async () => {
+  const { app, db, owner, feature } = await createFixture();
+  for (const title of [undefined, '', ' \t\n ']) {
+    const result = await app.inject({ method: 'POST', url: '/tasks', headers: { 'x-principal-code': owner.code },
+      payload: { feature_code: feature.code, title, profile: 'builder', source: 'ad-hoc',
+        acceptance: [{ id: 'AC-1', text: 'Read an order' }], idempotency_key: 'no-title' } });
+    assert.equal(result.json().error?.code, 'task_title_required');
+    assert.ok(result.statusCode >= 400 && result.statusCode < 500);
+  }
+  assert.equal((await db.select().from(schema.tasks)).length, 0);
+  assert.equal((await db.select().from(schema.commandReceipts)).length, 0);
+});
+
 test('POST /tasks/:task_code/claim returns generated run and workspace public codes', async () => {
   const { app, db, builder, feature } = await createFixture();
   const task = await seedTask(db, feature, builder);
@@ -403,6 +475,39 @@ test('claim reuses identity checks and returns claim_assignee_mismatch for anoth
   assert.equal(response.json().error.code, 'claim_assignee_mismatch');
 });
 
+test('GET /tasks echoes a scoped requirement filter even for empty pages and rejects ambiguous inputs', async () => {
+  const { app, db, owner, builder, feature, project } = await createFixture();
+  const [a, b] = await db.insert(schema.requirements).values(['A', 'B'].map(title => ({
+    feature_id: feature.id, owner_principal_id: owner.id, current_revision: 1, title,
+  }))).returning();
+  const primary = await seedTask(db, feature, builder, { requirement_id: a.id });
+  const secondary = await seedTask(db, feature, builder, { code: publicCode(42), requirement_id: b.id, status: 'closed' });
+  await db.insert(schema.taskRequirements).values([{ task_id: primary.id, requirement_id: a.id },
+    { task_id: secondary.id, requirement_id: b.id }, { task_id: secondary.id, requirement_id: a.id, sort_order: 1 }]);
+  const read = async query => (await app.inject({ method: 'GET', url: '/tasks?' + query, headers: { 'x-principal-code': builder.code } }));
+  const scope = 'project_code=' + project.code;
+  const forA = scope + '&requirement_code=' + a.code;
+  const first = (await read(forA + '&limit=1')).json();
+  assert.equal(first.requirement_code, a.code);
+  assert.equal(first.total, 2);
+  assert.equal(first.has_more, true);
+  assert.deepEqual(first.data.map(row => row.task_code), [secondary.code]);
+  const page = (await read(forA + '&assignee_principal_code=me&status=assigned')).json();
+  assert.deepEqual(page.data.map(row => row.task_code), [primary.code]);
+  assert.deepEqual((await read(forA + '&limit=1&offset=2')).json(),
+    { ok: true, data: [], page: 3, total: 2, has_more: false, requirement_code: a.code });
+  const missing = publicCode(8032);
+  assert.deepEqual((await read(scope + '&requirement_code=' + missing)).json(),
+    { ok: true, data: [], page: 1, total: 0, has_more: false, requirement_code: missing });
+  assert.ok(!Object.hasOwn((await read(scope)).json(), 'requirement_code'));
+  for (const invalid of ['requirement_code=' + a.code, scope + '&requirement_code=', scope + '&requirement_code=bad',
+    forA + '&requirement_code=' + b.code, forA + '&' + scope]) {
+    const response = await read(invalid);
+    assert.equal(response.statusCode, 422, invalid);
+    assert.equal(response.json().error.code, 'validation_failed');
+  }
+});
+
 test('bounded task HTTP reads meet 40-project / 5000-task query and payload budgets and use ordering index', async () => {
   const { app, db, builder, feature } = await createFixture();
   const [baseProject] = await db.select().from(schema.projects).limit(1);
@@ -416,6 +521,11 @@ test('bounded task HTTP reads meet 40-project / 5000-task query and payload budg
     await db.insert(schema.tasks).values(Array.from({ length: 125 }, (_, i) => ({ feature_id: f.id, title: `Task ${i}`, profile: 'builder',
       source: 'requirement', status: 'draft', base_snapshot: 0, acceptance: '[]', created_at: '2026-10-23T00:00:00Z' })));
   }
+  const [requirement] = await db.insert(schema.requirements).values({ feature_id: feature.id, owner_principal_id: builder.id,
+    current_revision: 1, title: 'Budget' }).returning();
+  const linked = await db.select({ id: schema.tasks.id, code: schema.tasks.code }).from(schema.tasks)
+    .where(eq(schema.tasks.feature_id, feature.id)).orderBy(desc(schema.tasks.id)).limit(101);
+  await db.insert(schema.taskRequirements).values(linked.map(task => ({ task_id: task.id, requirement_id: requirement.id })));
   const [device] = await db.insert(schema.devices).values({ principal_id: builder.id, device_name: 'budget client',
     credential_hash: createHash('sha256').update('execution-budget').digest('hex'), legacy_session_initialized: true,
     created_at: '2026-10-23T00:00:00Z' }).returning();
@@ -423,13 +533,28 @@ test('bounded task HTTP reads meet 40-project / 5000-task query and payload budg
     created_at: '2026-10-23T00:00:00Z', expires_at: '2099-01-01T00:00:00Z' });
   await db.$client.query('ANALYZE tasks');
   await db.$client.query('ANALYZE features');
-  const query = db.$client.query.bind(db.$client);
   const calls = [];
-  db.$client.query = (...args) => { calls.push(args); return query(...args); };
-  let response;
+  // Include the transaction client's statements as well as direct pool queries.
+  const observed = new Map();
+  function track(client) {
+    if (observed.has(client)) return;
+    const query = client.query;
+    observed.set(client, query);
+    client.query = (...args) => { calls.push(args); return query.apply(client, args); };
+  }
+  db.$client.on('acquire', track);
+  const headers = { authorization: 'Bearer budget-session' };
+  const filter = `/tasks?limit=50&project_code=${baseProject.code}&requirement_code=${requirement.code}`;
+  let response, filtered, filteredCalls;
   try {
-    response = await app.inject({ method: 'GET', url: '/tasks?limit=50', headers: { authorization: 'Bearer budget-session' } });
-  } finally { db.$client.query = query; }
+    response = await app.inject({ method: 'GET', url: '/tasks?limit=50', headers });
+    const split = calls.length;
+    filtered = await app.inject({ method: 'GET', url: filter + '&offset=50', headers });
+    filteredCalls = calls.splice(split);
+  } finally {
+    db.$client.off('acquire', track);
+    for (const [client, query] of observed) client.query = query;
+  }
   assert.equal(response.statusCode, 200, response.body);
   assert.equal(response.json().total, 5000);
   assert.equal(response.json().data.length, 50);
@@ -438,10 +563,22 @@ test('bounded task HTTP reads meet 40-project / 5000-task query and payload budg
   assert.ok(Buffer.byteLength(response.body) <= 200 * 1024);
   const ordered = calls.find(args => (args[0].text ?? args[0]).includes('order by "tasks"."created_at"'));
   assert.ok(ordered);
-  const plan = await query(`EXPLAIN ${ordered[0].text}`, ordered[1]);
+  const plan = await db.$client.query(`EXPLAIN ${ordered[0].text}`, ordered[1]);
   const planText = plan.rows.map(row => row['QUERY PLAN']).join('\n');
   assert.match(planText, /Index Scan.*idx_tasks_created_id/);
   console.log(`A-01 benchmark: ${calls.length} DB calls, ${Buffer.byteLength(response.body)} bytes, index idx_tasks_created_id`);
+
+  assert.equal(filtered.statusCode, 200, filtered.body);
+  assert.equal(filtered.json().total, 101);
+  assert.equal(filtered.json().has_more, true);
+  assert.deepEqual(filtered.json().data.map(row => row.task_code), linked.slice(50, 100).map(row => row.code));
+  assert.ok(filteredCalls.length <= 8, `Filtered DB calls ${filteredCalls.length}`);
+  assert.ok(Buffer.byteLength(filtered.body) <= 200 * 1024);
+  const last = (await app.inject({ method: 'GET', url: filter + '&offset=100', headers })).json();
+  assert.equal(last.total, 101);
+  assert.equal(last.has_more, false);
+  assert.deepEqual(last.data.map(row => row.task_code), [linked[100].code]);
+  console.log(`Filtered page: ${filteredCalls.length} DB calls, ${Buffer.byteLength(filtered.body)} bytes, 101 linked tasks`);
 
   const graph = await app.inject({ method: 'GET', url: `/tasks/graph?project_code=${baseProject.code}`, headers: { 'x-principal-code': builder.code } });
   assert.equal(graph.json().data.nodes.length, 125, 'graph must not truncate at default task page size');
@@ -451,7 +588,7 @@ test('bounded task HTTP reads meet 40-project / 5000-task query and payload budg
     assert.equal(invalid.json().error.code, 'validation_failed');
   }
   const beyond = await app.inject({ method: 'GET', url: '/tasks?limit=50&offset=5000', headers: { 'x-principal-code': builder.code } });
-  assert.deepEqual({ ...beyond.json(), total: 5000 }, { ok: true, data: [], total: 5000, page: 101, has_more: false });
+  assert.deepEqual(beyond.json(), { ok: true, data: [], total: 5000, page: 101, has_more: false });
   const scoped = await app.inject({ method: 'GET', url: `/tasks?limit=50&project_code=${baseProject.code}`, headers: { 'x-principal-code': builder.code } });
   assert.equal(scoped.json().total, 125);
 });

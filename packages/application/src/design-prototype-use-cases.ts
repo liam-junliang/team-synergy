@@ -1,7 +1,9 @@
-import { assertProjectAccess, effectiveProjectMember, isProjectManager } from './project-access.js';
-import { and, desc, eq, ilike, inArray, or } from 'drizzle-orm';
-import type { Db } from '@team-synergy/persistence';
-import { schema } from '@team-synergy/persistence';
+import { assertProjectAccess, isProjectManager, type AccessDb } from './project-access.js';
+import { accessibleProjects, membershipAccess } from './project-membership.js';
+import { lockAggregate } from './aggregate-lock.js';
+import { lockProjectWriteRows } from './task-write-authorization.js';
+import { and, desc, eq, ilike, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { schema, type Db } from '@team-synergy/persistence';
 import { DomainError, assertAuditedChange, toAuditEvent } from '@team-synergy/domain';
 import { fail, insertAudit, now, type TaskResult } from './task-service.js';
 import {
@@ -11,13 +13,7 @@ import {
   type DesignPrototypeContentInput,
   type DesignPrototypeContentMetadata,
 } from './design-prototype-content.js';
-import {
-  createPublicCode,
-  findDesignPrototypeByCode,
-  findProjectByCode,
-  findRequirementByCode,
-  findUserByCode,
-} from './public-code.js';
+import { codeCondition, createPublicCode, findDesignPrototypeByCode, isLegacyIdentifier } from './public-code.js';
 
 export const DESIGN_PROTOTYPE_STATUSES = ['draft', 'ready', 'archived'] as const;
 export type DesignPrototypeStatus = (typeof DESIGN_PROTOTYPE_STATUSES)[number];
@@ -60,8 +56,9 @@ export interface DesignPrototypeDetail extends DesignPrototypeSummary, DesignPro
 }
 
 type PrototypeRow = typeof schema.designPrototypes.$inferSelect;
-type RequirementRow = typeof schema.requirements.$inferSelect;
-type MemberRow = typeof schema.members.$inferSelect;
+const { projects, users, features, requirements, projectModules, requirementDocuments,
+  designPrototypes: prototypes, designPrototypeRevisions: revisions, designPrototypeRequirements: links } = schema;
+const readSnapshot = { isolationLevel: 'repeatable read', accessMode: 'read only' } as const;
 
 const MAX_NOTES_LENGTH = 256 * 1024;
 
@@ -85,81 +82,138 @@ function normalizeStatus(value: DesignPrototypeStatus | undefined, fallback: Des
   return status;
 }
 
-async function projectMember(db: Db, projectId: bigint, principalId: bigint): Promise<MemberRow | undefined> {
-  const member = await effectiveProjectMember(db, projectId, principalId);
-  return member;
+function canRevise(role: string, prototype: PrototypeRow, actorId: bigint) {
+  return role !== 'viewer' && (isProjectManager(role) || prototype.owner_principal_id === actorId);
 }
 
-async function requirementProjectId(db: Db, requirement: RequirementRow): Promise<bigint | undefined> {
-  const [feature, module, document] = await Promise.all([
-    requirement.feature_id === null
-      ? Promise.resolve(undefined)
-      : db.select().from(schema.features).where(eq(schema.features.id, requirement.feature_id)).limit(1).then((rows) => rows[0]),
-    requirement.module_id === null
-      ? Promise.resolve(undefined)
-      : db.select().from(schema.projectModules).where(eq(schema.projectModules.id, requirement.module_id)).limit(1).then((rows) => rows[0]),
-    requirement.document_id === null
-      ? Promise.resolve(undefined)
-      : db.select().from(schema.requirementDocuments).where(eq(schema.requirementDocuments.id, requirement.document_id)).limit(1).then((rows) => rows[0]),
-  ]);
-  const projectIds = [feature?.project_id, module?.project_id, document?.project_id].filter((value): value is bigint => value !== undefined);
-  if (projectIds.length === 0) return undefined;
-  if (projectIds.some((value) => value !== projectIds[0])) {
-    throw new DomainError('requirement_project_mismatch', `需求 ${requirement.code} 的项目上下文不一致`);
-  }
-  return projectIds[0];
+async function activeActor(db: AccessDb, principalCode: string) {
+  const condition = codeCondition(users, principalCode);
+  const [actor] = condition ? await db.select({ id: users.id, status: users.status }).from(users).where(condition).limit(1) : [];
+  if (actor?.status !== 'active') throw new DomainError('user_not_found', `用户不存在：${principalCode}`);
+  return actor.id;
 }
 
-async function resolveRequirements(db: Db, projectId: bigint, requirementCodes: string[]): Promise<RequirementRow[]> {
-  return await Promise.all(normalizeRequirementCodes(requirementCodes).map(async (code) => {
-    const requirement = await findRequirementByCode(db, code);
-    if (!requirement) throw new DomainError('requirement_not_found', `需求不存在：${code}`);
-    const linkedProjectId = await requirementProjectId(db, requirement);
-    if (linkedProjectId !== projectId) {
+async function resolveRequirements(tx: AccessDb, projectId: bigint, values: string[]) {
+  const codes = normalizeRequirementCodes(values);
+  if (!codes.length) return [];
+  const rows = await tx.select({
+    id: requirements.id, code: requirements.code, legacy: requirements.legacy_code,
+    featureId: requirements.feature_id, featureProject: features.project_id,
+    moduleId: requirements.module_id, moduleProject: projectModules.project_id,
+    documentId: requirements.document_id, documentProject: requirementDocuments.project_id,
+  }).from(requirements)
+    .leftJoin(features, eq(features.id, requirements.feature_id))
+    .leftJoin(projectModules, eq(projectModules.id, requirements.module_id))
+    .leftJoin(requirementDocuments, eq(requirementDocuments.id, requirements.document_id))
+    .where(or(sql`${requirements.code} = any(${sql.param(codes)}::text[])`,
+      sql`${requirements.legacy_code} = any(${sql.param(codes)}::text[])`));
+  const byCode = new Map(rows.map(row => [row.code, row]));
+  const byLegacy = new Map(rows.map(row => [row.legacy, row]));
+  const unique = new Map<bigint, { id: bigint; code: string }>();
+  for (const code of codes) {
+    const row = (isLegacyIdentifier(code) ? byLegacy : byCode).get(code);
+    if (!row) throw new DomainError('requirement_not_found', `需求不存在：${code}`);
+    const scopes = [row.featureProject, row.moduleProject, row.documentProject].filter(id => id !== null);
+    if (scopes.some(id => id !== scopes[0])) {
+      throw new DomainError('requirement_project_mismatch', `需求 ${row.code} 的项目上下文不一致`);
+    }
+    if (scopes[0] !== projectId || (row.featureId !== null && row.featureProject === null)
+      || (row.moduleId !== null && row.moduleProject === null) || (row.documentId !== null && row.documentProject === null)) {
       throw new DomainError('design_prototype_requirement_project_mismatch', `需求 ${code} 不属于当前项目`);
     }
-    return requirement;
-  }));
+    unique.set(row.id, { id: row.id, code: row.code });
+  }
+  return [...unique.values()];
 }
 
-async function linkedRequirements(db: Db, prototypeId: bigint): Promise<DesignPrototypeRequirementLink[]> {
-  const rows = await db.select({
-    requirement: schema.requirements,
-    feature: schema.features,
-  })
-    .from(schema.designPrototypeRequirements)
-    .innerJoin(schema.requirements, eq(schema.designPrototypeRequirements.requirement_id, schema.requirements.id))
-    .leftJoin(schema.features, eq(schema.requirements.feature_id, schema.features.id))
-    .where(eq(schema.designPrototypeRequirements.prototype_id, prototypeId));
-  return rows.map(({ requirement, feature }) => ({
-    requirement_code: requirement.code,
-    title: requirement.title,
-    status: requirement.state,
-    feature_code: feature?.code ?? null,
-    feature_name: feature?.title ?? null,
-  }));
+async function insertLinks(tx: AccessDb, prototypeId: bigint, selected: { id: bigint }[]) {
+  if (!selected.length) return;
+  const ids = selected.map(item => item.id);
+  await tx.insert(links).select(tx.select({
+    prototype_id: sql<bigint>`${prototypeId}::bigint`.as('prototype_id'),
+    requirement_id: sql<bigint>`selected.id`.as('requirement_id'),
+  }).from(sql`unnest(${sql.param(ids)}::bigint[]) as selected(id)`));
+}
+
+// Exclude migrated or incomplete references without hiding the prototype or its other links.
+function visiblePrototypes(db: AccessDb, principalCode: string, filter?: SQL) {
+  const access = accessibleProjects(db, codeCondition(users, principalCode) ?? sql`false`);
+  const linked = db.select({
+    items: sql<DesignPrototypeRequirementLink[]>`jsonb_agg(jsonb_build_object(
+      'requirement_code', ${requirements.code}, 'title', ${requirements.title}, 'status', ${requirements.state},
+      'feature_code', ${features.code}, 'feature_name', ${features.title}
+    ) order by ${requirements.id})`.as('items'),
+  }).from(links)
+    .innerJoin(requirements, eq(links.requirement_id, requirements.id))
+    .leftJoin(features, eq(features.id, requirements.feature_id))
+    .leftJoin(projectModules, eq(projectModules.id, requirements.module_id))
+    .leftJoin(requirementDocuments, eq(requirementDocuments.id, requirements.document_id))
+    .where(and(eq(links.prototype_id, prototypes.id),
+      or(isNotNull(requirements.feature_id), isNotNull(requirements.module_id), isNotNull(requirements.document_id)),
+      or(isNull(requirements.feature_id), eq(features.project_id, prototypes.project_id)),
+      or(isNull(requirements.module_id), eq(projectModules.project_id, prototypes.project_id)),
+      or(isNull(requirements.document_id), eq(requirementDocuments.project_id, prototypes.project_id)),
+    )).as('linked');
+  return db.select({
+    projectCode: projects.code, projectStatus: projects.status, prototype: prototypes,
+    ownerCode: users.code, links: linked.items, actorId: access.actorId,
+    policy: access.policy, ownerId: access.ownerId, explicitRole: access.explicitRole, teamMemberId: access.teamMemberId,
+  }).from(projects)
+    .innerJoin(access, eq(access.projectId, projects.id))
+    .leftJoin(prototypes, and(eq(prototypes.project_id, projects.id), filter))
+    .leftJoin(users, eq(users.id, prototypes.owner_principal_id))
+    .leftJoinLateral(linked, sql`true`);
+}
+
+type VisibleRow = Awaited<ReturnType<typeof visiblePrototypes>>[number];
+
+function summary(row: VisibleRow, prototype: PrototypeRow): DesignPrototypeSummary {
+  return {
+    prototype_code: prototype.code, project_code: row.projectCode, title: prototype.title,
+    summary: prototype.summary, status: prototype.status, current_revision: prototype.current_revision,
+    owner_principal_code: row.ownerCode ?? '', linked_requirements: row.links ?? [], updated_at: prototype.updated_at,
+  };
+}
+
+async function denyPrototype(db: AccessDb, prototypeCode: string, principalCode: string, download = false): Promise<never> {
+  const [exists] = await db.select({ id: prototypes.id }).from(prototypes).where(eq(prototypes.code, prototypeCode.trim())).limit(1);
+  if (!exists) throw new DomainError('design_prototype_not_found', `设计原型不存在：${prototypeCode}`);
+  await activeActor(db, principalCode);
+  throw new DomainError('design_prototype_forbidden', download ? '只有当前项目成员可以下载原型文件' : '只有当前项目成员可以查看原型');
+}
+
+async function detail(db: AccessDb, prototypeCode: string, principalCode: string): Promise<DesignPrototypeDetail> {
+  const [row] = await visiblePrototypes(db, principalCode).where(eq(prototypes.code, prototypeCode.trim())).limit(1);
+  if (!row?.prototype) return denyPrototype(db, prototypeCode, principalCode);
+  const head = row.prototype;
+  const isCurrent = eq(revisions.revision, head.current_revision);
+  // Older HTML revisions can represent images. Only their marker tags are needed to classify history.
+  const history = await db.select({
+    ...designPrototypeRevisionColumns,
+    html_content: sql<string>`case when ${isCurrent} then ${revisions.html_content}
+      when ${revisions.content_kind} = 'html' then coalesce((select string_agg(tag[1], '>')
+        from regexp_matches(${revisions.html_content}, '<meta[^>]*acp-prototype-kind[^>]*', 'gi') tag), '')
+      else '' end`,
+    notes_markdown: sql<string>`case when ${isCurrent} then ${revisions.notes_markdown} else '' end`,
+    hasNotes: sql<boolean>`${revisions.notes_markdown} ~ '[^[:space:]]'`,
+    author: users.code,
+  }).from(revisions).leftJoin(users, eq(users.id, revisions.created_by))
+    .where(eq(revisions.prototype_id, head.id)).orderBy(desc(revisions.revision));
+  const current = history.find(revision => revision.revision === head.current_revision);
+  if (!current) throw new DomainError('design_prototype_revision_missing', '原型当前版本不存在');
+  return {
+    ...summary(row, head), ...designPrototypeContentMetadata(head.code, current),
+    html_content: current.html_content, notes_markdown: current.notes_markdown, change_summary: current.change_summary,
+    revisions: history.map(revision => ({
+      ...designPrototypeContentMetadata(head.code, revision), revision_code: revision.code,
+      revision: revision.revision, change_summary: revision.change_summary, has_notes: revision.hasNotes,
+      created_by_user_code: revision.author ?? '', created_at: revision.created_at,
+    })),
+    can_edit: row.projectStatus === 'active' && head.status !== 'archived' && canRevise(membershipAccess(row).role, head, row.actorId),
+  };
 }
 
 export function createDesignPrototypeUseCases(db: Db) {
-  async function toSummary(prototype: PrototypeRow): Promise<DesignPrototypeSummary> {
-    const [project, owner, requirements] = await Promise.all([
-      db.select().from(schema.projects).where(eq(schema.projects.id, prototype.project_id)).limit(1).then((rows) => rows[0]),
-      db.select().from(schema.users).where(eq(schema.users.id, prototype.owner_principal_id)).limit(1).then((rows) => rows[0]),
-      linkedRequirements(db, prototype.id),
-    ]);
-    return {
-      prototype_code: prototype.code,
-      project_code: project?.code ?? '',
-      title: prototype.title,
-      summary: prototype.summary,
-      status: prototype.status,
-      current_revision: prototype.current_revision,
-      owner_principal_code: owner?.code ?? '',
-      linked_requirements: requirements,
-      updated_at: prototype.updated_at,
-    };
-  }
-
   async function createPrototype(cmd: {
     projectCode: string;
     title: string;
@@ -170,72 +224,44 @@ export function createDesignPrototypeUseCases(db: Db) {
     principalCode: string;
   } & DesignPrototypeContentInput): Promise<TaskResult<DesignPrototypeDetail>> {
     try {
-      const [project, principal] = await Promise.all([
-        findProjectByCode(db, cmd.projectCode),
-        findUserByCode(db, cmd.principalCode),
-      ]);
-      if (!project) return fail(new DomainError('project_not_found', `项目不存在：${cmd.projectCode}`));
-      if (!principal || principal.status !== 'active') return fail(new DomainError('user_not_found', `用户不存在：${cmd.principalCode}`));
-      const member = await projectMember(db, project.id, principal.id);
-      await assertProjectAccess(db, project.id, principal.id, 'write');
-      if (!member) return fail(new DomainError('design_prototype_forbidden', '只有当前项目成员可以创建原型'));
+      const condition = codeCondition(projects, cmd.projectCode);
+      const [project] = condition ? await db.select({ id: projects.id }).from(projects).where(condition).limit(1) : [];
+      if (!project) throw new DomainError('project_not_found', `项目不存在：${cmd.projectCode}`);
+      const actorId = await activeActor(db, cmd.principalCode);
+      await assertProjectAccess(db, project.id, actorId, 'write');
       const title = cmd.title.trim();
-      if (!title) return fail(new DomainError('design_prototype_title_required', '原型标题不能为空'));
-      const summary = cmd.summary?.trim() ?? '';
+      if (!title) throw new DomainError('design_prototype_title_required', '原型标题不能为空');
       const content = normalizeDesignPrototypeContent(cmd);
       const notesMarkdown = normalizeNotes(cmd.notesMarkdown ?? '');
       const status = normalizeStatus(cmd.status, 'draft');
-      if (status === 'archived') return fail(new DomainError('design_prototype_initial_status_invalid', '新原型不能直接归档'));
-      const requirements = await resolveRequirements(db, project.id, cmd.requirementCodes ?? []);
-      const changedAt = now();
-
-      const prototype = await db.transaction(async (tx) => {
-        await assertProjectAccess(tx, project.id, principal.id, 'write');
-        const [created] = await tx.insert(schema.designPrototypes).values({
-          code: createPublicCode(),
-          project_id: project.id,
-          title,
-          summary,
-          status,
-          current_revision: 1,
-          owner_principal_id: principal.id,
-          created_at: changedAt,
-          updated_at: changedAt,
-        }).returning();
+      if (status === 'archived') throw new DomainError('design_prototype_initial_status_invalid', '新原型不能直接归档');
+      const data = await db.transaction(async tx => {
+        await lockAggregate(tx, 'project', project.id);
+        await lockProjectWriteRows(tx, project.id, actorId);
+        await assertProjectAccess(tx, project.id, actorId, 'write');
+        const selected = await resolveRequirements(tx, project.id, cmd.requirementCodes ?? []);
+        const changedAt = now();
+        const [created] = await tx.insert(prototypes).values({
+          code: createPublicCode(), project_id: project.id, title, summary: cmd.summary?.trim() ?? '',
+          status, current_revision: 1, owner_principal_id: actorId, created_at: changedAt, updated_at: changedAt,
+        }).returning({ id: prototypes.id, code: prototypes.code });
         if (!created) throw new DomainError('internal_error', '原型创建失败');
-        await tx.insert(schema.designPrototypeRevisions).values({
-          code: createPublicCode(),
-          prototype_id: created.id,
-          revision: 1,
-          ...content,
-          notes_markdown: notesMarkdown,
-          change_summary: '初始原型',
-          created_by: principal.id,
-          created_at: changedAt,
+        await tx.insert(revisions).values({
+          code: createPublicCode(), prototype_id: created.id, revision: 1, ...content, notes_markdown: notesMarkdown,
+          change_summary: '初始原型', created_by: actorId, created_at: changedAt,
         });
-        if (requirements.length > 0) {
-          await tx.insert(schema.designPrototypeRequirements).values(requirements.map((requirement) => ({
-            prototype_id: created.id,
-            requirement_id: requirement.id,
-          })));
-        }
+        await insertLinks(tx, created.id, selected);
         const audit = {
-          entity_type: 'design_prototype',
-          entity_id: created.id,
-          principal_id: principal.id,
-          base_snapshot: 0,
-          to: status,
-          action: 'design_prototype.created',
-          payload: { prototype_code: created.code, revision: 1, requirement_codes: requirements.map((item) => item.code) },
+          entity_type: 'design_prototype', entity_id: created.id, principal_id: actorId, base_snapshot: 0,
+          to: status, action: 'design_prototype.created',
+          payload: { prototype_code: created.code, revision: 1, requirement_codes: selected.map(item => item.code) },
         };
         assertAuditedChange(audit);
         await insertAudit(tx, toAuditEvent(audit, createPublicCode(), changedAt));
-        return created;
+        return detail(tx, created.code, cmd.principalCode);
       });
-      return await getPrototype(prototype.code, principal.code);
-    } catch (error) {
-      return fail(error);
-    }
+      return { ok: true, data };
+    } catch (error) { return fail(error); }
   }
 
   async function listPrototypes(cmd: {
@@ -245,81 +271,35 @@ export function createDesignPrototypeUseCases(db: Db) {
     status?: DesignPrototypeStatus;
   }): Promise<TaskResult<DesignPrototypeSummary[]>> {
     try {
-      const [project, principal] = await Promise.all([
-        findProjectByCode(db, cmd.projectCode),
-        findUserByCode(db, cmd.principalCode),
-      ]);
-      if (!project) return fail(new DomainError('project_not_found', `项目不存在：${cmd.projectCode}`));
-      if (!principal || principal.status !== 'active') return fail(new DomainError('user_not_found', `用户不存在：${cmd.principalCode}`));
-      if (!await projectMember(db, project.id, principal.id)) {
-        return fail(new DomainError('design_prototype_forbidden', '只有当前项目成员可以查看原型'));
-      }
+      const target = codeCondition(projects, cmd.projectCode);
       const query = cmd.query?.trim();
-      const status = cmd.status ? normalizeStatus(cmd.status, 'draft') : undefined;
-      const conditions = [
-        eq(schema.designPrototypes.project_id, project.id),
-        status ? eq(schema.designPrototypes.status, status) : undefined,
-        query ? or(
-          ilike(schema.designPrototypes.title, `%${query}%`),
-          ilike(schema.designPrototypes.summary, `%${query}%`),
-        ) : undefined,
-      ].filter((condition) => condition !== undefined);
-      const rows = await db.select().from(schema.designPrototypes)
-        .where(and(...conditions))
-        .orderBy(desc(schema.designPrototypes.updated_at));
-      return { ok: true, data: await Promise.all(rows.map((row) => toSummary(row))) };
-    } catch (error) {
-      return fail(error);
-    }
+      const filter = and(
+        cmd.status ? eq(prototypes.status, cmd.status) : undefined,
+        query ? or(ilike(prototypes.title, `%${query}%`), ilike(prototypes.summary, `%${query}%`)) : undefined,
+      );
+      const rows = target ? await visiblePrototypes(db, cmd.principalCode, filter)
+        .where(target).orderBy(desc(prototypes.updated_at), desc(prototypes.id)) : [];
+      if (!rows.length) {
+        const [project] = target ? await db.select({ id: projects.id }).from(projects).where(target).limit(1) : [];
+        if (!project) throw new DomainError('project_not_found', `项目不存在：${cmd.projectCode}`);
+        await activeActor(db, cmd.principalCode);
+        throw new DomainError('design_prototype_forbidden', '只有当前项目成员可以查看原型');
+      }
+      if (cmd.status) normalizeStatus(cmd.status, 'draft');
+      return { ok: true, data: rows.flatMap(row => row.prototype ? [summary(row, row.prototype)] : []) };
+    } catch (error) { return fail(error); }
   }
 
   async function getPrototype(prototypeCode: string, principalCode: string): Promise<TaskResult<DesignPrototypeDetail>> {
     try {
-      const [prototype, principal] = await Promise.all([
-        findDesignPrototypeByCode(db, prototypeCode),
-        findUserByCode(db, principalCode),
-      ]);
-      if (!prototype) return fail(new DomainError('design_prototype_not_found', `设计原型不存在：${prototypeCode}`));
-      if (!principal || principal.status !== 'active') return fail(new DomainError('user_not_found', `用户不存在：${principalCode}`));
-      const member = await projectMember(db, prototype.project_id, principal.id);
-      if (!member) return fail(new DomainError('design_prototype_forbidden', '只有当前项目成员可以查看原型'));
-      const [project] = await db.select().from(schema.projects).where(eq(schema.projects.id, prototype.project_id)).limit(1);
-      const revisions = await db.select(designPrototypeRevisionColumns).from(schema.designPrototypeRevisions)
-        .where(eq(schema.designPrototypeRevisions.prototype_id, prototype.id))
-        .orderBy(desc(schema.designPrototypeRevisions.revision));
-      const current = revisions.find((revision) => revision.revision === prototype.current_revision);
-      if (!current) return fail(new DomainError('design_prototype_revision_missing', '原型当前版本不存在'));
-      const creators = revisions.length === 0
-        ? []
-        : await db.select().from(schema.users).where(inArray(schema.users.id, [...new Set(revisions.map((revision) => revision.created_by))]));
-      const creatorById = new Map(creators.map((creator) => [creator.id, creator]));
-      return {
-        ok: true,
-        data: {
-          ...await toSummary(prototype),
-          ...designPrototypeContentMetadata(prototype.code, current),
-          html_content: current.html_content,
-          notes_markdown: current.notes_markdown,
-          change_summary: current.change_summary,
-          revisions: revisions.map((revision) => ({
-            ...designPrototypeContentMetadata(prototype.code, revision),
-            revision_code: revision.code,
-            revision: revision.revision,
-            change_summary: revision.change_summary,
-            has_notes: Boolean(revision.notes_markdown.trim()),
-            created_by_user_code: creatorById.get(revision.created_by)?.code ?? '',
-            created_at: revision.created_at,
-          })),
-          can_edit: project?.status === 'active' && prototype.status !== 'archived' && (member.role !== 'viewer' && (isProjectManager(member.role) || prototype.owner_principal_id === principal.id)),
-        },
-      };
-    } catch (error) {
-      return fail(error);
-    }
+      const data = await db.transaction(tx => detail(tx, prototypeCode, principalCode), readSnapshot);
+      return { ok: true, data };
+    } catch (error) { return fail(error); }
   }
 
   async function revisePrototype(cmd: {
     prototypeCode: string;
+    baseRevision?: number;
     title: string;
     summary: string;
     notesMarkdown?: string;
@@ -329,80 +309,69 @@ export function createDesignPrototypeUseCases(db: Db) {
     principalCode: string;
   } & DesignPrototypeContentInput): Promise<TaskResult<DesignPrototypeDetail>> {
     try {
-      const [prototype, principal] = await Promise.all([
-        findDesignPrototypeByCode(db, cmd.prototypeCode),
-        findUserByCode(db, cmd.principalCode),
-      ]);
-      if (!prototype) return fail(new DomainError('design_prototype_not_found', `设计原型不存在：${cmd.prototypeCode}`));
-      if (!principal || principal.status !== 'active') return fail(new DomainError('user_not_found', `用户不存在：${cmd.principalCode}`));
-      const member = await projectMember(db, prototype.project_id, principal.id);
-      await assertProjectAccess(db, prototype.project_id, principal.id, 'write');
-      if (!member || (!isProjectManager(member.role) && prototype.owner_principal_id !== principal.id)) {
-        return fail(new DomainError('design_prototype_forbidden', '只有原型负责人或项目 Owner 可以修订'));
-      }
-      if (prototype.status === 'archived') return fail(new DomainError('design_prototype_archived', '已归档原型不能继续修订'));
-      const title = cmd.title.trim();
-      const summary = cmd.summary.trim();
-      const changeSummary = cmd.changeSummary.trim();
-      if (!title) return fail(new DomainError('design_prototype_title_required', '原型标题不能为空'));
-      if (!changeSummary) return fail(new DomainError('design_prototype_change_summary_required', '修订时必须说明本次变更'));
-      const [currentRevision] = await db.select().from(schema.designPrototypeRevisions).where(and(
-        eq(schema.designPrototypeRevisions.prototype_id, prototype.id),
-        eq(schema.designPrototypeRevisions.revision, prototype.current_revision),
-      )).limit(1);
-      if (!currentRevision) return fail(new DomainError('design_prototype_revision_missing', '原型当前版本不存在'));
-      const content = normalizeDesignPrototypeContent(cmd, currentRevision);
-      const notesMarkdown = cmd.notesMarkdown === undefined
-        ? currentRevision.notes_markdown
-        : normalizeNotes(cmd.notesMarkdown);
-      const status = normalizeStatus(cmd.status, prototype.status);
-      const requirements = await resolveRequirements(db, prototype.project_id, cmd.requirementCodes ?? []);
-      const changedAt = now();
-      const nextRevision = prototype.current_revision + 1;
-
-      await db.transaction(async (tx) => {
-        await assertProjectAccess(tx, prototype.project_id, principal.id, 'write');
-        await tx.insert(schema.designPrototypeRevisions).values({
-          code: createPublicCode(),
-          prototype_id: prototype.id,
-          revision: nextRevision,
-          ...content,
-          notes_markdown: notesMarkdown,
-          change_summary: changeSummary,
-          created_by: principal.id,
-          created_at: changedAt,
-        });
-        await tx.delete(schema.designPrototypeRequirements).where(eq(schema.designPrototypeRequirements.prototype_id, prototype.id));
-        if (requirements.length > 0) {
-          await tx.insert(schema.designPrototypeRequirements).values(requirements.map((requirement) => ({
-            prototype_id: prototype.id,
-            requirement_id: requirement.id,
-          })));
+      const prototype = await findDesignPrototypeByCode(db, cmd.prototypeCode);
+      if (!prototype) throw new DomainError('design_prototype_not_found', `设计原型不存在：${cmd.prototypeCode}`);
+      const actorId = await activeActor(db, cmd.principalCode);
+      const forbidden = () => new DomainError('design_prototype_forbidden', '只有原型负责人或项目管理者可以修订');
+      const initial = await assertProjectAccess(db, prototype.project_id, actorId, 'write');
+      if (!canRevise(initial.role, prototype, actorId)) throw forbidden();
+      const data = await db.transaction(async tx => {
+        // Revision and head triggers acquire this exclusive project lock. Take it before any row locks.
+        await lockAggregate(tx, 'project', prototype.project_id);
+        await lockProjectWriteRows(tx, prototype.project_id, actorId);
+        const target = and(eq(prototypes.id, prototype.id), eq(prototypes.project_id, prototype.project_id));
+        const [head] = await tx.select().from(prototypes).where(target).for('update');
+        if (!head) throw new DomainError('design_prototype_not_found', '设计原型不存在或不属于当前项目');
+        const access = await assertProjectAccess(tx, head.project_id, actorId, 'write');
+        if (!canRevise(access.role, head, actorId)) throw forbidden();
+        if (head.status === 'archived') throw new DomainError('design_prototype_archived', '已归档原型不能继续修订');
+        if (cmd.baseRevision !== undefined) {
+          if (!Number.isSafeInteger(cmd.baseRevision) || cmd.baseRevision < 1) {
+            throw new DomainError('design_prototype_revision_invalid', '原型修订号必须是正整数');
+          }
+          if (cmd.baseRevision !== head.current_revision) {
+            throw new DomainError('design_prototype_revision_conflict', '设计原型已更新，请重新加载后合并修改');
+          }
         }
-        await tx.update(schema.designPrototypes).set({
-          title,
-          summary,
-          status,
-          current_revision: nextRevision,
-          updated_at: changedAt,
-        }).where(eq(schema.designPrototypes.id, prototype.id));
+        const title = cmd.title.trim();
+        const changeSummary = cmd.changeSummary.trim();
+        if (!title) throw new DomainError('design_prototype_title_required', '原型标题不能为空');
+        if (!changeSummary) throw new DomainError('design_prototype_change_summary_required', '修订时必须说明本次变更');
+        const inheritHtml = cmd.htmlContent === undefined && cmd.contentKind !== 'file' && cmd.contentKind !== 'url';
+        const inheritFile = cmd.fileContentBase64 === undefined &&
+          (cmd.contentKind === 'file' || (cmd.contentKind === undefined && !cmd.htmlContent?.trim()));
+        const [current] = await tx.select({
+          ...designPrototypeRevisionColumns,
+          html_content: inheritHtml ? revisions.html_content : sql<string>`''`,
+          notes_markdown: cmd.notesMarkdown === undefined ? revisions.notes_markdown : sql<string>`''`,
+          file_content_base64: inheritFile ? revisions.file_content_base64 : sql<null>`null`,
+        }).from(revisions).where(and(eq(revisions.prototype_id, head.id), eq(revisions.revision, head.current_revision)));
+        if (!current) throw new DomainError('design_prototype_revision_missing', '原型当前版本不存在');
+        const content = normalizeDesignPrototypeContent(cmd, current);
+        const notes = cmd.notesMarkdown === undefined ? current.notes_markdown : normalizeNotes(cmd.notesMarkdown);
+        const status = normalizeStatus(cmd.status, head.status);
+        const selected = await resolveRequirements(tx, head.project_id, cmd.requirementCodes ?? []);
+        const changedAt = now();
+        const revision = head.current_revision + 1;
+        await tx.insert(revisions).values({
+          code: createPublicCode(), prototype_id: head.id, revision, ...content, notes_markdown: notes,
+          change_summary: changeSummary, created_by: actorId, created_at: changedAt,
+        });
+        await tx.delete(links).where(eq(links.prototype_id, head.id));
+        await insertLinks(tx, head.id, selected);
+        await tx.update(prototypes).set({ title, summary: cmd.summary.trim(), status,
+          current_revision: revision, updated_at: changedAt }).where(target);
         const audit = {
-          entity_type: 'design_prototype',
-          entity_id: prototype.id,
-          principal_id: principal.id,
-          base_snapshot: prototype.current_revision,
-          from: prototype.status,
-          to: status,
-          action: 'design_prototype.revised',
-          payload: { revision: nextRevision, change_summary: changeSummary, requirement_codes: requirements.map((item) => item.code) },
+          entity_type: 'design_prototype', entity_id: head.id, principal_id: actorId,
+          base_snapshot: head.current_revision, from: head.status, to: status, action: 'design_prototype.revised',
+          payload: { revision, change_summary: changeSummary, requirement_codes: selected.map(item => item.code) },
         };
         assertAuditedChange(audit);
         await insertAudit(tx, toAuditEvent(audit, createPublicCode(), changedAt));
+        return detail(tx, head.code, cmd.principalCode);
       });
-      return await getPrototype(prototype.code, principal.code);
-    } catch (error) {
-      return fail(error);
-    }
+      return { ok: true, data };
+    } catch (error) { return fail(error); }
   }
 
   async function getPrototypeFile(prototypeCode: string, principalCode: string, revision?: number): Promise<TaskResult<{
@@ -410,28 +379,23 @@ export function createDesignPrototypeUseCases(db: Db) {
     bytes: Buffer;
   }>> {
     try {
-      const [prototype, principal] = await Promise.all([
-        findDesignPrototypeByCode(db, prototypeCode), findUserByCode(db, principalCode),
-      ]);
-      if (!prototype) return fail(new DomainError('design_prototype_not_found', `设计原型不存在：${prototypeCode}`));
-      if (!principal || principal.status !== 'active') return fail(new DomainError('user_not_found', `用户不存在：${principalCode}`));
-      if (!await projectMember(db, prototype.project_id, principal.id)) return fail(new DomainError('design_prototype_forbidden', '只有当前项目成员可以下载原型文件'));
-      const version = revision ?? prototype.current_revision;
-      if (!Number.isSafeInteger(version) || version < 1) return fail(new DomainError('design_prototype_revision_invalid', '原型修订号必须是正整数'));
-      const [file] = await db.select({
-        content_kind: schema.designPrototypeRevisions.content_kind,
-        file_name: schema.designPrototypeRevisions.file_name,
-        file_content_base64: schema.designPrototypeRevisions.file_content_base64,
-      }).from(schema.designPrototypeRevisions).where(and(
-        eq(schema.designPrototypeRevisions.prototype_id, prototype.id), eq(schema.designPrototypeRevisions.revision, version),
-      )).limit(1);
-      if (!file || file.content_kind !== 'file' || !file.file_name || file.file_content_base64 === null) {
-        return fail(new DomainError('design_prototype_file_not_found', '指定版本没有可下载的原型文件'));
-      }
-      return { ok: true, data: { file_name: file.file_name, bytes: Buffer.from(file.file_content_base64, 'base64') } };
-    } catch (error) {
-      return fail(error);
-    }
+      const data = await db.transaction(async tx => {
+        const access = accessibleProjects(tx, codeCondition(users, principalCode) ?? sql`false`);
+        const [prototype] = await tx.select({ id: prototypes.id, revision: prototypes.current_revision }).from(prototypes)
+          .innerJoin(access, eq(access.projectId, prototypes.project_id)).where(eq(prototypes.code, prototypeCode.trim())).limit(1);
+        if (!prototype) return denyPrototype(tx, prototypeCode, principalCode, true);
+        const version = revision ?? prototype.revision;
+        if (!Number.isSafeInteger(version) || version < 1) {
+          throw new DomainError('design_prototype_revision_invalid', '原型修订号必须是正整数');
+        }
+        const [file] = await tx.select({ name: revisions.file_name, content: revisions.file_content_base64 })
+          .from(revisions).where(and(eq(revisions.prototype_id, prototype.id), eq(revisions.revision, version),
+            eq(revisions.content_kind, 'file'))).limit(1);
+        if (!file?.name || file.content === null) throw new DomainError('design_prototype_file_not_found', '指定版本没有可下载的原型文件');
+        return { name: file.name, content: file.content };
+      }, readSnapshot);
+      return { ok: true, data: { file_name: data.name, bytes: Buffer.from(data.content, 'base64') } };
+    } catch (error) { return fail(error); }
   }
 
   return { createPrototype, listPrototypes, getPrototype, revisePrototype, getPrototypeFile };

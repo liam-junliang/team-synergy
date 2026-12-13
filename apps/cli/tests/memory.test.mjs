@@ -13,7 +13,7 @@ const cli = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 const line = (type, payload) => JSON.stringify({ type, payload }) + '\n';
 const turn = message => line('event_msg', { type: 'user_message', message });
 
-async function fixture(t, readBrief, readSources, readDocument) {
+async function fixture(t, readBrief, readSources, readDocument, search) {
   const dir = mkdtempSync(path.join(tmpdir(), 'tsp-memory-cli-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cwd = path.join(dir, 'repo');
@@ -89,9 +89,10 @@ async function fixture(t, readBrief, readSources, readDocument) {
       let raw = '';
       for await (const part of request) raw += part;
       const body = JSON.parse(raw);
-      assert.deepEqual(Object.keys(body), ['sources']);
+      assert.deepEqual(Object.keys(body), body.scope ? ['sources', 'scope'] : ['sources']);
+      if (body.scope) assert.ok(['project', 'personal'].includes(body.scope));
       sourceReads.push(body.sources);
-      result = await readSources(body.sources);
+      result = await readSources(body.sources, body.scope);
     } else if (url.pathname === '/projects/P/memory/documents/read') {
       assert.equal(request.method, 'POST');
       let raw = ''; for await (const part of request) raw += part;
@@ -102,7 +103,7 @@ async function fixture(t, readBrief, readSources, readDocument) {
       let raw = '';
       for await (const part of request) raw += part;
       queries.push(JSON.parse(raw));
-      result = [{ state: 'discussion' }];
+      result = search ? await search(queries.at(-1)) : [{ state: 'discussion', scope: queries.at(-1).scope }];
     } else throw Error('Unexpected fixture route ' + url.pathname);
     response.end(JSON.stringify({ ok: true, data: result }));
   });
@@ -330,12 +331,12 @@ test('MCP resolves callers from the device and keeps personal queries scoped', a
   const turnFields = ['turn', 'goal', 'receipt', 'gap', 'needs'];
   const contracts = {
     get_connection_context: [[], []],
-    list_projects: [['query', 'limit'], []],
+    list_projects: [['query', 'limit', 'offset'], []],
     search_memory: [['query', 'scope', 'context_receipt', 'projectCode', 'alternates', 'dateFrom', 'dateTo', 'budgetChars', ...turnFields], ['query']],
     read_memory_brief: [['scope', 'context_receipt', 'projectCode', ...turnFields], ['scope']],
     read_memory_source: [['source', 'scope', 'context_receipt', 'projectCode', ...turnFields], ['source']],
     read_memory_document: [['source', 'offset', 'limit', 'query', 'occurrence', 'projectCode'], ['source']],
-    list_personal_memories: [['status', 'projectCode'], []],
+    list_personal_memories: [['status', 'cursor', 'projectCode'], []],
     read_personal_memory: [['source', 'projectCode'], ['source']],
     list_platform_skills: [['offset', 'limit'], []],
     read_platform_skill: [['skill', 'revision', 'path', 'offset', 'limit'], ['skill', 'revision']],
@@ -350,7 +351,7 @@ test('MCP resolves callers from the device and keeps personal queries scoped', a
     assert.deepEqual((tool.inputSchema.required ?? []).toSorted(), required.toSorted(), name);
     assert.equal(tool.annotations.readOnlyHint, true, name);
   }
-  assert.deepEqual(JSON.parse(replies[2].result.content[0].text), [{ state: 'discussion' }]);
+  assert.deepEqual(JSON.parse(replies[2].result.content[0].text), [{ state: 'discussion', scope: 'personal' }]);
   assert.equal(replies[3].error.code, -32602);
   assert.deepEqual(f.queries, [{ query: '中文', scope: 'personal' }]);
   assert.equal((await f.run(['search', '背景', '--scope', 'project'])).json().ok, true);
@@ -540,6 +541,105 @@ test('tracked MCP restores current authorized source bodies after compaction and
     assert.deepEqual(other.rows, []);
     assert.equal(other.metadata.context_reset, 'new-session');
   }, { TSP_MEMORY_SESSION: 'different-chat' });
+});
+
+const projectEntry = { source: '1'.repeat(20), scope: 'project', state: 'discussed', text: '项目观察' };
+const personalEntry = { source: '2'.repeat(20), scope: 'personal', state: 'preference', text: '私人偏好' };
+
+function scopedMemory(t) {
+  const entries = [projectEntry, personalEntry], calls = [];
+  const data = { entries, calls, searchOverride: undefined };
+  return fixture(t, () => [], (sources, scope) => {
+    calls.push({ scope, sources });
+    return data.entries.filter(row => sources.includes(row.source) && (!scope || scope === row.scope));
+  }, undefined, ({ scope }) => data.searchOverride ?? data.entries.filter(row => !scope || scope === row.scope))
+    .then(f => Object.assign(f, { data }));
+}
+
+function onlyScope(result, expected) {
+  const other = expected.scope === 'project' ? personalEntry : projectEntry;
+  assert.ok(!JSON.stringify(result).includes(other.source), 'a foreign citation escaped its scope');
+  assert.ok(!JSON.stringify(result).includes(other.text), 'a foreign body escaped its scope');
+}
+
+test('receipt revalidation only sends matching references and never discloses changes in another scope', async t => {
+  const f = await scopedMemory(t);
+  await withMcp(f, async rpc => {
+    const first = await memoryRead(rpc, 'search_memory', { query: '全部' });
+    assert.deepEqual(first.rows, [projectEntry, personalEntry]);
+    f.data.entries = [projectEntry, { ...personalEntry, text: '更新的私人偏好' }];
+    const project = await memoryRead(rpc, 'read_memory_brief', { scope: 'project', context_receipt: first.metadata.context_receipt });
+    onlyScope(project, projectEntry);
+    assert.deepEqual(project.rows, []);
+    assert.deepEqual(f.data.calls, [{ scope: 'project', sources: [projectEntry.source] }]);
+    const personal = await memoryRead(rpc, 'search_memory', { query: '个人', scope: 'personal', context_receipt: first.metadata.context_receipt });
+    onlyScope(personal, personalEntry);
+    assert.deepEqual(personal.rows, [f.data.entries[1]]);
+    assert.deepEqual(f.data.calls.at(-1), { scope: 'personal', sources: [personalEntry.source] });
+    f.data.searchOverride = [personalEntry];
+    const forged = await rpc('tools/call', { name: 'search_memory', arguments: { query: '项目', scope: 'project' } });
+    assert.equal(forged.result.isError, true);
+    assert.match(forged.result.content[0].text, /memory_invalid_sources/);
+    onlyScope(forged, projectEntry);
+  });
+});
+
+test('tracked MCP restores each scope independently after compaction and restart, retaining the other branch', async t => {
+  const f = await scopedMemory(t);
+  const session = 'two-scopes', env = { TSP_MEMORY_SESSION: session };
+  await withMcp(f, async rpc => {
+    const first = await memoryRead(rpc, 'search_memory', { query: '全部' });
+    assert.deepEqual(first.rows, [projectEntry, personalEntry]);
+    assert.equal((await f.run(['context', 'reset', '--session', session, '--reason', 'compaction'])).code, 0);
+    const project = await memoryRead(rpc, 'read_memory_brief', { scope: 'project', context_receipt: first.metadata.context_receipt });
+    onlyScope(project, projectEntry);
+    assert.deepEqual(project.rows, [projectEntry]);
+    assert.deepEqual(project.metadata.restored_sources, [projectEntry.source]);
+    assert.equal(project.metadata.context_reset, 'compaction');
+    const personal = await memoryRead(rpc, 'read_memory_brief', { scope: 'personal', context_receipt: project.metadata.context_receipt });
+    onlyScope(personal, personalEntry);
+    assert.deepEqual(personal.rows, [personalEntry]);
+    assert.deepEqual(personal.metadata.restored_sources, [personalEntry.source]);
+    assert.equal(personal.metadata.context_reset, 'compaction');
+    assert.deepEqual(f.data.calls, [{ scope: 'project', sources: [projectEntry.source] }, { scope: 'personal', sources: [personalEntry.source] }]);
+  }, env);
+  await withMcp(f, async rpc => {
+    const personal = await memoryRead(rpc, 'read_memory_source', { scope: 'personal', source: personalEntry.source });
+    onlyScope(personal, personalEntry);
+    assert.equal(personal.metadata.context_reset, 'process_restart');
+    assert.deepEqual(personal.metadata.unavailable_sources, []);
+    assert.equal((await f.run(['context', 'inspect', '--session', session])).json().data.sourceCount, 2);
+    const project = await memoryRead(rpc, 'read_memory_brief', { scope: 'project' });
+    onlyScope(project, projectEntry);
+    assert.deepEqual(project.rows, [projectEntry]);
+    assert.equal(project.metadata.context_reset, 'process_restart');
+  }, env);
+});
+
+test('legacy scope-less checkpoints are revalidated in the selected scope without disclosing or deleting unknown references', async t => {
+  const f = await scopedMemory(t);
+  const session = 'legacy-scopes', env = { TSP_MEMORY_SESSION: session };
+  await withMcp(f, rpc => memoryRead(rpc, 'search_memory', { query: '全部' }), env);
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(path.dirname(f.authFile), 'memory-working-context.sqlite'));
+  try {
+    const refs = JSON.parse(db.prepare('select sources_json from working_contexts').get().sources_json);
+    assert.equal(refs.length, 2);
+    db.prepare('update working_contexts set sources_json=?').run(JSON.stringify(refs.map(({ source, version }) => ({ source, version }))));
+  } finally { db.close(); }
+  await withMcp(f, async rpc => {
+    const project = await memoryRead(rpc, 'read_memory_source', { source: projectEntry.source });
+    onlyScope(project, projectEntry);
+    assert.deepEqual(project.rows, [projectEntry]);
+    assert.deepEqual(project.metadata.unavailable_sources, []);
+    assert.deepEqual(f.data.calls[0], { scope: undefined, sources: [projectEntry.source] });
+    assert.equal(f.data.calls[1].scope, 'project');
+    const personal = await memoryRead(rpc, 'read_memory_brief', { scope: 'personal' });
+    onlyScope(personal, personalEntry);
+    assert.deepEqual(personal.rows, [personalEntry]);
+    assert.deepEqual(personal.metadata.restored_sources, [personalEntry.source]);
+    assert.deepEqual(f.data.calls.at(-1), { scope: 'personal', sources: [personalEntry.source] });
+  }, env);
 });
 
 test('tracked MCP rejects an in-flight result when the host resets its epoch, then recovers on retry', async t => {

@@ -203,7 +203,7 @@ async function main() {
           await withMemoryRpc(arms[i].member,async rpc=>{
             const before=await rpc('tools/call',{name:'read_memory_brief',arguments:{scope:'project'}});
             assert.ok(JSON.parse(before.result.content[0].text).length>0);
-            await invoke(arms[i].member,['project','bind',f.foreign.code]);
+            await invoke(arms[i].member,['project','bind',f.foreign.code,'--replace',f.projectCode]);
             const rejected=await rpc('tools/call',{name:'read_memory_brief',arguments:{scope:'project'}});
             assert.equal(rejected.result?.isError,true);
             assert.match(rejected.result.content[0].text,/memory_binding_changed/u);

@@ -1,11 +1,16 @@
 import { useRef, useState, type ReactNode } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
+import { DraftChanges } from './DraftChanges';
+import { projectReadErrors } from './taskRefresh';
 import { createTestAsset, reviseTestAsset, listProjectRepositories, type TestAssetDetail, type TestAssetContent, type TestGit } from './api';
 import { useLocale } from './useLocale';
 import { t } from './i18n';
 import { MarkdownDocument } from './MarkdownDocument';
-import { TestAssociations, TestField, TestSelect, TestTags, TestVersionedReader, TestingEditorDialog, TestingError, useTestingSave } from './TestingShared';
-import { downloadTestFile, readTestFile, safeTestUrl, splitTestTags, testAssetDraft, testAssetWriteContent, testFilePreview, TEST_PURPOSE_LABELS, TEST_STORAGE_LABELS } from './testing';
+import { TestAssociations, TestCommitField, TestField, TestFieldHint, TestSelect, TestTags, TestVersionedReader, TestingEditorDialog, TestingError, useTestingMutation, useTestingRevision } from './TestingShared';
+import { downloadTestFile, readTestFile, safeTestUrl, describeTestField, testCommitError, testAssetDraft, testAssetFields, TEST_ASSET_FIELDS, testAssetWriteContent, testFilePreview, TEST_PURPOSE_LABELS, TEST_STORAGE_LABELS } from './testing';
+import { ProjectRepositoriesDialog } from './ProjectRepositoriesDialog';
+import { RequestProjectSetup } from './FeatureSetup';
+import { useProjectAccess } from './useProjectAccess';
 
 export function TestAssetContentView({ asset }: { asset: TestAssetContent }) {
   const file = asset.file;
@@ -18,23 +23,38 @@ export function TestAssetContentView({ asset }: { asset: TestAssetContent }) {
     {asset.content && <MarkdownDocument content={asset.content} />}
   </>;
 }
-export function TestAssetReader({ document, onEdit, embedded = false, renderNotice, requestedRevision }: { document: TestAssetDetail; onEdit: () => void; embedded?: boolean; renderNotice?: (revision: number) => ReactNode; requestedRevision?: number }) {
+export function TestAssetReader({ document, onEdit, embedded = false, renderNotice, requestedRevision, onRevisionChange }: { document: TestAssetDetail; onEdit: () => void; embedded?: boolean; renderNotice?: (revision: number) => ReactNode; requestedRevision?: number; onRevisionChange?: (revision: number | null) => void }) {
   useLocale();
-  return <TestVersionedReader document={document} category={t('测试资料')} onEdit={onEdit} embedded={embedded} renderNotice={renderNotice} requestedRevision={requestedRevision} render={view => <TestAssetContentView asset={view} />} />;
+  return <TestVersionedReader document={document} category="asset" onEdit={onEdit} embedded={embedded} renderNotice={renderNotice} requestedRevision={requestedRevision} onRevisionChange={onRevisionChange} render={view => <TestAssetContentView asset={view} />} />;
 }
 const emptyGit: TestGit = { repository_code: '', path: '', ref: '', commit: '', command: '', setup: '' };
-export function TestAssetEditor({ projectCode, initial, onClose, onSaved }: { projectCode: string; initial?: TestAssetDetail; onClose: () => void; onSaved: (document: TestAssetDetail) => Promise<void> | void }) {
+export function TestAssetEditor({ projectCode, initial, latest = initial, onClose, onSaved }: {
+  projectCode: string; initial?: TestAssetDetail; latest?: TestAssetDetail;
+  onClose: () => void; onSaved: (document: TestAssetDetail) => Promise<void> | void;
+}) {
   useLocale();
-  const [draft, setDraft] = useState(() => testAssetDraft(initial));
-  const [changeSummary, setChangeSummary] = useState('');
-  const [tags, setTags] = useState(draft.tags.join(', '));
+  const { base, draft, content, setDraft, tags, setTags, changeSummary, setChangeSummary, valid, newer, dirty, blocked, merge, associations }
+    = useTestingRevision<TestAssetContent>(projectCode, initial, latest, testAssetDraft);
   const [fileError, setFileError] = useState('');
   const [uploading, setUploading] = useState(false);
   const [preview, setPreview] = useState(false);
   const fileSequence = useRef(0);
-  const repositories = useQuery({ queryKey: ['project-repositories', projectCode], queryFn: () => listProjectRepositories(projectCode) });
-  const refreshSaved = useTestingSave(projectCode, 'test-asset');
-  const mutation = useMutation({ mutationFn: () => { const input = testAssetWriteContent({ ...draft, tags: splitTestTags(tags) }); return initial ? reviseTestAsset(initial.code, { ...input, base_revision: initial.current_revision, change_summary: changeSummary }) : createTestAsset(projectCode, input); }, onSuccess: saved => { refreshSaved(saved); return onSaved(saved); } });
+  const [addingRepository, setAddingRepository] = useState(false);
+  const { project, canManage, canWrite, keepManageDraft } = useProjectAccess(projectCode);
+  const commitBox = useRef<HTMLInputElement>(null);
+  const urlBox = useRef<HTMLInputElement>(null);
+  const repositoryBox = useRef<HTMLSelectElement>(null);
+  const repositories = useQuery({ queryKey: ['project-repositories', projectCode], queryFn: () => listProjectRepositories(projectCode),
+    enabled: Boolean(valid) && draft.storage_kind === 'git' });
+  const choices = projectReadErrors([repositories]).failed ? [] : repositories.data?.filter(repo => repo.project_code === projectCode) ?? [];
+  const { mutation, conflict, refresh, save } = useTestingMutation({
+    projectCode, key: 'test-asset', code: base.code, revision: base.revision, onSaved, onClose,
+    input: { content: testAssetWriteContent(content), changeSummary },
+    write: ({ content, changeSummary }, revision) => base.code && revision !== undefined
+      ? reviseTestAsset(base.code, { ...content, base_revision: revision, change_summary: changeSummary })
+      : createTestAsset(projectCode, content),
+  });
+  if (!valid) return null;
   const set = <K extends keyof TestAssetContent>(key: K, value: TestAssetContent[K]) => setDraft(current => ({ ...current, [key]: value }));
   const gitSet = (key: keyof TestGit, value: string) => set('git', { ...(draft.git ?? emptyGit), [key]: value });
   async function upload(file?: File) {
@@ -42,9 +62,70 @@ export function TestAssetEditor({ projectCode, initial, onClose, onSaved }: { pr
     const sequence = ++fileSequence.current; setUploading(true); setFileError('');
     try { const payload = await readTestFile(file); if (sequence === fileSequence.current) setDraft(current => ({ ...current, file: payload, title: current.title || file.name })); } catch (error) { if (sequence === fileSequence.current) setFileError(error instanceof Error ? error.message : String(error)); } finally { if (sequence === fileSequence.current) setUploading(false); }
   }
-  return <TestingEditorDialog id="test-asset-editor" title={initial ? '编辑测试资料' : '新建测试资料'} onClose={onClose} onSubmit={() => mutation.mutate()} pending={mutation.isPending || uploading} error={mutation.error || fileError} submitLabel={initial ? '保存新版本' : '保存测试资料'} disabled={!draft.title.trim() || (Boolean(initial) && !changeSummary.trim())}><TestField label={t('标题')}><input autoFocus required className="form-control w-full" value={draft.title} onChange={event => set('title', event.target.value)} /></TestField><TestField label={t('摘要')}><textarea className="form-control w-full" rows={2} value={draft.summary} onChange={event => set('summary', event.target.value)} /></TestField><div className="grid gap-4 sm:grid-cols-2"><TestSelect label={t('资料用途')} value={draft.purpose} values={TEST_PURPOSE_LABELS} onChange={value => set('purpose', value as TestAssetContent['purpose'])} /><TestSelect label={t('资料来源')} value={draft.storage_kind} values={TEST_STORAGE_LABELS} onChange={value => { fileSequence.current++; setUploading(false); set('storage_kind', value as TestAssetContent['storage_kind']); }} /></div>
-    {draft.storage_kind === 'url' && <TestField label={t('URL 链接')}><input type="url" required className="form-control w-full" value={draft.url ?? ''} onChange={event => set('url', event.target.value)} placeholder="https://" /></TestField>}
+  const gitSource = draft.storage_kind === 'git';
+  const context = project.data?.code === projectCode ? project.data : undefined;
+  const allowRegistration = context && keepManageDraft && !choices.some(repo => repo.can_manage === false);
+  const missingRepository = gitSource && !choices.some(repo => repo.code === draft.git?.repository_code);
+  const commitError = gitSource && testCommitError(draft.git?.commit);
+  const urlError = draft.storage_kind === 'url' && draft.url && (draft.url.length > 4096
+    ? t('资料链接最多 4096 个字符。') : !safeTestUrl(draft.url) ? t('请填写不含账号和密码的 HTTP 或 HTTPS 链接。') : undefined);
+  const invalidSource = (draft.storage_kind === 'file' && (!draft.file || Boolean(fileError)))
+    || (draft.storage_kind === 'url' && (!draft.url || Boolean(urlError)))
+    || (gitSource && (!repositories.isSuccess || missingRepository || Boolean(commitError)));
+  const hint = commitError ? <TestFieldHint target={commitBox} action={t('检查 Commit')} />
+    : urlError ? <TestFieldHint target={urlBox} action={t('检查资料链接')} message={urlError} />
+    : missingRepository && choices.length > 0 && <TestFieldHint target={repositoryBox} action={t('选择项目仓库')} />;
+  const editor = <TestingEditorDialog id="test-asset-editor" title={initial ? '编辑测试资料' : '新建测试资料'} hint={hint}
+    dirty={dirty || uploading} onClose={onClose} onSubmit={save} pending={mutation.isPending || uploading}
+    reads={gitSource ? [...associations, project, repositories] : [...associations]}
+    error={(!conflict && mutation.error) || fileError} retryConflict={conflict && !newer ? refresh : undefined}
+    submitLabel={initial ? '保存新版本' : '保存测试资料'} disabled={blocked || conflict || invalidSource}>
+    {newer && <DraftChanges key={newer.current_revision} revision={newer.current_revision} labels={TEST_ASSET_FIELDS}
+      base={testAssetFields(base.values)} draft={testAssetFields(content)} latest={testAssetFields(testAssetDraft(newer))}
+      format={describeTestField} onMerge={({ source, ...fields }) => {
+        if (uploading) return;
+        merge({ ...fields, ...source });
+        setFileError('');
+        mutation.reset();
+      }} />}
+    <TestField label={t('标题')}><input autoFocus required className="form-control w-full" value={draft.title} onChange={event => set('title', event.target.value)} /></TestField><TestField label={t('摘要')}><textarea className="form-control w-full" rows={2} value={draft.summary} onChange={event => set('summary', event.target.value)} /></TestField><div className="grid gap-4 sm:grid-cols-2"><TestSelect label={t('资料用途')} value={draft.purpose} values={TEST_PURPOSE_LABELS} onChange={value => set('purpose', value as TestAssetContent['purpose'])} /><TestSelect label={t('资料来源')} value={draft.storage_kind} values={TEST_STORAGE_LABELS} onChange={value => { fileSequence.current++; setUploading(false); setFileError(''); set('storage_kind', value as TestAssetContent['storage_kind']); }} /></div>
+    {draft.storage_kind === 'url' && <TestField label={t('URL 链接')}><input type="url" required ref={urlBox} aria-invalid={Boolean(urlError)} className="form-control w-full" value={draft.url ?? ''} onChange={event => set('url', event.target.value)} placeholder="https://" /></TestField>}
     {draft.storage_kind === 'file' && <TestField label={t('上传测试文件')}><input type="file" className="form-control w-full" onChange={event => void upload(event.target.files?.[0])} /><span className="mt-2 block text-xs leading-5 text-slate-500">{t('最大 6 MiB。文件仅存储和下载，不会自动运行。')}{draft.file && <span className="block break-all">{draft.file.file_name} · {(draft.file.size_bytes / 1024).toFixed(1)} KiB</span>}</span></TestField>}
-    {draft.storage_kind === 'git' && <div className="space-y-4 rounded-xl border border-slate-200 p-4"><TestField label={t('项目仓库')}><select required className="form-control w-full" value={draft.git?.repository_code ?? ''} onChange={event => gitSet('repository_code', event.target.value)}><option value="">{t('选择仓库')}</option>{(repositories.data ?? []).map(repo => <option key={repo.code} value={repo.code}>{repo.name}</option>)}</select><span className="mt-1 block text-xs font-normal text-slate-500">{t('可使用项目现有仓库，独立测试仓库请先在项目中登记。')}</span></TestField><TestingError error={repositories.error} /><TestField label={t('目录或文件')}><input className="form-control w-full" value={draft.git?.path ?? ''} onChange={event => gitSet('path', event.target.value)} placeholder="tests/" /></TestField><div className="grid gap-4 sm:grid-cols-2"><TestField label={t('分支 / Tag')}><input className="form-control w-full" value={draft.git?.ref ?? ''} onChange={event => gitSet('ref', event.target.value)} /></TestField><TestField label={t('固定 Commit')}><input className="form-control w-full font-mono" value={draft.git?.commit ?? ''} onChange={event => gitSet('commit', event.target.value)} /></TestField></div><TestField label={t('运行命令')}><textarea className="form-control w-full font-mono" rows={2} value={draft.git?.command ?? ''} onChange={event => gitSet('command', event.target.value)} /></TestField><TestField label={t('依赖与准备说明')}><textarea className="form-control w-full" rows={3} value={draft.git?.setup ?? ''} onChange={event => gitSet('setup', event.target.value)} /></TestField></div>}
-    <TestField label={t('Markdown 说明')}><textarea className="form-control w-full font-mono" rows={9} value={draft.content} onChange={event => set('content', event.target.value)} /></TestField><button type="button" className="ui-context-action" aria-expanded={preview} onClick={() => setPreview(!preview)}>{t(preview ? '收起预览' : '预览资料')}</button>{preview && <div className="space-y-4 rounded-xl border border-slate-200 p-4"><TestAssetContentView asset={testAssetWriteContent(draft)} /></div>}<TestField label={t('标签（逗号分隔）')}><input className="form-control w-full" value={tags} onChange={event => setTags(event.target.value)} /></TestField><TestAssociations projectCode={projectCode} moduleCode={draft.module_code} requirements={draft.requirement_codes} onModule={value => set('module_code', value)} onRequirements={value => set('requirement_codes', value)} />{initial && <TestField label={t('变更说明')}><input required className="form-control w-full" value={changeSummary} onChange={event => setChangeSummary(event.target.value)} /><span className="mt-1 block text-xs font-normal text-slate-500">{t('基于 r{revision} 保存；冲突时请保留草稿并重新读取最新版本。', { revision: initial.current_revision })}</span></TestField>}</TestingEditorDialog>;
+    {draft.storage_kind === 'git' && <div className="space-y-4 rounded-xl border border-slate-200 p-4">
+      {choices.length > 0 && <TestField label={t('项目仓库')}>
+        <select required ref={repositoryBox} className="form-control w-full" value={draft.git?.repository_code ?? ''}
+          onChange={event => gitSet('repository_code', event.target.value)}>
+          <option value="">{t('选择仓库')}</option>
+          {choices.map(repo => <option key={repo.code} value={repo.code}>
+            {repo.name}{repo.status === 'archived' && ' · ' + t('已归档')}
+          </option>)}
+        </select>
+      </TestField>}
+      {repositories.isPending && <p className="ui-help" role="status">{t('正在读取代码仓库…')}</p>}
+      {repositories.isSuccess && canManage && allowRegistration ? <div className="space-y-2">
+        <p className="ui-help">{t(choices.length ? '可使用项目现有仓库，独立测试仓库请先在项目中登记。'
+          : '项目尚未登记仓库。可在这里添加，当前资料草稿会保留。')}</p>
+        <button className="ui-button ui-button-secondary" type="button" onClick={() => setAddingRepository(true)}>
+          {t('新增代码仓库')}
+        </button>
+      </div> : repositories.isSuccess && !choices.length && context && canWrite &&
+        <RequestProjectSetup project={context} purpose="test-repository" refreshing={repositories.isFetching} refresh={() => void repositories.refetch()} />}
+      <TestField label={t('目录或文件')}><input className="form-control w-full" value={draft.git?.path ?? ''} onChange={event => gitSet('path', event.target.value)} placeholder="tests/" /></TestField>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <TestField label={t('分支 / Tag')}><input className="form-control w-full" value={draft.git?.ref ?? ''} onChange={event => gitSet('ref', event.target.value)} /></TestField>
+        <TestCommitField inputRef={commitBox} label={t('固定 Commit')} value={draft.git?.commit ?? ''} onChange={value => gitSet('commit', value)} />
+      </div>
+      <TestField label={t('运行命令')}><textarea className="form-control w-full font-mono" rows={2} value={draft.git?.command ?? ''} onChange={event => gitSet('command', event.target.value)} /></TestField>
+      <TestField label={t('依赖与准备说明')}><textarea className="form-control w-full" rows={3} value={draft.git?.setup ?? ''} onChange={event => gitSet('setup', event.target.value)} /></TestField>
+    </div>}
+    <TestField label={t('Markdown 说明')}><textarea className="form-control w-full font-mono" rows={9} value={draft.content} onChange={event => set('content', event.target.value)} /></TestField><button type="button" className="ui-context-action" aria-expanded={preview} onClick={() => setPreview(!preview)}>{t(preview ? '收起预览' : '预览资料')}</button>{preview && <div className="space-y-4 rounded-xl border border-slate-200 p-4"><TestAssetContentView asset={testAssetWriteContent(draft)} /></div>}<TestField label={t('标签（逗号分隔）')}><input className="form-control w-full" value={tags} onChange={event => setTags(event.target.value)} /></TestField><TestAssociations sources={associations} moduleCode={draft.module_code} requirements={draft.requirement_codes} onModule={value => set('module_code', value)} onRequirements={value => set('requirement_codes', value)} />{initial && <TestField label={t('变更说明')}><input required className="form-control w-full" value={changeSummary} onChange={event => setChangeSummary(event.target.value)} /><span className="mt-1 block text-xs font-normal text-slate-500">{t('基于第 {value0} 版创建新版本，保留已有历史。', { value0: String(base.revision) })}</span></TestField>}</TestingEditorDialog>;
+  if (!(addingRepository && gitSource && allowRegistration && context)) return editor;
+  return <>{editor}
+    <ProjectRepositoriesDialog project={context} retry={!canManage ? () => void project.refetch() : undefined}
+      onClose={() => setAddingRepository(false)} onCreated={repository => {
+        if (repository.project_code !== projectCode || !repository.code || repository.status !== 'active') return;
+        gitSet('repository_code', repository.code);
+        setAddingRepository(false);
+      }} />
+  </>;
 }

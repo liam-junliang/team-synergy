@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+}
+
 @layer base {
   body {
     @apply bg-slate-50 text-sm leading-6 text-slate-900 antialiased;
@@ -9,10 +13,80 @@
 /* Tailwind preflight owns the control reset. Keep shared styles below utilities. */
 @layer components {
 
+.workspace-header {
+  @apply relative z-40 grid shrink-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 border-b border-slate-200 bg-slate-950 px-3 pt-2 text-white shadow-sm sm:px-5 xl:grid-cols-[auto_minmax(0,1fr)_auto] xl:px-6 xl:py-2;
+}
+
+.workspace-navigation {
+  @apply col-span-2 row-start-2 flex min-w-0 items-center gap-1.5 xl:col-span-1 xl:col-start-2 xl:row-start-1;
+}
+
+.workspace-scroll {
+  @apply min-w-0 flex-1 overflow-x-auto overscroll-x-contain;
+  scrollbar-width: none;
+}
+
+.workspace-links {
+  @apply relative flex w-max whitespace-nowrap;
+  & > a {
+    @apply inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-2 text-sm font-medium text-slate-300 transition hover:text-white focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-cyan-400;
+  }
+  & > a[aria-current] { @apply border-cyan-400 text-white; }
+  /* Keep intrinsic widths measurable on resize while removing clipped links from tab order. */
+  & > a[data-overflowed] { @apply invisible absolute left-0 top-0 w-max; }
+}
+
+@media (80rem <= width < 100rem) {
+  :lang(en) .workspace-links > a { @apply px-1.5; }
+}
+
+/* Keep the current destination and essential shortcuts. The directory always lists every page. */
+@media (width < 40rem) {
+  .workspace-links > a { @apply px-2; }
+  .workspace-links:has(a[aria-current]) > a:not(:first-child, [aria-current], [data-quick]),
+  .workspace-links:has(a[data-quick]) > a:first-child { display: none; }
+  :lang(en) .workspace-links > a { @apply px-1.5 text-xs; }
+}
+
+.workspace-directory {
+  @apply grid grid-cols-2 gap-2 text-sm;
+  & > a { @apply flex min-h-11 items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-center font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-cyan-600; }
+  & > a[aria-current] { @apply border-cyan-300 bg-cyan-50 text-cyan-900; }
+}
+
+.task-board-columns {
+  @apply grid min-w-0 items-start gap-3 sm:grid-cols-2;
+  @media (width >= 64rem) {
+    @apply overflow-x-auto overscroll-x-contain pb-3;
+    grid-template-columns: repeat(var(--column-count), minmax(14rem, 1fr));
+  }
+}
+
+.ui-surface {
+  @apply min-w-0 rounded-2xl border border-slate-200 bg-white shadow-sm;
+}
+
+.ui-page-title {
+  @apply min-w-0 text-xl font-bold leading-7 tracking-tight text-slate-950 sm:text-2xl sm:leading-8;
+  overflow-wrap: anywhere;
+}
+
+.ui-page-description {
+  @apply mt-1 text-sm leading-6 text-slate-600;
+  overflow-wrap: anywhere;
+}
+
+.ui-section-title { @apply text-base font-semibold leading-6 text-slate-900; }
+.ui-next-action { @apply inline-flex items-center gap-1 text-xs font-semibold leading-5 text-cyan-700 hover:text-cyan-900 hover:underline focus-visible:outline-cyan-600; }
+
+
 /* The list/search split is shared by standalone document workbenches.
    Sticky elements need an unpadded scrollport; page padding belongs to its content. */
 .document-library-sidebar {
   @apply flex max-h-[28rem] min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm;
+  @media (width < 80rem) {
+    &[data-open="false"] { display: none; }
+  }
   @media (width >= 80rem) {
     @apply sticky top-0;
     height: clamp(20rem, calc(100dvh - 15.5rem), 49rem);
@@ -138,6 +212,11 @@ select.form-control {
 
 .markdown-document :where([id], [data-source-line]) {
   scroll-margin-top: calc(var(--document-reader-header-height, 0px) + 1.5rem);
+}
+
+.markdown-document [data-source-line]:focus {
+  outline: 2px solid var(--color-cyan-600);
+  outline-offset: 3px;
 }
 
 .markdown-document h1 { @apply text-2xl leading-8; }

@@ -102,7 +102,7 @@ const parents = {
   system_agent_jobs: 'project_id:projects document_id:project_documents requester_id:users applied_by:users',
   system_settings: 'updated_by:users',
   task_dependencies: 'task_id:tasks depends_on_task_id:tasks',
-  task_requirements: 'task_id:tasks requirement_id:requirements source_requirement_revision_id:requirement_revisions',
+  task_requirements: 'task_id:tasks requirement_id:requirements source_requirement_revision_id:requirement_revisions source_document_revision_id:requirement_document_revisions',
   task_handovers: 'task_id:tasks source_run_id:runs target_principal_id:users source_device_id:devices context_snapshot_id:context_snapshots target_run_id:runs target_device_id:devices published_by:users supersedes_handover_id:task_handovers',
   task_web_reviews: 'task_id:tasks artifact_id:artifacts submission_event_id:audit_events reviewer_principal_id:users evidence_id:evidences',
   task_web_submissions: 'task_id:tasks artifact_id:artifacts evidence_id:evidences author_principal_id:users registrar_principal_id:users',

@@ -53,11 +53,12 @@ GRANT USAGE ON SCHEMA tsp_test_guard TO tsp_test_runner;
 GRANT EXECUTE ON FUNCTION tsp_test_guard.identity(),tsp_test_guard.claim_fixture(text,text) TO tsp_test_runner;
 `;
 
-export async function provisionTestPostgres({ runtimeFile = defaultRuntimeFile, ci = false } = {}) {
+export async function provisionTestPostgres({ runtimeFile = process.env.TSP_TEST_RUNTIME_FILE ?? defaultRuntimeFile, ci = false } = {}) {
   clearInheritedPostgresEnvironment();
   runtimeFile = path.resolve(runtimeFile);
   const runtimeRoot = path.dirname(runtimeFile);
-  if (existsSync(runtimeFile)) {
+  // A worktree can reuse a registered cluster. Never bootstrap at an override path.
+  if (process.env.TSP_TEST_RUNTIME_FILE !== undefined || existsSync(runtimeFile)) {
     const config = loadTestRuntime(runtimeFile);
     let client = new pg.Client({ connectionString: testAdminUrl(config), connectionTimeoutMillis: 3000 });
     try { await client.connect(); }

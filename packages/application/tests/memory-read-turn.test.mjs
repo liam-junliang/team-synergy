@@ -205,3 +205,26 @@ test('action exhaustion and fixed expiry stop execution and old rows are cleaned
     assert.equal((await q('select count(*)::int as n from memory_read_turns')).n, 1);
     await assert.rejects(cases.step({ ...command, input: input(search('deleted receipt'), next.receipt) }, failRead), { code: 'memory_read_turn_invalid' });
   }));
+
+test('a tight search budget suggests a usable original and changing the budget can reveal the deferred evidence',
+  { skip: !database }, async () => withIntegrityFixture(database, 'turnadjustbudget', async db => {
+    const { command, input, cases } = await fixture(db);
+    const material = { source, sourceKind: 'project_material', scope: 'project', state: 'documented', text: '目录卡说明'.repeat(220) };
+    const query = search('复核当前来源', { budgetChars: 800 });
+    const initial = await cases.step({ ...command, input: input(query, undefined, { needs: ['project_original'] }) }, async () => [material]);
+    assert.equal(initial.evidence[0].kind, 'deferred');
+    const target = initial.evidence[0].data.lookup;
+    assert.equal(target.kind, 'material');
+    assert.deepEqual(initial.proof.available, [target]);
+    assert.deepEqual(initial.proof.missing, ['project_original']);
+    const larger = await cases.step({ ...command, input: input({ ...query, budgetChars: 2000 }, initial.receipt) }, async () => [material]);
+    assert.equal(larger.evidence[0]?.kind, 'navigation');
+    assert.equal(larger.remaining.calls, initial.remaining.calls - 1);
+    const duplicate = await cases.step({ ...command, input: input({ ...query, budgetChars: 2000 }, larger.receipt) },
+      async () => assert.fail('the same budget and query should still be deduplicated'));
+    assert.equal(duplicate.status, 'duplicate');
+    assert.equal(duplicate.remaining.calls, larger.remaining.calls);
+    const original = await cases.step({ ...command, input: input(target, duplicate.receipt) },
+      async () => [{ ...material, text: '当前项目交接原文。', range: { offset: 0, nextOffset: null } }]);
+    assert.deepEqual(original.proof.citations, { project_original: source });
+  }));

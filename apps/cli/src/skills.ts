@@ -4,11 +4,12 @@ import type { ProjectSkillManifest, ProjectSkills, SkillDetail } from '@team-syn
 import { existsSync, lstatSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import type { ApiResult, createApiClient } from './api-client.js';
-import { identifyBoundProject } from './project-binding.js';
+import { identifyBoundProject, resolveWorkspaceProjectCode } from './project-binding.js';
 import { assertSkillPathAncestors, readSkillDirectory, syncSkillManifest, validateSkillFiles, skillPackageHash } from './skill-sync.js';
 
 interface Context {
   requireApiClient: () => ReturnType<typeof createApiClient>;
+  requireAuthApiUrl: () => string;
   resolveProjectCode: (explicit?: string) => Promise<string>;
   printResult: (result: ApiResult<unknown>) => void;
   failResult: (error: unknown) => { ok: false; error: { code: string; message: string; details?: unknown } };
@@ -187,19 +188,26 @@ export function registerSkillCommands(program: Command, context: Context): void 
   }
   for (const action of ['manifest', 'sync'] as const) {
     const command = skill.command(action).description(action === 'manifest' ? '读取确切版本清单；撤销授权会拒绝交付整个清单' : '校验并同步到工作区 .tsp/skills，保留本地修改；不改变平台版本选择')
-      .option('--project <project_code>', '默认当前目录绑定项目').option('--run <run_code>', '使用 Run 固定清单与独立目录，不跟随项目升级');
-    if (action === 'sync') command.option('--workspace <directory>', '目标工作区，默认当前目录').option('--check', '只检查差异与冲突，不写文件');
+      .option('--project <project_code>', action === 'sync' ? '默认使用目标工作区或其上级目录的项目绑定' : '默认当前目录绑定项目')
+      .option('--run <run_code>', '使用 Run 固定清单与独立目录，不跟随项目升级');
+    if (action === 'sync') command.option('--workspace <directory>', '目标工作区，默认当前目录。已有绑定须与项目和平台一致').option('--check', '只检查差异与冲突，不写文件');
     command.action((opts: Options) => run(async () => {
       const runCode = text(opts, 'run');
       if (runCode && (text(opts, 'project') || !/^[0-9A-HJKMNP-TV-Z]{20}$/.test(runCode))) throw new DomainError('skill_argument_invalid', '--run 必须是公开编码，不能同时指定 --project');
       const workspace = path.resolve(text(opts, 'workspace') ?? process.cwd());
-      const projectCode = runCode ? undefined : text(opts, 'workspace') && !text(opts, 'project')
-        ? identifyBoundProject(workspace)?.binding.project_code : await context.resolveProjectCode(text(opts, 'project'));
+      const target = runCode ? path.join(workspace, '.agent', 'runs', runCode) : workspace;
+      const requested = text(opts, 'project')?.trim() || undefined;
+      const apiUrl = action === 'sync' ? context.requireAuthApiUrl() : '';
+      if (action === 'sync') assertSkillPathAncestors(target);
+      const projectCode = action === 'sync' ? resolveWorkspaceProjectCode(target, requested, apiUrl, 'sync')
+        : runCode ? undefined : await context.resolveProjectCode(requested);
       if (!runCode && !projectCode) throw new DomainError('project_code_required', '目标工作区未绑定项目，请显式指定 --project');
       const manifest = unwrap(await call<ProjectSkillManifest>('GET', runCode ? `/runs/${code(runCode)}/skills` : `/projects/${code(projectCode ?? '')}/skills/manifest`));
-      if (projectCode && manifest.project_code !== projectCode) throw new DomainError('skill_manifest_invalid', '服务端清单的项目与请求不一致');
+      if (!runCode && manifest.project_code !== projectCode) throw new DomainError('skill_manifest_invalid', '服务端清单的项目与请求不一致');
       if (action === 'manifest') return { ok: true, data: manifest };
-      return { ok: true, data: syncSkillManifest(runCode ? path.join(workspace, '.agent', 'runs', runCode) : workspace, manifest, { check: opts.check === true, createRoot: !!runCode }) };
+      // A Run reveals its project in the manifest. A binding can also change while the request is in flight.
+      resolveWorkspaceProjectCode(target, manifest.project_code, apiUrl, 'sync');
+      return { ok: true, data: syncSkillManifest(target, manifest, { check: opts.check === true, createRoot: !!runCode }) };
     }));
   }
 }

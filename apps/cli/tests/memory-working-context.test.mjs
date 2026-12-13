@@ -59,6 +59,22 @@ test('epoch changes, clear and concurrent reads cannot checkpoint an obsolete in
   assert.deepEqual((await s.read()).sources, [ref(1)]);
 });
 
+test('scoped checkpoint commits only replace or withdraw matching references and validate scope without increasing the 40-source budget', async t => {
+  const store = fixture(t).store();
+  const project = { ...ref(1), scope: 'project' }, personal = { ...ref(2), scope: 'personal' };
+  await store.commit(await store.read(), [project, personal, ref(3)], []);
+  await store.commit(await store.read(), [], [project.source, personal.source, source(3)], 'project');
+  assert.deepEqual((await store.read()).sources, [personal, ref(3)]);
+  for (const invalid of [personal, { ...personal, scope: 'project' }, { ...ref(4), scope: 'private' },
+    { ...ref(4), scope: null }, { ...ref(4), scope: 'project', text: 'secret' }]) {
+    await assert.rejects(store.commit(await store.read(), [invalid], [], 'project'), { code: 'memory_context_invalid' });
+  }
+  assert.deepEqual((await store.read()).sources, [personal, ref(3)]);
+  const all = Array.from({ length: 40 }, (_, i) => ({ ...ref(i + 10), scope: 'personal' }));
+  await store.commit(await store.read(), all, [], 'personal');
+  assert.deepEqual((await store.read()).sources, all);
+});
+
 test('expiry cannot be prolonged by inspect or reset, and new owners or sessions cannot inherit references', async t => {
   const f = fixture(t), store = f.store();
   await store.commit(await store.read(), [ref(1)], []);

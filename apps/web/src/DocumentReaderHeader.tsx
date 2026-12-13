@@ -14,7 +14,8 @@ export function trackDocumentReaderHeaderHeight(header: HTMLElement): () => void
   };
 }
 
-export function DocumentReaderHeader({ breadcrumb, title, summary, metadata, actionsLabel, children, notice }: {
+export function DocumentReaderHeader({ breadcrumb, title, heading: Heading = 'h2', summary, metadata, actionsLabel, children, notice }: {
+  heading?: 'h1' | 'h2';
   breadcrumb: ReactNode;
   title: string;
   summary?: string | null;
@@ -32,7 +33,7 @@ export function DocumentReaderHeader({ breadcrumb, title, summary, metadata, act
       <div className="flex min-w-0 items-center gap-2 text-xs text-slate-500">{breadcrumb}</div>
       <div role="group" aria-label={actionsLabel} className="flex max-w-full flex-wrap items-center gap-2">{children}</div>
     </div>
-    <h2 className="break-words text-2xl font-bold text-slate-950">{title}</h2>
+    <Heading className="break-words text-2xl font-bold text-slate-950">{title}</Heading>
     {summary && <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-slate-500">{summary}</p>}
     <div className="ui-help mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">{metadata}</div>
     {notice}

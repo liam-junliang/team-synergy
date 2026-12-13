@@ -1,19 +1,14 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 
 before(async () => {
-  vite = await createServer({
-    root: fileURLToPath(new URL('..', import.meta.url)),
-    appType: 'custom',
-    server: { middlewareMode: true },
-  });
+  vite = await createSsrServer();
 });
 
 after(async () => {
@@ -66,5 +61,21 @@ test('团队弹窗与任务筛选复用同一人员选择器', async () => {
   assert.match(teamsSource, /canManageMember\(mayManageAdmins \? 'owner' : 'admin', member\)/);
   assert.doesNotMatch(teamsSource, /value="owner"/);
   assert.match(teamsSource, /removing \? t\("移出中…"\) : t\("移出"\)/);
-  assert.match(appSource, /ariaLabel=\{t\("按负责人筛选"\)\}/);
+  assert.match(appSource, /ariaLabel=\{t\("按执行人筛选"\)\}/);
+});
+
+test('方向键循环选人，Enter 仅接受当前高亮或唯一匹配，含可清空项', async () => {
+  const { personKeyboardChoice } = await vite.ssrLoadModule('/src/PersonSearchSelect.tsx');
+  const people = ['', 'USER-1', 'USER-2'];
+  assert.equal(personKeyboardChoice(people, null, 'ArrowUp'), 'USER-2');
+  assert.equal(personKeyboardChoice(people, 'USER-2', 'ArrowDown'), '');
+  assert.equal(personKeyboardChoice(people, '', 'ArrowDown'), 'USER-1');
+  assert.equal(personKeyboardChoice(people, '', 'Enter'), '');
+  assert.equal(personKeyboardChoice(people, 'USER-2', 'Enter'), 'USER-2');
+  assert.equal(personKeyboardChoice(people, null, 'Enter'), null);
+  assert.equal(personKeyboardChoice(people, 'removed', 'Enter'), null);
+  assert.equal(personKeyboardChoice(['USER-1'], null, 'Enter'), 'USER-1');
+  assert.equal(personKeyboardChoice(['USER-1'], 'removed', 'Enter'), null);
+  assert.equal(personKeyboardChoice([], null, 'ArrowDown'), null);
+  assert.equal(personKeyboardChoice([], null, 'Enter'), null);
 });

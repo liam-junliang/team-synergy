@@ -1,19 +1,14 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 
 before(async () => {
-  vite = await createServer({
-    root: fileURLToPath(new URL('..', import.meta.url)),
-    appType: 'custom',
-    server: { middlewareMode: true },
-  });
+  vite = await createSsrServer();
 });
 
 after(async () => {
@@ -114,6 +109,13 @@ test('看板卡片整张打开详情并保留活动时间和验收人', async ()
   }));
   assert.match(reviewing, /验收中/);
   assert.match(reviewing, /验收人 REVIEWER/);
+  const followUp = renderToStaticMarkup(createElement(TaskCard, {
+    task: { ...task, status: 'submitted', assignee_code: 'AUTHOR' }, onSelect() {},
+    workflow: { task_code: task.code, review_status: 'needs_evidence', reviewer_code: 'REVIEWER' },
+  }));
+  assert.match(followUp, /待补充证据/);
+  assert.match(followUp, /执行人 [\s\S]*AUTHOR/);
+  assert.doesNotMatch(followUp, /待验收|验收中/);
   assert.equal((reviewing.match(/<button\b/g) ?? []).length, 1);
   assert.match(reviewing, /<time[^>]+dateTime="2026-11-24T00:03:00Z"[^>]*>提交/);
   const assigned = renderToStaticMarkup(createElement(TaskCard, { task: { ...task, status: 'assigned' }, onSelect() {} }));
@@ -126,23 +128,97 @@ test('补录证据表单固定本轮成果，收回活动 Run 要求明确确认
   const task = { code: 'TASK-ALPHA', status: 'submitted', acceptance: [{ id: 'AC-1', text: '确认真实服务响应' }] };
   const workflow = {
     execution: { recovery_requires_confirmation: true },
-    delivery: { review_status: 'needs_evidence', submission_uri: 'https://example.com/pull/23', submission_content_hash: 'a'.repeat(40) },
+    delivery: { review_status: 'needs_evidence', submission_code: 'ARTIFACT', submission_uri: 'git:' + 'a'.repeat(40), submission_content_hash: 'a'.repeat(40) },
   };
   const render = (action, label) => renderToStaticMarkup(createElement(TaskWorkflowActionForm, {
     task, workflow, action, label, snapshot: 3, members: [], membersStatus: 'success',
     pending: false, stale: false, viewerCode: 'OWNER', onBack() {}, onSubmit() {},
   }));
-  const supplement = render('record_delivery', '补录自测证据');
+  const supplement = render('supplement_evidence', '补录自测证据');
+  assert.match(supplement, />提交补充证据<\/button>/);
+  assert.match(render('start_review', '我来验收'), />确认开始验收<\/button>/);
+  workflow.delivery.review_status = 'in_progress';
+  assert.match(render('finish_review', '填写验收结论'), />确认通过验收<\/button>/);
+  assert.match(render('close', '关闭任务'), />确认关闭任务<\/button>/);
+  task.evidences = [
+    { type: 'self_test', recorded_at: '2026-01-02T00:00:00Z', summary: '复验补充数据', acceptance_refs: ['AC-1'], result: 'pass' },
+    { type: 'self_test', recorded_at: '2026-01-01T00:00:00Z', summary: '上一次自测内容', acceptance_refs: [], result: 'pass' },
+    { type: 'verifier_review', recorded_at: '2026-01-03T00:00:00Z', summary: '验收反馈', acceptance_refs: [], result: 'inconclusive' },
+  ];
+  const review = render('finish_review', '填写验收结论');
+  assert.match(review, /最近一次自测.*AC-1.*复验补充数据/);
+  assert.doesNotMatch(review, /上一次自测内容|验收反馈/);
+  assert.doesNotMatch(render('supplement_evidence', '补充证据'), /复验补充数据/);
   assert.match(supplement, /补证沿用本轮交付链接和校验值/);
-  const linkInput = supplement.match(/<input[^>]+name="artifact_uri"[^>]*>/)?.[0] ?? '';
-  assert.match(linkInput, /readonly=""/i);
-  assert.match(linkInput, /value="https:\/\/example\.com\/pull\/23"/);
-  assert.doesNotMatch(supplement, /name="author"/);
+  assert.match(supplement, /git:a{40}/);
+  assert.equal(supplement.split('a'.repeat(40)).length, 2, 'only one copy of a matching git digest is shown');
+  workflow.delivery.submission_uri = 'https://qa.example/report';
+  assert.match(render('supplement_evidence', '补充证据'), /qa\.example\/report[\s\S]*a{40}/);
+  assert.doesNotMatch(supplement, /name="(?:artifact_uri|content_hash|author)"|href="git:/);
+  workflow.execution.can_manage = true;
+  assert.doesNotMatch(render('supplement_evidence', '补充证据'), /name="author"/);
+  workflow.delivery = {};
+  assert.match(render('record_delivery', '登记交付'), /name="author"/);
+  workflow.execution.can_manage = false;
+  const executor = render('record_delivery', '登记交付');
+  assert.doesNotMatch(executor, /name="author"/);
+  assert.match(executor, /name="artifact_uri"/);
+  assert.match(executor, /name="content_hash"/);
   const recover = render('recover_execution', '收回执行');
   assert.match(recover, /由我接手/);
   const confirmInput = recover.match(/<input[^>]+name="confirm_active"[^>]*>/)?.[0] ?? '';
   assert.match(confirmInput, /required=""/i);
   assert.match(recover, /ui-button-danger/);
+});
+
+test('补证阶段仅当前验收人可退回修改，表单固定退回，证据与报告仅取本轮安全链接', async () => {
+  const { TaskWorkflowPanel } = await vite.ssrLoadModule('/src/TaskWorkflowPanel.tsx');
+  const { TaskWorkflowActionForm } = await vite.ssrLoadModule('/src/TaskWorkflowActionForm.tsx');
+  const { setLocale } = await vite.ssrLoadModule('/src/i18n.ts');
+  const task = { code: 'T', status: 'submitted', project_code: 'P', assignee_code: 'AUTHOR', runs: [], base_snapshot: 5,
+    acceptance: Array.from({ length: 101 }, (_, i) => ({ id: 'AC,' + i, text: 'Receipt ' + i })) };
+  const workflow = { execution: { base_snapshot: 5 }, delivery: { base_snapshot: 5, review_status: 'needs_evidence',
+    can_return_review: true, can_finish_review: false, reviewer_code: 'REVIEWER', submission_code: 'D',
+    review_reason: 'See report', review_report_uri: 'https://qa.example/report/42', review_evidence_code: 'EV-42',
+    review_acceptance_refs: ['AC,100'] } };
+  const client = new QueryClient();
+  const panel = (patch = {}, viewerCode = 'REVIEWER') => {
+    client.setQueryData(['task-web-workflow', task.code], { ...workflow, delivery: { ...workflow.delivery, ...patch } });
+    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(TaskWorkflowPanel, { task, viewerCode })));
+  };
+  const form = action => renderToStaticMarkup(createElement(TaskWorkflowActionForm, {
+    task, workflow, action, label: 'Return', snapshot: 5, members: [], membersStatus: 'success',
+    pending: false, stale: false, viewerCode: 'REVIEWER', onBack() {}, onSubmit() {},
+  }));
+  try {
+    const current = panel();
+    assert.match(current, />退回修改<\/button>/);
+    assert.doesNotMatch(current, /填写验收结论|验收通过需要/);
+    assert.match(current, /EV-42/);
+    assert.match(current, /AC,100/);
+    assert.match(current, /href="https:\/\/qa\.example\/report\/42"[^>]*rel="noreferrer"/);
+    for (const uri of ['http://qa.example/report', 'https://user:pass@qa.example/', 'file:///report', 'javascript:alert(1)']) {
+      assert.ok(!panel({ review_report_uri: uri }).includes(uri), uri);
+    }
+    const normal = panel({ review_status: 'in_progress', can_finish_review: true });
+    assert.match(normal, /填写验收结论/);
+    assert.doesNotMatch(normal, /EV-42|qa\.example|>退回修改<\/button>/);
+    assert.doesNotMatch(panel({ can_return_review: false }), />退回修改<\/button>/);
+    assert.doesNotMatch(panel({ reviewer_code: 'NEW' }), />退回修改<\/button>/);
+    assert.doesNotMatch(panel({ base_snapshot: 6 }), /EV-42|qa\.example|>退回修改<\/button>/);
+    const author = panel({ can_return_review: false, can_record_delivery: true }, 'AUTHOR');
+    assert.match(author, /复测失败/);
+    assert.doesNotMatch(author, />退回修改<\/button>/);
+    const fixed = form('finish_review');
+    assert.match(fixed, /确认退回修改/);
+    assert.doesNotMatch(fixed, /确认通过验收|<option|value="pass"|要求补充证据/);
+    assert.equal((fixed.match(/type="checkbox"/g) ?? []).length, 101);
+    assert.equal((fixed.match(/本轮要求补证/g) ?? []).length, 1);
+    assert.match(fixed, /AC,100/);
+    assert.match(form('supplement_evidence'), /复测失败/);
+    setLocale('en-US', false);
+    assert.doesNotMatch(panel() + form('finish_review') + form('supplement_evidence'), /[\u4e00-\u9fff]/);
+  } finally { client.clear(); setLocale('zh-CN', false); }
 });
 
 test('任务版本与操作快照不一致时不会打开验收结论表单', async () => {
@@ -156,7 +232,44 @@ test('任务版本与操作快照不一致时不会打开验收结论表单', as
   const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
     createElement(TaskWorkflowPanel, { task })));
   assert.match(html, /任务已更新，请核对最新状态后重新操作。/);
-  assert.doesNotMatch(html, /填写验收结论|<form/);
+  assert.doesNotMatch(html, /填写验收结论|<form|ARTIFACT-OLD/);
+  assert.match(html, /重新同步/);
+});
+
+test('详情和操作须同时有效，任一快照不同或管理权失效都不能按旧状态处理任务', async () => {
+  const { TaskWorkflowPanel } = await vite.ssrLoadModule('/src/TaskWorkflowPanel.tsx');
+  const client = new QueryClient();
+  const task = { code: 'T', project_code: 'P', status: 'assigned', base_snapshot: 3, runs: [],
+    acceptance: [{ id: 'AC-1', text: '交付' }] };
+  const show = () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(TaskWorkflowPanel, { task, canManageWorkflow: true,
+      managementActions: createElement('button', null, '编辑任务') })));
+  const writes = /编辑任务|改派任务|登记交付|关闭任务|收回分派/;
+  assert.doesNotMatch(show(), writes, 'wait for a workflow before exposing write actions');
+  for (const status of ['draft', 'ready', 'assigned', 'verified']) {
+    task.status = status;
+    for (const [execution, delivery] of [[4, 4], [3, 4], [2, 3]]) {
+      client.setQueryData(['task-web-workflow', task.code], {
+        execution: { base_snapshot: execution, can_manage: true, can_release: true },
+        delivery: { base_snapshot: delivery, can_record_delivery: true },
+      });
+      const out = show();
+      assert.doesNotMatch(out, writes);
+      assert.match(out, /重新同步/);
+    }
+  }
+  task.status = 'assigned';
+  client.setQueryData(['task-web-workflow', task.code], {
+    execution: { base_snapshot: 3, can_manage: false },
+    delivery: { base_snapshot: 3, reason: 'project_forbidden' },
+  });
+  assert.doesNotMatch(show(), writes);
+  client.setQueryData(['task-web-workflow', task.code], {
+    execution: { base_snapshot: 3, can_manage: false },
+    delivery: { base_snapshot: 3, can_record_delivery: true },
+  });
+  assert.match(show(), /登记交付/);
+  assert.doesNotMatch(show(), /编辑任务|改派任务/);
 });
 
 test('待领取任务的登记交付、改派和收回分派直接显示在同一操作区', async () => {
@@ -182,6 +295,10 @@ test('草稿的管理按钮和流程按钮在同一行，取消任务排在最�
   const client = new QueryClient();
   const task = { code: 'TASK-DRAFT', project_code: 'PROJECT-ALPHA', status: 'draft', base_snapshot: 1, runs: [],
     acceptance: [{ id: 'AC-1', text: '核对交付' }] };
+  client.setQueryData(['task-web-workflow', task.code], {
+    execution: { base_snapshot: 1, can_manage: true },
+    delivery: { base_snapshot: 1 },
+  });
   const managementActions = [
     createElement('button', { key: 'edit', className: 'ui-button ui-button-secondary' }, '编辑任务'),
     createElement('button', { key: 'cancel', className: 'ui-button ui-button-danger' }, '取消任务'),
@@ -219,7 +336,7 @@ test('任务筛选栏常驻区保持紧凑，组合条件只在弹层中出现',
   assert.match(html, /时间倒序/, '时间排序应使用明确的倒序方向文案');
   assert.match(html, /点击切换为时间正序/, '时间排序按钮应说明点击后的切换方向');
   assert.doesNotMatch(html, /<select[^>]+按时间排序/, '时间排序不应继续使用下拉框');
-  assert.doesNotMatch(html, /按 Feature 筛选|按负责人筛选|按任务来源筛选/, '未展开时不应渲染三组常驻下拉框');
+  assert.doesNotMatch(html, /按 Feature 筛选|按执行人筛选|按任务来源筛选/, '未展开时不应渲染三组常驻下拉框');
   assert.doesNotMatch(html, /全部 Feature|全部负责人|全部来源/, '组合条件文案不应占用看板首屏');
 
   const changedHtml = renderControls('oldest');
@@ -329,16 +446,90 @@ test('任务详情以概览、合同、需求与审计时间线组织信息', as
   })));
 
   assert.match(html, /aria-label="任务概览"/, '详情应有独立的任务概览区');
+  assert.match(html, /aria-label="复制任务编码"/);
+  assert.ok(html.indexOf('任务操作') < html.indexOf('让 Agent 核对任务和验收证据'));
+  assert.match(html, /href="\/projects\/PROJECT-ALPHA\/overview"/);
+  assert.match(html, /href="\/projects\/PROJECT-ALPHA\/overview\?tab=structure"/);
+  assert.match(html, /href="\/projects\/PROJECT-ALPHA\/requirements\?tab=documents&amp;document=RDOC-DETAIL"/);
   assert.match(html, /grid-cols-\[minmax\(0,1\.15fr\)_minmax\(260px,0\.85fr\)\]/, '验收标准和审计时间线应使用响应式双栏布局');
   assert.match(html, /\[overflow-wrap:anywhere\]/, '详情中的长标题和标识符应能安全换行');
   assert.match(html, /aria-labelledby="contract-heading"/, '任务合同应有清晰的结构标签');
   assert.match(html, /aria-labelledby="requirement-heading"/, '关联需求应有清晰的结构标签');
-  assert.match(html, /aria-labelledby="runs-heading"/, '执行 Runs 应有清晰的结构标签');
+  assert.match(html, /aria-labelledby="runs-heading"/, '执行记录应有清晰的结构标签');
+  assert.match(html, /执行记录/);
+  assert.match(html, /任务状态/);
+  assert.doesNotMatch(html, />(?:Project|Feature|Requirement|View|Workspace|Base)<|执行 Runs|Claim 后|暂无 Run/);
   assert.match(html, /aria-labelledby="evidence-heading"/, '验证证据应有清晰的结构标签');
   assert.match(html, /aria-labelledby="artifacts-heading"/, '交付产物应有清晰的结构标签');
   assert.match(html, /aria-labelledby="timeline-heading"/, '审计时间线应有清晰的结构标签');
   assert.match(html, /任务简报/, '详情应提供单独的任务简报区');
   assert.match(html, /简报标题/, '任务简报应渲染 Markdown 内容');
+});
+
+test('任务保留各条需求采用的文档版本，待核对和未固定时明确标注', async () => {
+  const { TaskDetail } = await vite.ssrLoadModule('/src/TaskDetail.tsx');
+  const { setLocale, t } = await vite.ssrLoadModule('/src/i18n.ts');
+  const client = new QueryClient();
+  const task = {
+    code: 'T', project_code: 'P', feature_code: 'F', title: 'Delivery', status: 'draft', base_snapshot: 0,
+    profile: 'builder', source: 'requirement', validation_seams: [], acceptance: [], artifacts: [], evidences: [], runs: [],
+    requirement_title: 'Policy', requirement_code: 'A', requirement_document_code: 'DA',
+  };
+  const link = (code, version) => ({ requirement_code: code, title: 'Rule ' + code, document_code: 'D' + code,
+    revision: 8, current_revision: 8, source_changed: false, source_document_revision: version, document_source_changed: version === 2,
+    acceptance_criteria: [], open_questions: [] });
+  const render = rows => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(TaskDetail, {
+    task: { ...task, linked_requirements: rows }, events: [], stale: false, viewerCode: 'A',
+  })));
+  try {
+    for (const locale of ['zh-CN', 'en-US']) {
+      await setLocale(locale, false);
+      const single = render([link('A', 2)]);
+      const multi = render([link('A', 2), link('B', 4), link('C', null)]);
+      for (const html of [single, multi]) {
+        assert.match(html, /document=DA&amp;revision=2&amp;from_task=T/);
+        assert.ok(html.includes(t('来源文档已变化，请按任务采用的版本核对。')));
+        assert.doesNotMatch(html, /document=DA"/);
+      }
+      assert.match(multi, /document=DB&amp;revision=4&amp;from_task=T/);
+      for (const key of ['A', 'B', 'C']) assert.match(multi, new RegExp('<a [^>]*aria-label="[^"]*Rule ' + key + '[^"]*"'));
+      assert.match(multi, /document=DC"/);
+      assert.match(multi, /tab=checklist&amp;requirement=B&amp;from_task=T/);
+      assert.match(single, /tab=checklist&amp;requirement=A&amp;from_task=T/);
+      assert.ok(multi.includes(t('当前文档，任务未固定版本')));
+    }
+  } finally { await setLocale('zh-CN', false); client.clear(); }
+});
+
+test('任务详情只显示工作流的当前状态，英文执行交接和长统计可辨认', async () => {
+  const { TaskDetail } = await vite.ssrLoadModule('/src/TaskDetail.tsx');
+  const { setLocale } = await vite.ssrLoadModule('/src/i18n.ts');
+  const client = new QueryClient();
+  const task = {
+    code: 'T', project_code: 'P', feature_code: 'F', title: 'Delivery', status: 'submitted', base_snapshot: 4,
+    profile: 'builder', source: 'requirement', validation_seams: [], acceptance: [], artifacts: [], evidences: [],
+    runs: [{ run_code: 'R', status: 'transferred', profile: 'builder', principal_code: 'A', started_at: '2026-08-17T01:00:00Z' }],
+  };
+  client.setQueryData(['task-web-workflow', 'T'], {
+    execution: { base_snapshot: 4 }, delivery: { base_snapshot: 4, review_status: 'needs_evidence' },
+  });
+  const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(TaskDetail, { task, events: [], stale: false, viewerCode: 'A' })));
+  try {
+    const zh = render();
+    assert.match(zh, /待补充证据/);
+    assert.equal(zh.includes('>待验收<'), false);
+    await setLocale('en-US', false);
+    const en = render();
+    assert.match(en, /Task status/);
+    assert.match(en, /Awaiting evidence/);
+    assert.equal(en.includes('已交接'), false);
+    assert.match(en, /Handed over/);
+    assert.match(en, /aria-labelledby="contract-heading"[^>]*><header class="[^"]*flex-wrap/);
+  } finally {
+    setLocale('zh-CN', false);
+    client.clear();
+  }
 });
 
 test('交接面板用中文工作记录和固定版本资料帮助接手，完成态隐藏所有变更操作', async () => {
@@ -430,7 +621,7 @@ test('项目工作台以业务名称作为主文案，编码仅保留为辅助�
   ));
 
   assert.match(html, />任务闭环</, 'Feature 应显示标题');
-  assert.match(html, new RegExp(`<code class="shrink-0 font-mono text-\\[10px\\] opacity-70">${featureCode}</code>`), 'Feature 编码应作为次级信息显示');
+  assert.match(html, new RegExp(`>任务闭环</a><code[^>]*>${featureCode}</code>`), '功能名称是链接，编码作为次级信息显示');
   assert.match(html, />王构建</, '负责人应显示成员名称');
   assert.doesNotMatch(html, new RegExp(`>${memberCode}<`), '成员编码不应成为可见主文案');
 });
@@ -583,4 +774,86 @@ test('project board task API follows bounded project pages and keeps all task su
     assert.deepEqual(calls.map(url => url.searchParams.get('offset')), ['0', '1', '2']);
     assert.ok(calls.every(url => url.searchParams.get('project_code') === 'PROJECT' && url.searchParams.get('limit') === '1'));
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('补证时给执行人具体指引，验收人有管理权限也不会被引导代交，旁观者不被提示可验收', async () => {
+  const { TaskWorkflowPanel } = await vite.ssrLoadModule('/src/TaskWorkflowPanel.tsx');
+  const task = { code: 'TASK', project_code: 'P', status: 'submitted', assignee_code: 'AUTHOR', base_snapshot: 4, runs: [], acceptance: [{ id: 'AC-1', text: '提交记录' }] };
+  const client = new QueryClient();
+  const panel = (viewerCode, canRecord, reason) => {
+    client.setQueryData(['task-web-workflow', task.code], {
+      execution: { base_snapshot: 4, can_manage: viewerCode === 'REVIEWER' },
+      delivery: { base_snapshot: 4, submission_code: 'DELIVERY', reviewer_code: 'REVIEWER', review_status: 'needs_evidence', can_record_delivery: canRecord, reason },
+    });
+    return renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(TaskWorkflowPanel, { task, viewerCode })));
+  };
+  try {
+    assert.match(panel('AUTHOR', true), /请按验收人的说明补充证据/);
+    assert.match(panel('REVIEWER', true), /执行人补交后/);
+    assert.doesNotMatch(panel('REVIEWER', true), /请按验收人的说明补充证据/);
+    const viewer = panel('OTHER', false);
+    assert.match(viewer, /执行人补交后/);
+    assert.doesNotMatch(viewer, /你可以重新开始验收|请按验收人的说明补充证据/);
+    const reader = panel('READER', false, 'project_forbidden');
+    assert.match(reader, /待补充证据/);
+    assert.match(reader, /只读权限[\s\S]+联系项目负责人/);
+    assert.doesNotMatch(reader, /没有执行此操作的权限|<section aria-label="任务操作"[\s\S]*<button|请按验收人的说明补充证据/);
+  } finally { client.clear(); }
+});
+
+test('修复任务详情直接回到原项目缺陷，在两种语言下均可操作', async () => {
+  const { TaskDetail } = await vite.ssrLoadModule('/src/TaskDetail.tsx');
+  const { setLocale, t } = await vite.ssrLoadModule('/src/i18n.ts');
+  const client = new QueryClient();
+  const task = {
+    code: 'T', project_code: 'P', feature_code: 'F', title: 'Repair', brief: 'Details', status: 'verified', base_snapshot: 4, defect_code: 'D-2',
+    profile: 'builder', source: 'defect-fix', validation_seams: [], acceptance: [], artifacts: [], evidences: [], runs: [],
+  };
+  try {
+    for (const locale of ['zh-CN', 'en-US']) {
+      setLocale(locale, false);
+      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client },
+        createElement(TaskDetail, { task, events: [], stale: false, viewerCode: 'A' })));
+      assert.match(html, /href="\/projects\/P\/defects\?defect=D-2"/);
+      assert.ok(html.includes(t('查看缺陷报告')));
+      assert.ok(html.indexOf(t('查看缺陷报告')) < html.indexOf(t('任务简报')));
+      assert.equal(html.split('/projects/P/defects?defect=D-2').length, 2);
+    }
+  } finally { setLocale('zh-CN', false); client.clear(); }
+});
+
+test('修复任务状态变更会刷新同项目的缺陷进度，普通任务不额外刷新', async () => {
+  const { refreshTask } = await vite.ssrLoadModule('/src/taskRefresh.tsx');
+  for (const code of [undefined, null, 'D-2']) {
+    const queries = [];
+    await refreshTask({ invalidateQueries: ({ queryKey }) => queries.push(queryKey) },
+      { project_code: 'P', code: 'T', defect_code: code });
+    assert.deepEqual(queries.filter(([key]) => key === 'defects'), code ? [['defects', 'P']] : []);
+    for (const name of ['features', 'project-milestones', 'tasks', 'project-task-workflow', 'project-delivery-brief']) {
+      assert.deepEqual(queries.filter(([key]) => key === name), [[name, 'P']]);
+    }
+  }
+});
+
+test('任务操作结果区分登记、补证和验收结论，焦点优先回到当前仍可用的动作', async () => {
+  const { taskActionReceipt, focusTaskAction } = await vite.ssrLoadModule('/src/TaskWorkflowPanel.tsx');
+  assert.equal(taskActionReceipt({ action: 'record_delivery' }), '已登记交付');
+  assert.equal(taskActionReceipt({ action: 'finish_review', result: 'request_evidence' }), '已请求补充证据');
+  assert.equal(taskActionReceipt({ action: 'finish_review', result: 'return' }), '已退回修改');
+  assert.equal(taskActionReceipt({ action: 'finish_review', result: 'pass' }), '已验收');
+  assert.equal(taskActionReceipt({ action: 'supplement_evidence' }), '已补充自测证据');
+  const seen = [];
+  const node = name => ({
+    focus() { seen.push('focus ' + name); },
+    scrollIntoView({ block }) { seen.push(block + ' ' + name); },
+  });
+  const trigger = node('assign');
+  const section = { ...node('fallback'), querySelector(selector) {
+    return selector.includes('assign') ? trigger : null;
+  } };
+  focusTaskAction(section, 'assign');
+  focusTaskAction(section, 'finish_review');
+  focusTaskAction(null, 'ready');
+  assert.deepEqual(seen, ['focus assign', 'nearest assign', 'focus fallback', 'nearest fallback']);
 });

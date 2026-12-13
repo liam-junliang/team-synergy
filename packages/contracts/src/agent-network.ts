@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { PublicCodeSchema } from './schemas.js';
-import { ExperienceProposeInput } from './memory-experiences.js';
+import { ExperienceOutcomeInput, ExperienceProposeInput } from './memory-experiences.js';
 
 export const AGENT_PROFILES = ['planner', 'builder', 'verifier'] as const;
 export type AgentProfile = (typeof AGENT_PROFILES)[number];
@@ -154,6 +154,8 @@ export interface CollabDelegationMeta {
   gate_note: string | null;
   gate_decided_at: string | null;
   can_viewer_decide_gate: boolean;
+  /** The original target owner may decline even after the Agent loses authority to execute. */
+  can_viewer_reject_gate?: boolean;
 }
 
 export interface CollabMessageItem {
@@ -272,7 +274,9 @@ export const AdoptThreadConclusionInputSchema = z.strictObject({
   task_code: PublicCodeSchema.optional(),
   topic_code: PublicCodeSchema.optional(),
   summary: z.string().trim().min(1).max(4000),
-  experience: ExperienceProposeInput.omit({ scope: true, eventId: true }).optional(),
+  experience: ExperienceProposeInput.omit({ scope: true, eventId: true }).extend({
+    appendTo: ExperienceOutcomeInput.pick({ experience: true, expectedRevision: true }).optional(),
+  }).optional(),
 }).refine(input => !input.experience || input.target === 'experience', { path: ['experience'] });
 export type AdoptThreadConclusionInput = z.infer<typeof AdoptThreadConclusionInputSchema>;
 

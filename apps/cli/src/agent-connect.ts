@@ -168,10 +168,9 @@ export async function connectAgent(options: Options) {
   const projectCode = code.data;
   const connection = createAgentConnection({ projectCode });
   const identity = await connection.getContext();
-  if (!identity.connected) throw new DomainError('login_required', '请先执行 tsp auth login');
-  const accessible = await connection.listProjects({ query: projectCode, limit: 100 });
-  if (!accessible.items.some(project => project.projectCode === projectCode && project.status === 'active')) {
-    throw new DomainError('project_forbidden', '当前 CLI 账号无法访问这个启用项目');
+  if (!identity.connected) throw new DomainError('login_required', identity.nextStep);
+  if (identity.projectCode !== projectCode) {
+    throw new DomainError('project_forbidden', '当前 CLI 账号无法访问这个启用项目。请执行 tsp project list 核对项目编码和账号权限。');
   }
   const workspace = realpathSync.native(process.cwd());
   if (options.capture) {
@@ -226,6 +225,11 @@ export async function connectAgent(options: Options) {
     throw new DomainError('agent_connect_partial', '已注册会话采集，MCP 尚未配置。修正宿主配置后可重试。',
       { mcpError: error instanceof DomainError ? error.code : 'agent_config_failed', capture });
   }
+  const restartRequired = status === 'configured' || capture === 'configured';
   return { harness, projectCode, workspace, serverName: name, status, access: options.readOnly ? 'read-only' : 'interactive', capture,
-    restartRequired: status === 'configured' || capture === 'configured' };
+    restartRequired,
+    nextStep: (restartRequired ? '请先重启 Agent 宿主。' : '') +
+      '将 tryPrompt 发给 Agent。若找不到工具，请检查宿主是否已启用 ' + name + '。查看交付简报可用 HTTP Connector 或 tsp tools call get_project_delivery_brief --project ' + projectCode + '。',
+    tryPrompt: '请用 ' + name + ' 的 get_connection_context 确认当前账号和项目，再用 list_project_materials 列出前 5 份资料及来源。只读查询，不修改项目。',
+  };
 }

@@ -1,14 +1,14 @@
-import { useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { DEFECT_EVIDENCE_MAX_FILE_BYTES, DEFECT_EVIDENCE_MAX_ITEMS, type DefectEvidence } from '../../../packages/contracts/src/schemas';
 import { getDefectEvidenceFile, type CreateDefectInput, type DefectSummary, type Feature, type Requirement } from './api';
 import { t } from './i18n';
 import { readTestFile, safeTestUrl } from './testing';
 import { WorkspaceDialog } from './WorkspaceDialog';
+import { useDraftGuard } from './useDraftGuard';
+import { TaskRefreshWarning } from './taskRefresh';
+import { Field } from './WorkspaceFeedback';
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return <label className="ui-field-label block min-w-0">{label}<span className="mt-1 block">{children}</span></label>;
-}
 
 type EvidenceDraft = { text: string; urls: string[]; files: File[] };
 
@@ -34,8 +34,8 @@ export async function prepareDefectEvidence(draft: EvidenceDraft): Promise<Creat
   return evidence;
 }
 
-export function ReportDefectDialog({ features, requirements, onClose, onSubmit }: {
-  features: Feature[]; requirements: Requirement[]; onClose: () => void; onSubmit: (input: CreateDefectInput) => Promise<unknown>;
+export function ReportDefectDialog({ features, requirements, initialFeatureCode, loadingRequirements, retry, onClose, onSubmit }: {
+  features: Feature[]; requirements: Requirement[]; initialFeatureCode?: string; loadingRequirements?: boolean; retry?: () => void; onClose: () => void; onSubmit: (input: CreateDefectInput) => Promise<unknown>;
 }) {
   const [title, setTitle] = useState('');
   const [steps, setSteps] = useState('');
@@ -45,7 +45,8 @@ export function ReportDefectDialog({ features, requirements, onClose, onSubmit }
   const [showLinks, setShowLinks] = useState(false);
   const [links, setLinks] = useState('');
   const [files, setFiles] = useState<File[]>([]);
-  const [featureCode, setFeatureCode] = useState(features[0]?.code ?? '');
+  const [initialFeature] = useState(() => initialFeatureCode ?? (features.length === 1 ? features[0].code : ''));
+  const [featureCode, setFeatureCode] = useState(initialFeature);
   const [severity, setSeverity] = useState<CreateDefectInput['severity']>('medium');
   const [foundIn, setFoundIn] = useState('');
   const [requirementCode, setRequirementCode] = useState('');
@@ -55,6 +56,13 @@ export function ReportDefectDialog({ features, requirements, onClose, onSubmit }
   const urls = links.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
   const draft = { text: log, urls, files };
   const availableRequirements = requirements.filter(item => !item.feature_code || item.feature_code === featureCode);
+  const dirty = Boolean(title || steps || expected || actual || log || links || files.length || foundIn || requirementCode
+    || featureCode !== initialFeature || severity !== 'medium');
+  const guard = useDraftGuard(dirty, t('有未保存的修改，确定放弃吗？'));
+  const close = () => { if (!pending && guard.confirmDiscard()) onClose(); };
+  const stale = (featureCode && !features.some(item => item.code === featureCode))
+    || (requirementCode && !availableRequirements.some(item => item.code === requirementCode));
+  const blocked = pending || !!retry || !!stale || !featureCode;
   function addFiles(newFiles: File[]) {
     if (!newFiles.length) return;
     const combined = [...files, ...newFiles];
@@ -65,7 +73,7 @@ export function ReportDefectDialog({ features, requirements, onClose, onSubmit }
   }
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (pending) return;
+    if (blocked) return;
     if (![title, steps, expected, actual].every(value => value.trim())) {
       setError(t('请填写标题、操作步骤、预期结果和实际结果。'));
       return;
@@ -79,19 +87,21 @@ export function ReportDefectDialog({ features, requirements, onClose, onSubmit }
         evidence: await prepareDefectEvidence(draft), found_in: foundIn.trim() || undefined,
         related_requirement_code: requirementCode || undefined,
       });
+      guard.markSaved();
     } catch (cause) {
       setError(cause instanceof Error ? t(cause.message) : t('缺陷提交失败'));
     } finally {
       setPending(false);
     }
   }
-  return <WorkspaceDialog id="defect-report" size="wide" title={t('提交缺陷')} description={t('提交后由项目负责人或管理员确认。')} dismissDisabled={pending} onClose={onClose}
+  return <WorkspaceDialog id="defect-report" size="wide" title={t('提交缺陷')} description={t('提交后由项目负责人或管理员确认。')} dismissDisabled={pending} onClose={close}
     footer={<>
       {error && <p role="alert" className="mb-3 break-words text-sm text-rose-700">{error}</p>}
-      {!features.length && <p className="mb-3 text-sm text-amber-700">{t('请先在项目中创建 Feature。')}</p>}
+      {retry ? <TaskRefreshWarning retry={retry} /> : !features.length || stale
+        ? <p role="alert" className="mb-3 text-sm text-amber-700">{t(features.length ? '可选的功能或需求已变化，请重新选择。' : '请先在项目中添加功能。')}</p> : null}
       <div className="flex justify-end gap-2">
-        <button type="button" disabled={pending} onClick={onClose} className="ui-button ui-button-secondary">{t('取消')}</button>
-        <button type="submit" form="defect-report-form" disabled={pending || !featureCode} className="ui-button ui-button-primary">{t(pending ? '提交中…' : '提交缺陷')}</button>
+        <button type="button" disabled={pending} onClick={close} className="ui-button ui-button-secondary">{t('取消')}</button>
+        <button type="submit" form="defect-report-form" disabled={blocked} className="ui-button ui-button-primary">{t(pending ? '提交中…' : '提交缺陷')}</button>
       </div>
     </>}>
     <form id="defect-report-form" onSubmit={submit} onChangeCapture={() => setError('')}>
@@ -120,8 +130,8 @@ export function ReportDefectDialog({ features, requirements, onClose, onSubmit }
           </ul>}
         </fieldset>
         <div className="grid gap-3 border-t border-slate-200 pt-4 sm:grid-cols-2">
-          <Field label={t('所属 Feature')}><select required value={featureCode} onChange={event => { setFeatureCode(event.target.value); setRequirementCode(''); }} className="form-control">
-            <option value="">{t('选择 Feature')}</option>{features.map(feature => <option key={feature.code} value={feature.code}>{feature.title}</option>)}</select></Field>
+          <Field label={t('所属功能')}><select required value={featureCode} onChange={event => { setFeatureCode(event.target.value); setRequirementCode(''); }} className="form-control">
+            <option value="">{t('选择所属功能')}</option>{features.map(feature => <option key={feature.code} value={feature.code}>{feature.title}</option>)}</select></Field>
           <Field label={t('严重度')}><select value={severity} onChange={event => setSeverity(event.target.value as typeof severity)} className="form-control">
             <option value="critical">{t('致命 · 核心流程不可用')}</option><option value="high">{t('高 · 主要能力受阻')}</option>
             <option value="medium">{t('中 · 有替代路径')}</option><option value="low">{t('低 · 轻微问题')}</option></select></Field>
@@ -129,8 +139,8 @@ export function ReportDefectDialog({ features, requirements, onClose, onSubmit }
         <details><summary className="cursor-pointer text-xs font-semibold text-slate-600">{t('版本、环境与关联需求（选填）')}</summary>
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
             <Field label={t('发现版本 / 环境')}><input value={foundIn} onChange={event => setFoundIn(event.target.value)} placeholder={t('例如：v0.3.1 · Chrome 127')} className="form-control" /></Field>
-            <Field label={t('关联需求')}><select value={requirementCode} onChange={event => setRequirementCode(event.target.value)} className="form-control">
-              <option value="">{t('不关联需求')}</option>{availableRequirements.map(item => <option key={item.code} value={item.code}>{item.title}</option>)}</select></Field>
+            <Field label={t('关联需求')}><select disabled={loadingRequirements} value={requirementCode} onChange={event => setRequirementCode(event.target.value)} className="form-control">
+              <option value="">{t(loadingRequirements ? '正在加载需求…' : '不关联需求')}</option>{availableRequirements.map(item => <option key={item.code} value={item.code}>{item.title}</option>)}</select></Field>
           </div>
         </details>
       </fieldset>
@@ -172,7 +182,14 @@ export function DefectReportDetails({ defect }: { defect: DefectSummary }) {
         </li>;
       })}</ul> : t('暂无证据')}
     </dd></div>
-    {defect.description && <div><dt className="text-xs font-bold text-slate-500">{t('补充说明')}</dt><dd className="mt-1 whitespace-pre-wrap break-words">{defect.description}</dd></div>}
+    {defect.description && <div>
+      <dt className="text-xs font-bold text-slate-500">{t('补充说明')}</dt>
+      <dd className="mt-1 whitespace-pre-wrap break-words">
+        {defect.description.length > 240 || defect.description.split('\n', 7).length > 6
+          ? <details><summary className="cursor-pointer text-sm font-semibold text-cyan-700">{t('查看完整说明')}</summary>{defect.description}</details>
+          : defect.description}
+      </dd>
+    </div>}
   </dl>;
 }
 

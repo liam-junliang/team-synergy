@@ -1,6 +1,7 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { eq } from 'drizzle-orm';
 import { schema } from '@team-synergy/persistence';
 import { buildServer } from '../dist/server.js';
 import { closeTestDb, insertProject, insertProjectMember, insertTeam, insertUser, openTestDb } from './test-db.mjs';
@@ -126,4 +127,88 @@ test('architecture HTTP accepts source and preview together above the global 8 M
   const revised = await app.inject({ method: 'PATCH', url: `/architecture-documents/${created.json().data.document_code}`, headers: owner.headers,
     payload: { ...large, base_revision: 1, change_summary: 'same source' } });
   assert.equal(revised.statusCode, 200, revised.body.slice(0, 200));
+});
+
+test('architecture history metadata HTTP keeps the current diagram once at 1/50 versions and loads one exact version', async t => {
+  const { app, db, author, reader, owner, root } = await fixture();
+  const headers = author.headers;
+  const large = { ...payload, source_content: 'flowchart LR\n A[' + 'a'.repeat(64 * 1024) + '] --> B',
+    notes_markdown: 'n'.repeat(8192), preview_svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>' + 'p'.repeat(4096) + '</text></svg>' };
+  const created = await app.inject({ method: 'POST', url: root + '?history=metadata', headers, payload: large });
+  assert.equal(created.statusCode, 200);
+  const original = created.json().data;
+  const url = '/architecture-documents/' + original.document_code;
+  const detail = async () => {
+    const full = await app.inject({ method: 'GET', url, headers });
+    const compact = await app.inject({ method: 'GET', url: url + '?history=metadata', headers });
+    assert.equal(full.statusCode, 200);
+    assert.equal(compact.statusCode, 200);
+    const record = full.json().data;
+    t.diagnostic('architecture HTTP bytes at ' + record.current_revision + ' revisions: ' +
+      JSON.stringify({ full: full.rawPayload.length, metadata: compact.rawPayload.length }));
+    return { record, metadata: compact.json().data, fullBytes: full.rawPayload.length, compactBytes: compact.rawPayload.length };
+  };
+  const first = await detail();
+  const { architectureDocuments: documents, architectureDocumentRevisions: versions } = schema;
+  const [doc] = await db.select().from(documents).where(eq(documents.code, original.document_code));
+  await db.insert(versions).values(Array.from({ length: 49 }, (_, i) => ({
+    document_id: doc.id, revision: i + 2, title: doc.title, summary: doc.summary, content_kind: 'mermaid',
+    source_content: large.source_content + i, notes_markdown: large.notes_markdown + i, preview_svg: large.preview_svg,
+    change_summary: 'Saved', created_by: owner.id, created_at: 't1',
+  })));
+  await db.update(documents).set({ current_revision: 50 }).where(eq(documents.id, doc.id));
+  const last = await detail();
+  assert.ok(last.compactBytes < first.compactBytes * 1.5);
+  assert.ok(last.fullBytes > first.fullBytes * 20);
+  assert.deepEqual(first.metadata, original);
+  for (const { record, metadata } of [first, last]) {
+    const revisions = record.revisions.map(({ source_content, notes_markdown, preview_svg, ...fields }) => fields);
+    assert.deepEqual(metadata, { ...record, revisions });
+  }
+  const single = await app.inject({ method: 'GET', url: url + '/revisions/2', headers: reader.headers });
+  assert.equal(single.statusCode, 200);
+  assert.deepEqual(single.json().data, { document_code: doc.code, project_code: original.project_code, ...last.record.revisions.at(-2) });
+  assert.ok(single.rawPayload.length < first.compactBytes * 1.1);
+  const revised = await app.inject({ method: 'PATCH', url: url + '?history=metadata', headers,
+    payload: { base_revision: 50, source_content: 'flowchart LR\n A --> B', change_summary: 'New diagram' } });
+  assert.equal(revised.statusCode, 200);
+  const next = revised.json().data;
+  assert.equal(next.current_revision, 51);
+  const stale = await app.inject({ method: 'PATCH', url: url + '?history=metadata', headers,
+    payload: { base_revision: 50, change_summary: 'Stale' } });
+  assert.equal(stale.statusCode, 409);
+  assert.equal(stale.json().error.code, 'architecture_document_revision_conflict');
+  assert.equal(next.preview_svg, null);
+  assert.equal(next.revisions.length, 51);
+  assert.deepEqual(next.revisions.slice(1), last.metadata.revisions);
+  assert.deepEqual(next, (await app.inject({ method: 'GET', url: url + '?history=metadata', headers })).json().data);
+  assert.equal((await app.inject({ method: 'GET', url: url + '?history=metadata', headers: reader.headers })).json().data.can_edit, false);
+});
+
+test('architecture single-version HTTP checks membership before version, rejects invalid and missing versions, never falls back', async () => {
+  const { app, root, author, outsider } = await fixture();
+  const headers = author.headers;
+  const original = (await app.inject({ method: 'POST', url: root, payload, headers })).json().data;
+  const path = '/architecture-documents/' + original.document_code;
+  const single = (version, actor = headers) => app.inject({ method: 'GET', url: path + '/revisions/' + version, headers: actor });
+  for (const version of ['0', '-1', '1.5', '1e0', '1x', '9007199254740992']) {
+    const invalid = await single(version);
+    assert.equal(invalid.statusCode, 422, invalid.body);
+    assert.equal(invalid.json().error.code, 'architecture_document_revision_invalid');
+  }
+  for (const version of [1, 0, 2]) {
+    assert.equal((await single(version, outsider.headers)).statusCode, 403);
+    assert.equal((await single(version, {})).statusCode, 401);
+  }
+  const missing = await single(2);
+  assert.equal(missing.statusCode, 404, missing.body);
+  assert.equal(missing.json().error.code, 'architecture_document_revision_not_found');
+  const wrong = await app.inject({ method: 'GET', url: '/architecture-documents/missing/revisions/1', headers });
+  assert.equal(wrong.statusCode, 404);
+  assert.equal(wrong.json().error.code, 'architecture_document_not_found');
+  assert.equal((await app.inject({ method: 'GET', url: path + '?history=other', headers })).statusCode, 400);
+  assert.equal((await app.inject({ method: 'GET', url: path + '?history=metadata', headers: outsider.headers })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'GET', url: path + '?history=metadata' })).statusCode, 401);
+  assert.deepEqual((await single(1)).json().data,
+    { document_code: original.document_code, project_code: original.project_code, ...original.revisions[0] });
 });

@@ -7,6 +7,47 @@ import { test } from 'node:test';
 import { schema } from '@team-synergy/persistence';
 import { createHttpTestContext, insertMember, insertProject, insertTeam, insertUser, testCode } from './http-test-helpers.mjs';
 
+test('CLI checks the round read from defect list before changing a returned defect', async t => {
+  const context = await createHttpTestContext(import.meta.url);
+  t.after(() => context.cleanup());
+  const { db } = context;
+  const team = await insertTeam(db);
+  const project = await insertProject(db, { teamId: team.id });
+  const user = await insertUser(db, { account: 'owner', displayName: 'owner' });
+  await insertMember(db, { principalId: user.id, projectId: project.id, role: 'owner', displayName: 'owner' });
+  const token = 'defect-round-cli-fixture';
+  await db.insert(schema.devices).values({ principal_id: user.id, device_name: 'CLI',
+    credential_hash: createHash('sha256').update(token).digest('hex'), created_at: new Date().toISOString() });
+  const [feature] = await db.insert(schema.features).values({ project_id: project.id, title: 'Export' }).returning();
+  const [defect] = await db.insert(schema.defects).values({
+    feature_id: feature.id, title: 'Empty export', severity: 'high', reported_by: user.id, description: '', status: 'retest',
+  }).returning();
+  const run = async (args, status = 0) => {
+    const result = await context.runCli(args, { TSP_DEVICE_TOKEN: token }, { cwd: context.tmp });
+    assert.equal(result.status, status, result.err || result.out);
+    const envelope = JSON.parse(result.out);
+    return status === 0 ? envelope.data : envelope.error;
+  };
+  const read = async () => (await run(['defect', 'list', '--project', project.code]))[0];
+  const move = (to, round, status) => run(['defect', 'transition', defect.code, '--to', to, '--expected-round', round], status);
+  const create = (round, status, source = ['defect-fix', '--defect', defect.code]) =>
+    run(['task', 'create', '--feature', feature.code, '--title', 'Fix export', '--profile', 'builder', '--source', ...source,
+      '--acceptance', '[{"id":"AC-1","text":"Export all rows"}]', '--expected-round', round], status);
+  assert.equal((await read()).round_code, null);
+  assert.equal((await move('triaged', 'first')).status, 'triaged');
+  const current = await read();
+  assert.ok(current.round_code);
+  assert.equal((await create('first', 1)).code, 'defect_transition_invalid');
+  assert.equal((await create('null', 1)).code, 'validation_failed');
+  assert.equal((await create('first', 1, ['ad-hoc'])).code, 'validation_failed');
+  const task = await create(current.round_code);
+  assert.deepEqual((await read()).fix_tasks.map(item => [item.task_code, item.current_round]), [[task.task_code, true]]);
+  assert.equal((await move('rejected', 'first', 1)).code, 'defect_transition_invalid');
+  assert.equal((await move('rejected', defect.code, 1)).code, 'defect_transition_invalid');
+  assert.equal((await move('rejected', 'null', 1)).code, 'validation_failed');
+  assert.equal((await move('rejected', current.round_code)).status, 'rejected');
+});
+
 test('CLI reports defect facts and mixed evidence over HTTP, downloads exact bytes and respects project access', async t => {
   const context = await createHttpTestContext(import.meta.url);
   t.after(() => context.cleanup());

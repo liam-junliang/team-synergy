@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Fragment, useEffect, useId, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type {
   A2ACollabScope, A2AThreadStatus, AgentInboundPolicy, CollabCitation, CollabDelegationMeta,
   CollabMessageItem, CollabThreadDetail, CollabThreadSummary, ResolveDelegationGateInput,
 } from '../../../packages/contracts/src/agent-network';
+import { isPublicCode } from '../../../packages/contracts/src/public-code';
+import { CollabDirectoryAction } from './CollabAgentDirectory';
 import {
   agentCollabKey, agentFleetKey, createThreadRuling, getCollabThread, listCollabThreads,
   listRegisteredAgents, resolveDelegationGate, updateRegisteredAgent,
@@ -12,17 +14,17 @@ import { AgentCollabContext, collabFieldClass, collabQuietButton, type RefreshCo
 import { agentHarnessLabels, agentInboundPolicyLabels, agentProfileLabels, AgentInboundPolicyOptions } from './AgentRegistrationFields';
 import type { AuthUser, ProjectSummary } from './api';
 import { formatDateTime, t } from './i18n';
-import { SkillError } from './SkillShared';
+import { CopyCommand, SkillError } from './SkillShared';
 import { useLocale } from './useLocale';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { navigateWorkspace } from './workspaceNavigation';
-import { agentCollabWorkspacePath, taskWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { agentCollabWorkspacePath, agentFleetWorkspacePath, taskWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 
 const scopes = [
   { value: 'all', label: '全部记录' },
-  { value: 'pending', label: '🔔 待我处理' },
-  { value: 'public', label: '🌐 项目公开' },
-  { value: 'private', label: '🔒 内部对话' },
+  { value: 'pending', label: '待我处理' },
+  { value: 'public', label: '项目公开' },
+  { value: 'private', label: '内部对话' },
 ] as const;
 
 const threadStatus: Record<A2AThreadStatus, string> = {
@@ -59,13 +61,20 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
   const queryClient = useQueryClient();
   const [boundaryVisible, setBoundaryVisible] = useState(true);
   const [contextOpen, setContextOpen] = useState(true);
+  const [resolved, setResolved] = useState<{ list: string; code: string }>();
+  const main = useRef<HTMLElement>(null);
+  const backLink = useRef<HTMLAnchorElement>(null);
   const scope = route.agentCollabScope ?? (route.taskCode ? 'public' : 'all');
   const q = route.agentCollabSearch;
   const projectCode = project?.code ?? route.projectCode;
   const listProject = scope === 'private' ? undefined : projectCode;
+  const privateDirectory = scope === 'private' || (!projectCode && scope !== 'public');
+  const canBrowse = Boolean(user.code) && (privateDirectory || (project?.status === 'active'
+    && project.code === route.projectCode && isPublicCode(project.code)));
   const taskCode = scope === 'private' ? undefined : route.taskCode;
+  const listKey = [...agentCollabKey(user.code), 'list', scope, listProject, taskCode, q];
   const list = useQuery({
-    queryKey: [...agentCollabKey(user.code), 'list', scope, listProject, taskCode, q],
+    queryKey: listKey,
     queryFn: ({ signal }) => listCollabThreads({ scope, project: listProject, task: taskCode, q }, signal),
     enabled: scope !== 'public' || !!projectCode,
     gcTime: 0,
@@ -73,8 +82,10 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
   });
   const threads = list.isSuccess ? list.data.filter(thread => matchesContext(thread, scope, user.code, projectCode, taskCode)) : [];
   const firstThread = threads[0]?.thread_code;
-  const selectedCode = route.agentThreadCode ?? firstThread;
-  const detailKey = [...agentCollabKey(user.code), 'detail', projectCode, selectedCode];
+  // The server filters pending work by the current owner. An old detail cache cannot establish membership.
+  const selectedCode = threads.find(item => item.thread_code === route.agentThreadCode)?.thread_code;
+  const listPath = agentCollabWorkspacePath(route, { scope, taskCode, q });
+  const detailKey = [...agentCollabKey(user.code), 'detail', projectCode, route.agentThreadCode];
   const detail = useQuery({
     queryKey: detailKey,
     queryFn: ({ signal }) => getCollabThread(selectedCode ?? '', signal),
@@ -82,12 +93,28 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
     gcTime: 0,
     refetchInterval: 30_000,
   });
-  const thread = detail.data && !detail.isError && matchesContext(detail.data, scope, user.code, projectCode, taskCode) ? detail.data : undefined;
+  const thread = selectedCode && detail.data && !detail.isError && matchesContext(detail.data, scope, user.code, projectCode, taskCode)
+    && (scope !== 'pending' || needsDecision(detail.data, user.code)) ? detail.data : undefined;
   const firstThreadPath = firstThread && agentCollabWorkspacePath(route, { scope, taskCode, q, threadCode: firstThread });
 
   useEffect(() => {
-    if (!route.agentThreadCode && firstThreadPath) navigateWorkspace(firstThreadPath, { replace: true });
-  }, [firstThreadPath, route.agentThreadCode]);
+    if (!list.isSuccess || selectedCode) return;
+    const wide = window.matchMedia('(min-width: 64rem)');
+    const select = () => {
+      if (wide.matches && firstThreadPath) navigateWorkspace(firstThreadPath, { replace: true });
+      else if (route.agentThreadCode) navigateWorkspace(listPath, { replace: true });
+    };
+    select();
+    wide.addEventListener('change', select);
+    return () => wide.removeEventListener('change', select);
+  }, [firstThreadPath, list.isSuccess, listPath, route.agentThreadCode, selectedCode]);
+
+  useEffect(() => {
+    if (main.current && !window.matchMedia('(min-width: 64rem)').matches) {
+      main.current.scrollTop = 0;
+      backLink.current?.focus({ preventScroll: true });
+    }
+  }, [selectedCode]);
 
   function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -99,22 +126,29 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
     if (updated && queryClient.getQueryCache().find({ queryKey: detailKey, exact: true })?.getObserversCount()) {
       const key = updated.thread_code === selectedCode ? detailKey : [...agentCollabKey(user.code), 'excerpt', updated.thread_code];
       queryClient.setQueryData(key, updated);
+      if (scope === 'pending' && selectedCode === updated.thread_code && !needsDecision(updated, user.code)) {
+        setResolved({ list: listPath, code: updated.thread_code });
+        queryClient.setQueryData<CollabThreadSummary[]>(listKey, previous => previous?.filter(item => item.thread_code !== selectedCode));
+      }
     }
     return queryClient.invalidateQueries({ queryKey: agentCollabKey(user.code) });
   };
 
-  return <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-slate-50 text-slate-900 [scroll-padding-top:4rem] lg:overflow-hidden">
-    {boundaryVisible && <div className="flex shrink-0 items-start justify-between gap-3 border-b border-cyan-200 bg-cyan-50 px-4 py-2.5 text-xs leading-5 text-cyan-950 sm:px-5">
-      <p><strong>{t('本地宿主与 Web 协作')}</strong><span className="ml-2">{t('在本地宿主实时指挥自己的 Agent。Web 用于观察协作，异步审批、裁决和便签写入平台信箱。')}</span></p>
-      <button type="button" className="shrink-0 rounded px-2 font-semibold hover:bg-cyan-100" onClick={() => setBoundaryVisible(false)} aria-label={t('关闭协作提示')}>×</button>
+  return <main ref={main} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-slate-50 text-slate-900 [scroll-padding-top:4rem] lg:overflow-hidden">
+    {selectedCode && <a ref={backLink} href={listPath} className="ui-context-action ui-context-action-accent my-2 ml-2 self-start lg:hidden">← {t('返回会话列表')}</a>}
+    {boundaryVisible && <div className={`${selectedCode ? 'hidden lg:flex' : 'flex'} shrink-0 items-center justify-between gap-3 border-b border-cyan-200 bg-cyan-50 px-4 py-2 text-xs leading-5 text-cyan-950 sm:px-5`}>
+      <p>{t('在这里查看、审批或裁决。查看会话不会领取消息，收发请使用已连接的 Agent。')}</p>
+      <button type="button" className="ui-context-action ui-context-action-accent" onClick={() => setBoundaryVisible(false)} aria-label={t('关闭协作提示')}>×</button>
     </div>}
     <div className="flex flex-none flex-col lg:min-h-0 lg:flex-1 lg:flex-row">
-      <aside aria-label={t('协作会话')} className="flex shrink-0 flex-col border-b border-slate-200 bg-white lg:w-64 lg:border-r lg:border-b-0 xl:w-72">
+      <aside aria-label={t('协作会话')} className={`${selectedCode ? 'hidden lg:flex' : 'flex'} min-w-0 shrink-0 flex-col border-b border-slate-200 bg-white lg:w-64 lg:border-r lg:border-b-0 xl:w-72`}>
         <div className="shrink-0 space-y-3 border-b border-slate-200 p-4">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h1 className="text-base font-bold">{t('协作记录')}</h1>
             <span className="max-w-full truncate text-xs text-slate-500">{project?.name ?? (projectCode || t('个人空间'))}</span>
           </div>
+          {list.isSuccess && canBrowse && <CollabDirectoryAction key={JSON.stringify([user.code, scope, listProject])}
+            userCode={user.code} context={privateDirectory ? {} : route} />}
           <form key={q ?? ''} role="search" onSubmit={search} className="flex gap-2">
             <input className={`${collabFieldClass} !mt-0 !py-1.5`} name="q" type="search" defaultValue={q} maxLength={200}
               placeholder={t('搜索会话标题或内容')} aria-label={t('搜索协作会话')} />
@@ -134,35 +168,79 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
             <span>{t('任务筛选')} <code className="break-all">{taskCode}</code></span>
             <a href={agentCollabWorkspacePath(route, { scope, q })} className="font-semibold underline-offset-2 hover:underline">{t('清除')}</a>
           </div>}
+          {resolved?.list === listPath && !threads.some(item => item.thread_code === resolved.code) &&
+            <p role="status" className="text-xs text-emerald-800">{t('已处理。')}
+              <a href={agentCollabWorkspacePath(route, { scope: 'all', threadCode: resolved.code })} className="font-semibold underline underline-offset-2">
+                {t('查看处理记录')}
+              </a>
+            </p>}
         </div>
-        <div className="min-h-0 max-h-60 overflow-y-auto px-2.5 py-2 lg:max-h-none lg:flex-1">
-          {scope === 'public' && !projectCode && <p className="p-2 text-sm text-slate-600">{t('请先选择项目')}</p>}
+        <div className="min-h-0 px-2.5 py-2 empty:hidden lg:flex-1 lg:overflow-y-auto">
           {list.isLoading && <p role="status" className="p-2 text-sm text-slate-500">{t('正在读取协作会话…')}</p>}
           {list.isError && <div className="space-y-2 p-2"><SkillError error={list.error} /><button type="button" className={collabQuietButton} onClick={() => void list.refetch()}>{t('重试')}</button></div>}
-          {list.isSuccess && !threads.length && <p className="p-2 text-sm text-slate-600">{t('没有匹配的协作会话。')}</p>}
-          <ul className="space-y-1">
+          {threads.length > 0 && <ul className="space-y-1">
             {threads.map(item => <li key={item.thread_code}>
               <ThreadListItem thread={item} selected={item.thread_code === selectedCode}
                 href={agentCollabWorkspacePath(route, { scope, taskCode, q, threadCode: item.thread_code })} />
             </li>)}
-          </ul>
+          </ul>}
         </div>
       </aside>
       {thread ? <Timeline key={JSON.stringify([projectCode, thread.thread_code])} thread={thread} user={user} project={project} refresh={refresh}
-        contextOpen={contextOpen} toggleContext={() => setContextOpen(open => !open)} /> : <section className="grid min-h-64 flex-1 place-items-center p-4 text-center text-sm text-slate-500">
-        {detail.isError ? <div className="max-w-sm space-y-2"><SkillError error={detail.error} /><button type="button" className={collabQuietButton} onClick={() => void detail.refetch()}>{t('重试')}</button></div>
-          : <p role="status">{t(detail.isFetching ? '正在读取时间线…' : detail.data ? '此会话不在当前协作范围内。' : '选择一条协作会话查看时间线。')}</p>}
-      </section>}
+        contextOpen={contextOpen} toggleContext={() => setContextOpen(open => !open)} />
+        : selectedCode ? <section className="grid min-h-64 flex-1 place-items-center p-4 text-center text-sm text-slate-500">
+          {detail.isError ? <div className="max-w-sm space-y-2"><SkillError error={detail.error} /><button type="button" className={collabQuietButton} onClick={() => void detail.refetch()}>{t('重试')}</button></div>
+            : <p role="status">{t(detail.data ? '此会话不在当前协作范围内。' : '正在读取时间线…')}</p>}
+        </section> : !threads.length && !list.isLoading && !list.isError &&
+          <EmptyThreads route={route} scope={scope} projectCode={listProject} filtered={!!(q || taskCode)} />}
     </div>
   </main>;
+}
+
+function EmptyThreads({ route, scope, filtered, projectCode }: {
+  route: WorkspaceRoute; scope: A2ACollabScope; filtered: boolean; projectCode?: string;
+}) {
+  const pending = scope === 'pending';
+  const needsProject = scope === 'public' && !projectCode;
+  const title = needsProject ? '请先选择项目' : filtered ? '没有匹配的协作会话。' : pending ? '没有需要你处理的协作' : '开始第一次协作';
+  return <section className="grid min-h-56 min-w-0 flex-1 place-items-center overflow-y-auto p-4 pb-20 sm:p-6">
+    <div className="w-full max-w-md space-y-3">
+      <h2 role="status" className="text-lg font-bold text-slate-900">{t(title)}</h2>
+      {needsProject || filtered || pending
+        ? <a className="ui-button ui-button-secondary" href={agentCollabWorkspacePath(route, { scope: filtered && !needsProject ? scope : 'all' })}>
+            {t(filtered && !needsProject ? '清除筛选' : '查看全部记录')}
+          </a>
+        : <>
+          <p className="text-sm leading-6 text-slate-600">{t(projectCode
+            ? '在会话列表中查找项目分身。选择对象后，先在宿主中核对双方身份和共享范围。'
+            : '私下咨询只能选择你账号下的另一个分身。')}</p>
+          <p className="ui-help">{t('尚未接入分身？请先创建或绑定。')}{' '}
+            <a className="ui-next-action" href={agentFleetWorkspacePath(projectCode ? route : {})}>{t('我的 Agent')}</a>
+          </p>
+        </>}
+    </div>
+  </section>;
 }
 
 function matchesContext(thread: CollabThreadSummary, scope: A2ACollabScope, userCode: string, projectCode?: string, taskCode?: string) {
   if (scope === 'private' && thread.visibility !== 'private') return false;
   if (scope === 'public' && thread.visibility !== 'public') return false;
   if (thread.visibility === 'private' && thread.owner_user_code !== userCode) return false;
-  if (scope !== 'private' && projectCode && thread.project_code !== projectCode) return false;
+  if (scope !== 'private' && projectCode && (thread.visibility !== 'public' || thread.project_code !== projectCode)) return false;
   return !taskCode || thread.task_code === taskCode;
+}
+
+function canDecline(delegation: CollabDelegationMeta) {
+  return delegation.gate_status === 'pending' && (delegation.can_viewer_reject_gate ?? delegation.can_viewer_decide_gate);
+}
+
+function pendingRequest(thread: CollabThreadDetail, userCode: string) {
+  return thread.messages.find(({ delegation }) => delegation?.target_owner_user_code === userCode && canDecline(delegation));
+}
+
+function needsDecision(thread: CollabThreadDetail, userCode: string) {
+  return (thread.status === 'awaiting_ruling' && thread.owner_user_code === userCode && thread.can_viewer_ruling)
+    || !!pendingRequest(thread, userCode);
 }
 
 function ThreadListItem({ thread, selected, href }: { thread: CollabThreadSummary; selected: boolean; href: string }) {
@@ -201,7 +279,7 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
   const [protocol, setProtocol] = useState(false);
   const [highlight, setHighlight] = useState<string>();
   const queryClient = useQueryClient();
-  const pendingGate = thread.messages.find(message => message.delegation?.gate_status === 'pending' && message.delegation.can_viewer_decide_gate);
+  const pendingGate = pendingRequest(thread, user.code);
   const pendingRuling = thread.status === 'awaiting_ruling' && thread.can_viewer_ruling;
   const rulingMessage = pendingRuling ? [...thread.messages].reverse().find(message => message.kind === 'agent_message')?.message_code : rulingReceipt;
   const pendingId = useId();
@@ -211,8 +289,7 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
   const fleet = useQuery({
     queryKey: [...agentFleetKey(user.code), 'gate-policy'],
     queryFn: ({ signal }) => listRegisteredAgents(undefined, signal),
-    enabled: thread.messages.some(({ delegation }) => delegation?.gate_status === 'pending'
-      && delegation.can_viewer_decide_gate && delegation.target_owner_user_code === user.code),
+    enabled: thread.messages.some(({ delegation }) => delegation?.target_owner_user_code === user.code && delegation.can_viewer_decide_gate),
     gcTime: 0,
   });
   const linkedTask = thread.linked_task?.task_code ?? thread.task_code;
@@ -246,12 +323,12 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
           <div className="flex flex-wrap gap-1.5">
             {thread.can_viewer_ruling && <button type="button" className={collabQuietButton} onClick={() => setNoteOpen(true)}>{t('+ 留异步便签')}</button>}
             <button type="button" className={collabQuietButton} aria-pressed={protocol} onClick={() => setProtocol(open => !open)}>{t('A2A 协议元数据')}</button>
-            <button type="button" className={collabQuietButton} aria-expanded={contextOpen} onClick={toggleContext}>{t(contextOpen ? '收起侧栏' : '展开拓扑侧栏')}</button>
+            <button type="button" className={collabQuietButton} aria-expanded={contextOpen} onClick={toggleContext}>{t(contextOpen ? '收起关联信息' : '展开关联信息')}</button>
           </div>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 break-all text-xs text-slate-600">
           {linkedTask && <span>{t('关联任务')} {thread.project_code ? <a className="font-semibold text-cyan-800 hover:underline" href={taskWorkspacePath(thread.project_code, linkedTask)}>{linkedTask}</a> : <code>{linkedTask}</code>}</span>}
-          <span>A2A Context <code className="text-slate-800">{thread.a2a_context_id}</code></span>
+          {protocol && <span>A2A Context <code className="text-slate-800">{thread.a2a_context_id}</code></span>}
           {thread.base_snapshot !== null && <span>{t('基线快照 #{revision}', { revision: thread.base_snapshot })}</span>}
           {highlightLabel && <button type="button" onClick={() => setHighlight(undefined)} className="font-semibold text-cyan-800 hover:underline">{t('清除 {agent} 高亮', { agent: highlightLabel })}</button>}
         </div>
@@ -268,14 +345,15 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
             {pendingRuling && <button type="button" className={collabQuietButton} onClick={() => jumpTo(rulingId)}>{t('定位到裁决卡 ↓')}</button>}
           </div>
         </div>}
-        <div className="space-y-3 p-4 sm:p-5">
+        <div className={`space-y-3 p-4 sm:p-5 ${contextOpen ? '' : 'pb-20 sm:pb-20'}`}>
           {thread.visibility === 'private' && <p className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs leading-5 text-indigo-900">{t('这段对话仅本人可见。只有你确认发布的结论摘录会进入项目。')}</p>}
           {thread.same_principal_self_check && <p className="rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs leading-5 text-cyan-950">{t('同主体多 Agent 自检记录 · 不替代正式跨成员独立验收')}</p>}
           {thread.messages.map(message => <Fragment key={message.message_code}>
             <TimelineMessage message={message} owner={message.sender_agent_code ? senders.get(message.sender_agent_code) : undefined}
               highlighted={!!highlight && highlight === message.sender_agent_code} protocol={protocol} onCitation={setCitation}>
               {message.delegation && <GateCard messageCode={message.message_code} delegation={message.delegation} refresh={refresh} refreshPolicy={refreshPolicy}
-                editable={message.delegation.target_owner_user_code === user.code}
+                projectCode={thread.visibility === 'public' ? thread.project_code ?? undefined : undefined}
+                editable={message.delegation.target_owner_user_code === user.code} requester={message.sender_user_code === user.code}
                 policy={fleet.data?.find(agent => agent.agent_code === message.delegation?.target_agent_code)?.inbound_policy} />}
             </TimelineMessage>
             {rulingMessage === message.message_code && ruling}
@@ -343,8 +421,8 @@ function TimelineMessage({ message, owner, highlighted, protocol, onCitation, ch
   </article>;
 }
 
-function GateCard({ messageCode, delegation, editable, policy, refresh, refreshPolicy }: {
-  messageCode: string; delegation: CollabDelegationMeta; editable: boolean; policy?: AgentInboundPolicy;
+function GateCard({ projectCode, messageCode, delegation, editable, requester, policy, refresh, refreshPolicy }: {
+  projectCode?: string; messageCode: string; delegation: CollabDelegationMeta; editable: boolean; requester: boolean; policy?: AgentInboundPolicy;
   refresh: RefreshCollab; refreshPolicy: () => Promise<unknown>;
 }) {
   const id = useId();
@@ -363,6 +441,9 @@ function GateCard({ messageCode, delegation, editable, policy, refresh, refreshP
     gcTime: 0,
   });
   const status = delegation.gate_status;
+  const recipient = editable && (status === 'approved' || status === 'not_required');
+  const allowApproval = delegation.can_viewer_decide_gate;
+  const allowDenial = editable && canDecline(delegation);
   const receipt = status === 'approved' || status === 'rejected';
   const rejectedByPlatform = !!delegation.gate_decided_at;
   const tone = status === 'pending' ? 'border-amber-200 bg-amber-50 text-amber-950'
@@ -373,18 +454,23 @@ function GateCard({ messageCode, delegation, editable, policy, refresh, refreshP
     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
       <span className="break-words font-bold">{t(delegationKind[delegation.task_kind])} <span aria-hidden="true">→</span> {delegation.target_agent_handle}</span>
       {status === 'pending' && <span>{t('等待审批，委派尚未投递。')}</span>}
-      {status === 'pending' && policy && <span>{t('当前规则')} · {t(agentInboundPolicyLabels[policy])}</span>}
+      {status === 'pending' && allowApproval && policy && <span>{t('当前规则')} · {t(agentInboundPolicyLabels[policy])}</span>}
     </div>
-    {status === 'pending' && delegation.can_viewer_decide_gate && <>
+    {status === 'pending' && !editable && <p>{t('仅接收方可以审批。')}</p>}
+    {status === 'pending' && editable && !allowDenial && <p>{t('当前分身无法审批，请检查分身状态和项目权限。')}</p>}
+    {allowDenial && <>
+      {!allowApproval && <p className="leading-5">{t('分身停用或权限不足，无法放行。你仍可拒绝。')}</p>}
       <div className="flex flex-wrap items-center gap-1.5">
-        <button type="button" aria-label={t('批准放行')} disabled={decision.isPending || changePolicy.isPending} className="rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
-          onClick={() => decision.mutate({ decision: 'approve', note: note.trim() || undefined })}><span aria-hidden="true" className="mr-1">✅</span>{t('批准放行')}</button>
-        <button type="button" aria-label={t('拒绝')} disabled={decision.isPending || changePolicy.isPending} className="rounded-lg border border-rose-300 bg-white px-3 py-1.5 font-semibold text-rose-800 hover:bg-rose-50 disabled:opacity-60"
-          onClick={() => decision.mutate({ decision: 'reject', note: note.trim() || undefined })}><span aria-hidden="true" className="mr-1">✋</span>{t('拒绝')}</button>
-        <button type="button" aria-expanded={noteOpen} aria-controls={`${id}-note`} className={collabQuietButton} onClick={() => setNoteOpen(open => !open)}>{t(noteOpen ? '收起说明' : '+ 附一句约束说明')}</button>
-        {editable && <div className="relative ml-auto" onKeyDown={event => { if (event.key === 'Escape') setPolicyOpen(false); }}>
+        {allowApproval && <button type="button" aria-label={t('批准放行')} disabled={decision.isPending || changePolicy.isPending} className="ui-button ui-button-success"
+          onClick={() => decision.mutate({ decision: 'approve', note: note.trim() || undefined })}>{t('批准放行')}</button>}
+        <button type="button" aria-label={t('拒绝')} disabled={decision.isPending || changePolicy.isPending} className="ui-button ui-button-danger"
+          onClick={() => decision.mutate({ decision: 'reject', note: note.trim() || undefined })}>{t('拒绝')}</button>
+        <button type="button" aria-expanded={noteOpen} aria-controls={`${id}-note`} className={collabQuietButton} onClick={() => setNoteOpen(open => !open)}>
+          {t(noteOpen ? '收起说明' : allowApproval ? '+ 附一句约束说明' : '+ 填写拒绝理由')}
+        </button>
+        {allowApproval && <div className="relative ml-auto" onKeyDown={event => { if (event.key === 'Escape') setPolicyOpen(false); }}>
           <button type="button" aria-expanded={policyOpen} aria-controls={`${id}-policy`} className={collabQuietButton}
-            disabled={decision.isPending || changePolicy.isPending} onClick={() => setPolicyOpen(open => !open)}>{t('⚙ 调整默认规则 ▾')}</button>
+            disabled={decision.isPending || changePolicy.isPending} onClick={() => setPolicyOpen(open => !open)}>{t('调整默认规则')} ▾</button>
           {policyOpen && <form id={`${id}-policy`} onSubmit={event => {
             event.preventDefault();
             const value = new FormData(event.currentTarget).get('policy') as AgentInboundPolicy;
@@ -401,7 +487,7 @@ function GateCard({ messageCode, delegation, editable, policy, refresh, refreshP
           </form>}
         </div>}
       </div>
-      {noteOpen && <label id={`${id}-note`} className="block font-semibold">{t('放行约束或拒绝理由（可选）')}
+      {noteOpen && <label id={`${id}-note`} className="block font-semibold">{t(allowApproval ? '放行约束或拒绝理由（可选）' : '拒绝理由（可选）')}
         <input className={collabFieldClass} value={note} onChange={event => setNote(event.target.value)} maxLength={500} disabled={decision.isPending} />
       </label>}
       <SkillError error={decision.error} />
@@ -412,6 +498,15 @@ function GateCard({ messageCode, delegation, editable, policy, refresh, refreshP
       {delegation.gate_note && <span className="break-words">{delegation.gate_note}</span>}
       {delegation.gate_decided_at && <time dateTime={delegation.gate_decided_at}>{formatDateTime(delegation.gate_decided_at)}</time>}
     </div>}
+    {(requester || recipient) && <details className="text-slate-700">
+      <summary className="cursor-pointer py-1 font-semibold text-cyan-800">{t('在原 Agent 中接续')}</summary>
+      <p className="mb-2 leading-5">{t('请在原分身中查询历史。查看会话不会领取未读消息。若无权限，请核对分身绑定和项目授权。')}</p>
+      <CopyCommand command={'poll_agent_inbox ' + JSON.stringify({ projectCode, a2a_task_code: delegation.a2a_task_code })} />
+      {recipient && projectCode && <>
+        <p className="mb-2 leading-5">{t('断线后可找回这个项目中尚未完成的收件任务。')}</p>
+        <CopyCommand command={'poll_agent_inbox ' + JSON.stringify({ projectCode, recover_open: true })} />
+      </>}
+    </details>}
   </section>;
 }
 

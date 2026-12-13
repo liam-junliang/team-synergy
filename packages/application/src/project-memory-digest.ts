@@ -4,6 +4,7 @@ import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { lockAggregate } from './aggregate-lock.js';
 import { memoryCandidateDateFilter, type MemoryCandidateDates } from './memory-candidate-search.js';
+import { readCurrentSharedMemory } from './memory-fragment-sources.js';
 import { lexicalVariantScore, tokenizeBilingualSearch, toOrTsQuery, uniqueQueryTokens, weightedSearchTsvectorSql, writtenLikeSource } from './memory-tokenizer.js';
 import { assertProjectAccess } from './project-access.js';
 import { listCurrentProjectMaterialCandidates } from './project-material-catalog.js';
@@ -87,30 +88,9 @@ export function buildDeterministicProjectDigest(candidates: readonly DigestCandi
 
 async function loadAuthoritativeDigestCandidates(tx: Tx, projectId: bigint, sources?: readonly string[]): Promise<DigestCandidateItem[]> {
   if (sources && !sources.length) return [];
-  const { memoryFragments: fragments, memoryCaptureReceipts: receipts, requirementTopicEntries: entries } = schema;
-  const decisionRows = await tx.select({
-    source: entries.code,
-    text: fragments.text,
-    createdAt: fragments.created_at,
-  }).from(fragments)
-    .innerJoin(receipts, eq(receipts.id, fragments.receipt_id))
-    .innerJoin(entries, eq(entries.id, fragments.entry_id))
-    .innerJoin(schema.requirementTopics, eq(schema.requirementTopics.id, entries.topic_id))
-    .innerJoin(schema.requirements, eq(schema.requirements.id, receipts.requirement_id))
-    .where(and(
-      eq(receipts.project_id, projectId),
-      sources ? inArray(entries.code, [...sources]) : undefined,
-      eq(fragments.state, 'confirmed'),
-      isNull(fragments.withdrawn_at),
-      isNull(entries.withdrawn_at),
-      eq(schema.requirementTopics.status, 'decided'),
-      eq(schema.requirements.current_revision, receipts.revision_after),
-      sql`not exists (select 1 from memory_fragments newer where newer.supersedes_id = ${fragments.id})`,
-      sql`not exists (select 1 from requirement_topic_entries next where next.supersedes_entry_id = ${entries.id})`,
-      sql`not exists (select 1 from requirement_topic_entries newer where newer.topic_id = ${entries.topic_id} and newer.entry_type = 'decision' and newer.withdrawn_at is null and newer.id > ${entries.id})`,
-    ))
-    .orderBy(desc(fragments.id))
-    .limit(sources?.length ?? 12);
+  const { items: decisionRows } = await readCurrentSharedMemory(tx, projectId, {
+    limit: sources?.length ?? 12, confirmedOnly: true, sources,
+  });
 
   const materials = await listCurrentProjectMaterialCandidates(tx, { projectId, revisionCodes: sources });
   const materialItems: DigestCandidateItem[] = (sources ? materials : materials.slice(0, 12)).map(item => ({
@@ -123,9 +103,9 @@ async function loadAuthoritativeDigestCandidates(tx: Tx, projectId: bigint, sour
 
   return [
     ...decisionRows.map(row => ({
-      source: row.source,
+      source: row.data.source,
       kind: 'confirmed_decision' as const,
-      text: row.text,
+      text: row.data.text,
       createdAt: row.createdAt,
     })),
     ...materialItems,

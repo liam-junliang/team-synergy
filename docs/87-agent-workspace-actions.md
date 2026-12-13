@@ -1,17 +1,48 @@
 # Agent 工具动作与权限规范
 
-适用项目：Team Synergy。本文记录已部署版本的能力、扩展动作清单和操作契约，供成员和 Agent 对照选用。扩展动作清单对应本次开发分支，生效版本以当前连接的工具目录及平台发布记录为准。
+本文记录 Team Synergy 当前开发分支的工具、权限和操作契约，供成员和 Agent 对照选用。已上线能力以实际连接返回的工具目录及平台发布记录为准。
 
 ## 先确认账号与目标
 
-1. 远程 Agent 调用 `get_connection_context`，CLI 使用 `tsp auth whoami`。需要创建项目时先调用 `list_teams`，业务操作先调用 `list_projects`。沿用同一平台已经返回的团队、项目和对象编码。
+1. 在 HTTP Connector 调用 `get_connection_context {}` 核对 `userCode`。CLI 用 `tsp auth whoami` 核对 `user_code`，再用 `tsp tools call get_connection_context` 核对本机工具返回的 `account.userCode`。任一账号与网页指令不符就先停止。创建项目前用 `list_teams` 核对团队，查询项目时用 `list_projects` 定位。沿用同一平台返回的编码。
 2. Connector 用 `search_tools` 按模块、关键词和项目找工具，再看工具的输入 schema。CLI 用 `tsp tools search` 查目录，`tsp tools list` 查看当前安装版本的完整输入 schema。项目动作逐次传 `projectCode`，CLI 可用 `--project`。团队和项目创建使用账号范围的连接。
-3. 两种入口执行相同的业务动作。平台按当前账号状态、项目角色、对象归属及业务状态判定请求。记录正文、版本、关系和审计进入各自的业务模块，文档和记忆检索沿用来源引用。
+3. 想知道下一步时，先调用 `get_project_delivery_brief {"projectCode":"CODE"}` 或 `tsp tools call get_project_delivery_brief --project CODE`。请将 `CODE` 换成上一步返回的项目编码。总数含已取消任务，完成率用关闭数除以未取消的任务数。没有未取消任务时不显示完成率。
+4. 简报默认列出五项优先工作。`limit` 可设为 1 到 50，`offset` 默认为 0。按 `responsibility` 筛选 `execution`、`review` 或 `coordination`，计数仍然是全项目及当前账号总数。有 `next_offset` 时带回 `offset` 继续，保持项目和筛选条件不变。每页按当时的状态读取，主动更新任务后请从第一页重读。执行人看 `my_execution_count`，验收人看 `my_review_count`，项目负责人和管理员还要看 `my_coordination_count`。补证会把待办交回执行人。若执行人缺失或失去写权限，`assignee_unavailable` 将待办交由管理者协调。若返回 `reviewer_unavailable: true`，原验收人已失去写权限。项目管理者可在任务详情、HTTP 的 `assign_task_review` 或 CLI 的 `tsp task review-assign` 改派。改派须说明理由，结束进行中的验收还须确认。原补证请求继续有效。验收通过后管理者负责关闭。阻塞和失败会提示执行人查原因，同时提示其他管理者协调处理。同一账号对同一任务只计一次。
+5. 选中任务后，HTTP Connector 用 `get_task` 和 `get_task_workflow` 核对目标项目、任务编码、验收标准和可用操作。若有 `partial: true`，调用原工具并保持其他参数不变，每次将 `next_cursor` 传给 `content_cursor`。直到 `next_cursor` 为 `null`，按顺序拼接全部 `content_json` 后再解析 JSON。遇到 `agent_content_changed` 要舍弃旧片段，从第一页重新读取。CLI 用 `tsp task status TASK_CODE` 和 `tsp task workflow TASK_CODE` 核对任务内容与版本。
+6. 补证前确认 `delivery.review_status` 为 `needs_evidence`，核对原提交、原因、验收项和证据。如原版本复测通过且 `delivery.can_record_delivery` 为真，经操作者确认后可用有任务写入授权的连接调用 `supplement_task_evidence` 或执行 `tsp task supplement`。提交最新快照、原交付编码、实际通过的验收项和摘要。超时先回读。保留原产物、成果作者和验收人。
+7. 复测失败或成果需要改动时，执行人报告失败项和证据。当前验收人确认 `delivery.can_return_review` 为真后，可用 `finish_task_review` 传 `result: "return"` 退回，待补证时不能直接通过。验收项编码含逗号时用 `--acceptance-refs-json`，长列表可用 `--acceptance-refs-file` 传入 UTF-8 JSON 数组。见[收到补证请求](../apps/web/public/agent/guide.zh-CN.md#收到补证请求)。
+
+本机 `tsp mcp` 提供知识检索等能力，具体清单由宿主当前连接决定。项目待办可通过 HTTP Connector 或 CLI 查阅。启动 `tsp mcp --agent HANDLE` 时，仅提供该分身有权使用的协作工具。工作树、仓库检出和会话采集在本机处理。连接授权和会话采集分别控制。平台每次按当前账号、项目角色、对象归属及业务状态判定权限。
+
+### 把项目带进正确的本机目录
+
+在目标工作区运行以下只读命令。将 `CODE` 替换为已核对的项目编码。在其他目录操作时，给检查与写入命令指定相同的 `--workspace`。
+
+```sh
+tsp skill list --project CODE
+tsp skill sync --project CODE --check
+```
+
+核对输出的 `project_code`、`directory` 和增删内容。确认后单独运行 `tsp skill sync --project CODE`。已有绑定与当前项目、站点不符时先切回正确工作区。私有运行目录也要核对所属项目。不要通过删除绑定或覆盖锁文件来继续。
+
+登记云端仓库不会绑定本机目录。遇到 `repository_remote_duplicate` 时，用 `list_project_repositories` 核对已有仓库和状态。网页保存提示版本冲突时，刷新列表并核对他人的修改后再保存。
+
+**只领取一次。** 已通过 Connector 的 `claim_task` 领取时，不再执行本机领取命令。需要新工作树时，在本机用 `tsp task claim TASK_CODE --profile builder --repo "REPO_PATH"`。Agent 已在目标 Git 目录工作时，改在该目录用 `tsp task attach TASK_CODE --profile builder --workspace .`。示例中的 `builder` 换成任务指定角色。准备期间保持原目录、绑定和 Git 提交不变。
+
+**恢复挂载资料。** `claim_context_failed` 表示已领取。保留 `error.details.run_code`，用 `tsp task status TASK_CODE` 确认原运行仍为 `active`。仅对 `task attach`，回到原 Git 目录，用 `tsp auth status` 和 `tsp project current` 核对领取账号、平台和项目。挂载时未绑定的目录，确认无误并获准后先用 `tsp project bind PROJECT_CODE` 绑定。检查技能授权，确认 HEAD 仍是领取时的提交，且整个 `.agent/runs/RUN_CODE` 目录不存在。将 `RUN_CODE` 换成原运行编码。
+
+```bash
+tsp task recover TASK_CODE --run-code RUN_CODE --workspace .
+```
+
+仅在上述条件满足时使用。成功后返回 `context_recovered: true`，按 `pack` 路径打开 `brief.md`，继续使用原运行。恢复只读取服务端状态并生成缺少的本机资料。私有工作树、移交中的运行或已有部分文件的目录请保留现场，核对原资料和执行人后再处理。不要删除目录、重置提交或重新领取来绕过检查。
+
+### 连接权限与可用操作
 
 | Connector 权限 | 适用操作 |
 | --- | --- |
 | 查看项目 | 账号可访问的项目、文档、规划、需求、设计、缺陷、测试、技能及代码资料。部分读取另校验项目角色 |
-| 协作任务 `tasks:write` | 任务草稿、分派、远程领取、自测证据、测试执行登记 |
+| 协作任务 `tasks:write` | 任务草稿、分派、远程领取、自测与补证、验收人指派、独立验收、关闭、取消及测试执行登记 |
 | 管理团队和项目 `workspace:write` | 查找团队和成员、使用下表的业务写入。每次按当前团队或项目角色校验 |
 | 读取个人记忆 `memory:personal:read` | 当前账号的适用偏好及来源 |
 
@@ -38,9 +69,34 @@ tsp tools call get_project --project PROJECT_CODE
 
 创建请求超时后先查团队或项目列表再决定是否重试，避免重复创建。移出团队成员前查看 `preview_team_member_removal` 返回的角色、归属与运行影响。负责人交接按专用流程操作。
 
+### 从需求创建一份任务草稿
+
+项目负责人或管理员可以在需求表单选择「交给 Agent」。复制只生成指令。Agent 先核对账号、项目、需求和已有任务，报告疑似重复项，经确认后再建草稿。创建需求任务需要管理权限。普通成员有项目写权限时可创建临时任务。
+
+选择本地 CLI 时，按实际执行命令的终端选择 PowerShell 或 Bash。Windows 默认显示 PowerShell，若 Agent 在 WSL、Git Bash 或远程 Linux 工作，请手动选 Bash。切换后重新复制整段指令，请保留原请求键。PowerShell 版本通过 Windows 安装包内的 `tsp.ps1` 传参。长内容使用字面量文本块，经管道传给 `--acceptance-file -`。旧启动器可能不转交标准输入，请从站点重新安装最新版，或使用 UTF-8 文件。
+
+| 入口 | 请求键 | 关联多条需求 |
+| --- | --- | --- |
+| 网页需求表单 | 同一份内容在当前打开的表单及其生成的指令中共用请求键。重新打开时可能换键 | 按选择顺序保留来源需求和其他关联需求 |
+| HTTP Connector | `create_task_draft` 必填 `idempotency_key`，需要任务协作授权 | `requirement_codes` 数组 |
+| 本地 CLI | `tsp task create` 可选 `--idempotency-key REQUEST_KEY`。省略后重复执行可能重复创建 | `--requirements REQ_A,REQ_B` |
+
+每个新请求使用独立的键，限 1 至 128 个英文字母、数字或 `._:-`。最多关联同项目的 50 条需求，首条为主需求。超时先查项目任务。有任务编码时直接查任务当前状态，避免把创建回执中的 `draft` 和快照当成现状。
+
+长验收标准可以用 `--acceptance-file acceptance.json`，也可在标准输入传入 UTF-8 JSON 数组，使用 `--acceptance-file -`。适用于 `tsp task create` 和 `tsp task update`。每次只能选一种输入，不与 `--acceptance` 同用。文件或管道原始字节上限为 1 MiB，包含文件开头的 BOM 和末尾换行。还须分别满足序列化后标准和任务请求体各 1 MiB 的限制。HTTP Connector 的 128 KiB 限制计入整个 JSON-RPC 请求。网页判定草稿不适合某个入口时，请保留所有验收项和原请求键，改用可完整承载的入口。
+
+跨入口重试须有授权，使用同一账号、同一项目、原键和不变的参数，保留关联需求顺序。每次仍会核对当前权限，不同账号不共享回执。若收到 `idempotency_conflict`、权限变化或目标入口不能完整传递原参数，请停止写入并核对。不要擅自换键重试或重复提交网页表单。
+
 ### 把讨论推进到有证据的交付
 
 先查需求议题、当前修订和代码分析版本。业务讨论可记录为想法、议题或评论。确认方案后再登记议题决策。实施结果通过关联任务、实际执行和测试证据核对。缺陷提交按操作步骤、预期结果、实际结果和证据组织，已有截图、日志或录屏可引用来源。任务与缺陷的流转需使用当前状态、版本或快照。
+
+项目负责人或管理员按操作者要求修改或分派任务。用 CLI 核对任务内容和工作流返回的 `data.base_snapshot` 一致后，用该数字替换 `SNAPSHOT`。
+
+- 修改执行前的任务（`draft`、`ready`、`assigned`）可用 `tsp task update TASK_CODE --brief-file brief.md --base-snapshot SNAPSHOT`。文件提供完整简报。修改后如需分派，请先重新核对新版本。
+- 分派用 `tsp task assign TASK_CODE --assignee USER_CODE --base-snapshot SNAPSHOT`，其中 `USER_CODE` 取自 `tsp project members PROJECT_CODE` 中有写权限的成员。HTTP Connector 的 `assign_task` 必填 `base_snapshot` 和 `assignee_principal_code`。分派后回读执行人与 `assigned` 状态，领取由执行人完成。
+
+上述两个 CLI 命令省略快照时会读取执行时的版本。多人协作请显式传入已核对的快照。若收到 `base_snapshot_mismatch`，重新核对任务和工作流，确认新改动是否影响原计划，再决定是否合并或继续分派。避免直接替换快照编号重试。
 
 ### 选择资料和证据的归档位置
 
@@ -61,7 +117,7 @@ tsp tools call get_project --project PROJECT_CODE
 
 <!-- agent-workspace-action-table -->
 
-## 本次新增的 94 个共用动作
+## 业务动作清单
 
 CLI 使用 `tsp tools call 工具名`。项目范围的 Connector 写操作以及全部账号范围的 Team 管理工具需要 `workspace:write`。接口路径相对 Core API。路径参数、其余可选参数与输入约束可从工具 schema 查看。
 
@@ -75,6 +131,7 @@ CLI 使用 `tsp tools call 工具名`。项目范围的 Connector 写操作以�
 | `reorder_projects` | `PUT /projects/order` | `team_code`、`project_codes` | 账号范围 · 按团队角色 | 更新当前账号在一个团队中的项目显示顺序，按新顺序提交该团队的全部可访问项目编码。 |
 | `archive_project` | `PATCH /projects/:projectCode/status` | `projectCode` | 负责人 | 项目负责人归档已完成交接的项目。归档后项目退出日常列表，恢复由系统管理员在后台处理。 |
 | `get_project_home` | `GET /projects/:projectCode/home` | `projectCode` | 按项目可读范围 | 查看项目首页绑定的项目说明、参与指引和规范目录。 |
+| `get_project_delivery_brief` | `GET /projects/:projectCode/delivery-brief` | `projectCode` | 按项目可读范围 | 查看交付进度、本人执行、验收和管理待办，返回至多五条优先任务。 |
 | `update_project_home` | `PUT /projects/:projectCode/home` | `projectCode` | 负责人、管理员 | 项目负责人或管理员将项目文档关联到首页。传 null 解除对应绑定。 |
 | `preview_project_access_policy` | `GET /projects/:projectCode/access-policy` | `projectCode` | 负责人 | 项目负责人查看当前访问方式，或预览变更后哪些团队成员获得或失去继承权限。 |
 | `update_project_access_policy` | `PUT /projects/:projectCode/access-policy` | `member_policy`、`projectCode` | 负责人 | 项目负责人更新团队成员默认访问方式。先预览影响并确认本次变更。 |

@@ -1,9 +1,11 @@
 import type {
   AdoptThreadConclusionInput, CollabThreadDetail, CollabThreadFilters, CollabThreadSummary, CreateRegisteredAgentInput,
-  CreateThreadRulingInput, PublishPrivateExcerptInput, RegisteredAgentSummary, ResolveDelegationGateInput,
+  CreateThreadRulingInput, ProjectSharedAgentCard, PublishPrivateExcerptInput, RegisteredAgentSummary, ResolveDelegationGateInput,
   TaskAgentCollabSummary, UpdateRegisteredAgentInput,
 } from '../../../packages/contracts/src/agent-network';
-import { fetchEnvelope } from './api';
+import { isPublicCode } from '../../../packages/contracts/src/public-code';
+import { fetchEnvelope, fetchWebResource } from './api';
+import { ApiError } from './apiError';
 
 export const agentFleetKey = (userCode: string) => ['agent-fleet', userCode] as const;
 export const agentCollabKey = (userCode: string) => ['agent-collab', userCode] as const;
@@ -23,8 +25,34 @@ export function listRegisteredAgents(project?: string, signal?: AbortSignal) {
   return fetchEnvelope<RegisteredAgentSummary[]>(`/agents${querySuffix({ project })}`, { signal, cache: 'no-store' });
 }
 
+interface AgentDirectoryPage {
+  agents: ProjectSharedAgentCard[];
+  has_more: boolean;
+  next_cursor?: string;
+}
+
+export async function listProjectAgents(projectCode: string, cursor?: string, signal?: AbortSignal): Promise<AgentDirectoryPage> {
+  if (!isPublicCode(projectCode) || (cursor !== undefined && !isPublicCode(cursor))) {
+    throw new ApiError('invalid_request', 'Invalid project or cursor', 400);
+  }
+  const limit = 12;
+  const page = await fetchEnvelope<AgentDirectoryPage>(
+    `/projects/${encodeURIComponent(projectCode)}/agents${querySuffix({ limit: String(limit), cursor })}`,
+    { signal, cache: 'no-store' });
+  // A shared directory can change between pages. A stale or repeated anchor
+  // must not be treated as permission to keep using an earlier response.
+  if (!Array.isArray(page?.agents) || page.agents.length > limit || typeof page.has_more !== 'boolean'
+    || page.agents.some(agent => !isPublicCode(agent?.agent_code) || agent.agent_code === cursor)
+    || new Set(page.agents.map(agent => agent.agent_code)).size !== page.agents.length
+    || (page.has_more ? !isPublicCode(page.next_cursor) || page.next_cursor !== page.agents.at(-1)?.agent_code
+      : page.next_cursor != null)) {
+    throw new ApiError('api_bad_response', 'Invalid agent directory page', 502);
+  }
+  return page;
+}
+
 export async function createRegisteredAgent(input: CreateRegisteredAgentInput) {
-  const result = await write<{ agent: RegisteredAgentSummary }>('/agents', 'POST', input);
+  const result = await write<{ agent: RegisteredAgentSummary }>('/agents?issue_inbound_token=false', 'POST', input);
   return result.agent;
 }
 
@@ -37,14 +65,32 @@ export function setAgentProjectBinding(projectCode: string, agentCode: string, e
 }
 
 export async function getAgentProtocolCard(agentCode: string, signal?: AbortSignal): Promise<object | null> {
-  const response = await fetch(`/api/a2a/agents/${encodeURIComponent(agentCode)}/agent-card.json`, {
-    signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error', headers: { Accept: 'application/json' },
-  });
-  if (response.status === 403 || response.status === 404) return null;
-  if (!response.ok) throw new Error('无法读取 A2A AgentCard。');
-  const data: unknown = await response.json().catch(() => null);
+  let data: unknown;
+  try {
+    data = await fetchWebResource(`/a2a/agents/${encodeURIComponent(agentCode)}/agent-card.json`, {
+      signal, cache: 'no-store', headers: { Accept: 'application/json' },
+    }, res => res.json().catch(() => null));
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 403 || error.status === 404)) return null;
+    throw error;
+  }
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('无法读取 A2A AgentCard。');
   return data;
+}
+
+export function getPendingThreadCount(project?: string, signal?: AbortSignal) {
+  return fetchEnvelope<{ thread_count: number }>(`/agent-collab/pending-count${querySuffix({ project })}`, { signal, cache: 'no-store' });
+}
+
+export function pendingThreadQuery(userCode: string, project?: string) {
+  return {
+    queryKey: [...agentCollabKey(userCode), 'pending-count', project ?? null],
+    queryFn: ({ signal }: { signal: AbortSignal }) => getPendingThreadCount(project, signal),
+    staleTime: 30_000,
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: true,
+  };
 }
 
 export async function listCollabThreads(filters: CollabThreadFilters = {}, signal?: AbortSignal) {

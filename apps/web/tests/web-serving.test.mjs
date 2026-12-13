@@ -44,7 +44,7 @@ before(async () => {
   const previousApiUrl = process.env.TSP_CORE_API_URL;
   process.env.TSP_CORE_API_URL = origin(upstream);
   try {
-    dev = await createServer({ ...config, server: { middlewareMode: true, hmr: false } });
+    dev = await createServer({ ...config, server: { middlewareMode: true, hmr: false, ws: false } });
     built = await preview({ ...config, preview: { host: '127.0.0.1', port: 0, open: false } });
   } finally {
     if (previousApiUrl === undefined) delete process.env.TSP_CORE_API_URL;

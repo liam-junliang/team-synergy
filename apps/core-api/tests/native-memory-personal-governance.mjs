@@ -333,7 +333,7 @@ export async function runPersonalGovernance({ runId, includeOpenCode = false, na
           }
           app = await buildServer({ db: f.db, logger: false, memoryEnginesFile: process.env.TSP_MEMORY_ENGINES_FILE });
           base = await app.listen({ host: '127.0.0.1', port: 0 });
-          for (const member of [f.alice, f.bob]) { await replaceApi(member, base); await invokeTsp(member, ['project', 'bind', f.projectCode]); }
+          for (const member of [f.alice, f.bob]) { await replaceApi(member, base); await invokeTsp(member, ['project', 'bind', f.projectCode, '--replace', f.projectCode]); }
           check((await ok('POST', f.root + '/memory/management/enable', f.alice, {})).bindingState === 'ready', 'project_memory_not_ready');
           binding = await currentBinding(); check(Boolean(binding?.wiki_id), 'created_wiki_not_identified');
           const detail = await wiki('get', { wiki_id: binding.wiki_id });

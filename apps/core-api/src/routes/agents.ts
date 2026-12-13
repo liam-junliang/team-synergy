@@ -3,10 +3,14 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { generateToken } from '@team-synergy/application';
 import { CreateRegisteredAgentInputSchema, DeriveAgentSessionInputSchema, PublicCodeSchema, UpdateRegisteredAgentInputSchema } from '@team-synergy/contracts';
-import { DomainError } from '@team-synergy/domain';
+import { collaborationTools, DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { agentOwner, agentProjectAccess, deriveAgentSession, heartbeatAgent, insertAgent, listOwnedAgents, listProjectAgents, ownedAgentSummary } from '../agent-identity.js';
 import { resolveRemoteMcpGrant } from '../remote-mcp-authorization.js';
+
+const directoryQuery = collaborationTools.list_project_agents.schema.omit({ projectCode: true }).extend({
+  limit: z.string().regex(/^\d+$/).transform(Number).optional().pipe(collaborationTools.list_project_agents.schema.shape.limit),
+});
 
 function human(request: FastifyRequest) {
   if (!request.principal || (request.authKind !== 'cookie' && request.authKind !== 'bearer') || request.passwordChangeRequired)
@@ -20,7 +24,7 @@ async function response<T>(reply: FastifyReply, action: () => Promise<T>, succes
   catch (error) {
     if (error instanceof z.ZodError) return reply.code(400).send({ ok: false, error: { code: 'invalid_request', message: '请求参数无效' } });
     if (!(error instanceof DomainError)) throw error;
-    const status = error.code === 'unauthorized' ? 401 : error.code === 'agent_not_found' ? 404 : error.code === 'agent_handle_conflict' ? 409 : 403;
+    const status = error.code === 'validation_failed' ? 400 : error.code === 'unauthorized' ? 401 : error.code === 'agent_not_found' ? 404 : error.code === 'agent_handle_conflict' ? 409 : 403;
     return reply.code(status).send({ ok: false, error: { code: error.code, message: error.message } });
   }
 }
@@ -37,11 +41,13 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, resourceUrl?: 
   app.post('/agents', { bodyLimit: 8192, logLevel: 'silent' }, (request, reply) => response(reply, async () => {
     const principal = human(request);
     const input = CreateRegisteredAgentInputSchema.parse(request.body);
+    // The OAuth setup screen only needs the card. Older API callers expect a one-time A2A credential.
+    const { issue_inbound_token } = z.object({ issue_inbound_token: z.enum(['true', 'false']).optional() }).parse(request.query);
     return db.transaction(async tx => {
       const owner = await agentOwner(tx, principal);
-      const token = 'tsp_agent_' + generateToken();
+      const token = issue_inbound_token === 'false' ? undefined : 'tsp_agent_' + generateToken();
       const row = await insertAgent(tx, owner.id, input, token);
-      if (!row) throw new DomainError('agent_handle_conflict', '此分身名称已使用');
+      if (!row) throw new DomainError('agent_handle_conflict', '此分身标识已使用，请换一个标识。');
       return { agent: await ownedAgentSummary(tx, principal, row.code), inbound_token: token };
     });
   }, 201));
@@ -82,9 +88,12 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, resourceUrl?: 
       return ownedAgentSummary(tx, principal, code, projectCode);
     });
   }));
-  app.get<{ Params: ProjectParams }>('/projects/:project_code/agents', (request, reply) => response(reply, async () => {
+  app.get<{ Params: ProjectParams; Querystring: Record<string, unknown> }>('/projects/:project_code/agents', (request, reply) => response(reply, async () => {
     const grant = request.agentGrant ?? { principalCode: human(request), projectCode: null, allowTaskWrite: false };
-    return listProjectAgents(db, grant, PublicCodeSchema.parse(request.params.project_code));
+    // Keep the original array for clients that have not opted into pagination.
+    const page = Object.keys(request.query).length ? directoryQuery.parse(request.query) : undefined;
+    const result = await listProjectAgents(db, grant, PublicCodeSchema.parse(request.params.project_code), page);
+    return page ? result : result.agents;
   }));
   app.post('/agents/sessions/derive', { bodyLimit: 4096, logLevel: 'silent' }, (request, reply) => response(reply, async () => {
     if (request.authKind !== 'bearer' || !request.authDeviceToken) throw new DomainError('unauthorized', '需要已登录的 CLI 设备');

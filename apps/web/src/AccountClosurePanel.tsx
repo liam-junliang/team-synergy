@@ -12,7 +12,7 @@ export function AccountSettings({ user, onClosed }: { user: AuthUser; onClosed: 
   useLocale();
   return <main className="min-h-0 flex-1 overflow-y-auto bg-slate-50 px-4 py-5 sm:px-6 lg:py-7">
     <div className="mx-auto max-w-3xl space-y-4">
-      <h1 className="text-2xl font-bold text-slate-900">{t('个人设置')}</h1>
+      <h1 className="ui-page-title">{t('个人设置')}</h1>
       <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
         <h2 className="text-base font-semibold text-slate-900">{t('账号资料')}</h2>
         <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-3">

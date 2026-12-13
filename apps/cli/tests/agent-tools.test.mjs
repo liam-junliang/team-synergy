@@ -79,15 +79,86 @@ test('AC-S1-03 tsp mcp --agent isolates the four collaboration tools and keeps t
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => server.close());
   const f = workspaceClient(t, 'http://127.0.0.1:' + server.address().port, project);
   const frames = await f.mcp([{ id: 2, method: 'tools/list' },
-    { id: 3, method: 'tools/call', params: { name: 'list_project_agents', arguments: { projectCode: project } } }],
+    { id: 3, method: 'tools/call', params: { name: 'list_project_agents', arguments: { projectCode: project } } },
+    { id: 4, method: 'tools/call', params: { name: 'poll_agent_inbox', arguments: { recover_open: true, cursor: run } } },
+    { id: 5, method: 'tools/call', params: { name: 'poll_agent_inbox', arguments: { a2a_task_code: run } } },
+    { id: 6, method: 'tools/call', params: { name: 'reply_agent_task', arguments: { a2a_task_code: run, content: 'OK', idempotency_key: 'reply-1' } } },
+    { id: 7, method: 'tools/call', params: { name: 'list_project_agents', arguments: { projectCode: project, limit: 5, cursor: run } } }],
   ['--agent', '@alice/codex']);
   assert.deepEqual(frames[1].result.tools.map(v => v.name).sort(), ['list_project_agents', 'poll_agent_inbox', 'reply_agent_task', 'send_agent_message']);
+  assert.match(frames[0].result.instructions, /@alice\/codex/);
+  assert.ok(frames[0].result.instructions.includes(source));
+  assert.match(frames[0].result.instructions, /list_project_agents/);
+  assert.match(frames[0].result.instructions, /tsp project list/);
+  assert.match(frames[0].result.instructions, /projectCode/);
+  assert.match(frames[0].result.instructions, /私有.*target_agent_code/);
+  const inbox = frames[1].result.tools.find(tool => tool.name === 'poll_agent_inbox');
+  assert.match(inbox.description, /tsp task status <task_code>/);
+  assert.doesNotMatch([frames[0].result.instructions, inbox.description].join(' '), /get_task|get_connection_context|search_tools/);
+  const inputs = name => frames[1].result.tools.find(tool => tool.name === name).inputSchema.properties;
+  for (const key of ['limit', 'cursor']) assert.ok(inputs('list_project_agents')[key]);
+  for (const key of ['recover_open', 'a2a_task_code', 'cursor']) assert.ok(inputs('poll_agent_inbox')[key]);
+  assert.ok(inputs('reply_agent_task').idempotency_key);
   assert.deepEqual(observed.map(o => [o.path, o.auth]), [
     ['/agents/sessions/derive', 'Bearer member-device'], ['/agents/' + source + '/heartbeat', 'Bearer derived-only-secret'],
     ['/agents/tools/list_project_agents', 'Bearer derived-only-secret'],
+    ['/agents/tools/poll_agent_inbox', 'Bearer derived-only-secret'],
+    ['/agents/tools/poll_agent_inbox', 'Bearer derived-only-secret'],
+    ['/agents/tools/reply_agent_task', 'Bearer derived-only-secret'],
+    ['/agents/tools/list_project_agents', 'Bearer derived-only-secret'],
   ]);
+  assert.deepEqual(observed[2].input, { projectCode: project }, 'omit new arguments when talking to an older service');
+  assert.deepEqual(observed[6].input, { projectCode: project, limit: 5, cursor: run });
+  assert.equal(observed[3].input.recover_open, true);
+  assert.equal(observed[3].input.cursor, run);
+  assert.equal(observed[4].input.a2a_task_code, run);
+  assert.equal(observed[5].input.idempotency_key, 'reply-1');
   assert.equal(JSON.stringify(frames).includes('derived-only-secret'), false);
   assert.equal(readFileSync(path.join(f.cwd, '..', 'account', 'auth.json'), 'utf8').includes('derived-only-secret'), false);
+});
+
+test('local collaboration separates directory-only sessions, explicit project selection, device commands and standard stdio', async t => {
+  const seen = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    seen.push(req.url);
+    res.end(JSON.stringify({ ok: true, data: {} }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => server.close());
+  const f = workspaceClient(t, 'http://127.0.0.1:' + server.address().port, project);
+  const agent = { TSP_AGENT_HANDLE: '@alice/codex', TSP_AGENT_CODE: source, TSP_AGENT_SESSION_TOKEN: 'temporary-session' };
+  const call = (id, name) => ({ id, method: 'tools/call', params: { name, arguments: {} } });
+  const [start, tools, inbox] = await f.mcp([{ id: 2, method: 'tools/list' }, call(3, 'poll_agent_inbox')],
+    ['--read-only', '--lock-project', '--project', run], agent);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['list_project_agents']);
+  assert.match(start.result.instructions, /只读/);
+  assert.match(start.result.instructions, /固定项目/);
+  assert.ok(start.result.instructions.includes(run) && !start.result.instructions.includes(project));
+  assert.doesNotMatch(start.result.instructions, /poll_agent_inbox|send_agent_message|reply_agent_task/);
+  assert.match(inbox.error.message, /只读.*list_project_agents/);
+  const [, missing, task] = await f.mcp([call(2, 'list_project_agents'), call(3, 'get_task')], [], agent);
+  assert.match(missing.error.message, /tsp project list.*projectCode/);
+  assert.match(task.error.message, /tsp task status <task_code>/);
+  assert.deepEqual(seen, Array(2).fill('/agents/' + source + '/heartbeat'), 'invalid calls stay local');
+  const [projectAgent, privateRequest] = await f.mcp([{
+    id: 2, method: 'tools/call', params: { name: 'send_agent_message',
+      arguments: { target_agent_code: project, content: 'test', visibility: 'private' } },
+  }], ['--project', run], agent);
+  assert.match(projectAgent.result.instructions, /默认项目.*私有.*不带 --project/s);
+  assert.match(privateRequest.error.message, /私有.*不带 --project/);
+  assert.ok(!seen.some(path => path.endsWith('/send_agent_message')));
+  const noHandle = await f.command(['mcp'], '', { ...agent, TSP_AGENT_HANDLE: '' });
+  assert.equal(noHandle.code, 1);
+  assert.match(noHandle.err, /invalid_agent_handle/);
+  assert.doesNotMatch(noHandle.err, /temporary-session/);
+  const invalidProject = await f.command(['mcp', '--project', 'not-a-code'], '', agent);
+  assert.equal(invalidProject.code, 1);
+  assert.match(invalidProject.err, /invalid_project_code/);
+  const [normal, standard] = await f.mcp([{ id: 2, method: 'tools/list' }]);
+  assert.match(normal.result.instructions, /get_connection_context/);
+  assert.equal(standard.result.tools.some(tool => tool.name === 'poll_agent_inbox'), false);
+  const help = await f.command(['mcp', '--help']);
+  for (const step of ['get_connection_context', 'list_project_agents', 'tsp project list', 'tsp task status']) assert.ok(help.out.includes(step));
 });
 
 test('CLI retains the stdio schemas and adds the shared HTTP workspace tools', async t => {
@@ -96,6 +167,7 @@ test('CLI retains the stdio schemas and adds the shared HTTP workspace tools', a
   const frames = await f.mcp([{ id: 2, method: 'tools/list' }]);
   const workspaceNames = new Set(agentWorkspaceActions.map(action => action.name));
   assert.deepEqual(cliTools.filter(tool => !workspaceNames.has(tool.name)), frames[1].result.tools);
+  assert.ok(!frames[1].result.tools.some(tool => ['supplement_task_evidence', 'assign_task_review'].includes(tool.name)));
   assert.deepEqual(cliTools.filter(tool => workspaceNames.has(tool.name)).map(tool => tool.name),
     agentWorkspaceActions.map(action => action.name));
   for (const name of ['search_memory', 'read_memory_source', 'list_project_materials', 'glob_project_materials', 'grep_project_materials', 'read_project_material', 'query_project_wiki_graph', 'read_code_catalog', 'query_code_graph', 'query_local_code', 'request_code_analysis', 'get_code_analysis_status', 'list_project_skills', 'read_project_skill']) {
@@ -359,7 +431,8 @@ test('experience writes require the corresponding CLI or stdio opt-in, including
   assert.deepEqual(f.requests, []);
   const proposed = await f.tool(proposer, proposal, [shared]);
   assert.equal(proposed.code, 0, proposed.err + proposed.out);
-  const { turn: _nested, ...resultFields } = result;
+  const resultFields = { ...result };
+  delete resultFields.turn;
   const [, recorded] = await f.mcp([{ id: 2, method: 'tools/call', params: { name: outcome, arguments: { ...resultFields, ...turn } } }], [personal]);
   assert.ok(recorded.result && !recorded.result.isError, JSON.stringify(recorded));
   const search = { scope: 'project', conditions, query: 'retry' };

@@ -21,5 +21,6 @@ ADR 记录已经生效且会约束实现的架构选择。讨论材料和开源�
 | [ADR-0015](0015-core-reference-integrity.md) | Accepted | 核心父子引用采用具名 RESTRICT 外键与分阶段验证 |
 | [ADR-0016](0016-core-time-expand-contract.md) | Accepted | 核心时间按展开、真实双写验证与切换收缩迁移 |
 | [ADR-0017](0017-multi-customer-boundaries.md) | Accepted | 独立客户、多客户受邀身份、显式版本交付与受控支持访问 |
+| [ADR-0018](0018-control-plane-concurrency.md) | Accepted | 保留 TypeScript 控制面，按实际负载治理数据库和长连接 |
 
 每份 ADR 必须包含 `superseded_by`：有效决策为 `null`，被取代时填写新 ADR 文件名，同时更新本索引状态。文档变更与代码一同提交并经过 PR 评审。

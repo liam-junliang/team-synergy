@@ -30,15 +30,18 @@ export function parseTimelineDate(value?: string | null): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-export function formatTimelineDate(value?: string | null, locale: Locale = getLocale()): string {
+export function formatTimelineDate(value?: string | null, locale: Locale = getLocale(), includeYear = false): string {
   const parsed = parseTimelineDate(value);
   if (!parsed) return translate(locale, '未排期');
-  return formatDate(parsed, { month: 'numeric', day: 'numeric' }, locale);
+  return formatDate(parsed, { year: includeYear ? 'numeric' : undefined, month: 'numeric', day: 'numeric' }, locale);
 }
 
 export function formatTimelineSpan(start?: string | null, end?: string | null, locale: Locale = getLocale()): string {
   if (!start && !end) return translate(locale, '未排期');
-  if (start && end) return `${formatTimelineDate(start, locale)} - ${formatTimelineDate(end, locale)}`;
+  if (start && end) {
+    const spansYears = start.slice(0, 4) !== end.slice(0, 4);
+    return `${formatTimelineDate(start, locale, spansYears)} - ${formatTimelineDate(end, locale, spansYears)}`;
+  }
   return formatTimelineDate(start ?? end, locale);
 }
 

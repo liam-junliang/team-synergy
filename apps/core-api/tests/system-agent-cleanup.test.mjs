@@ -32,7 +32,8 @@ async function fixture(behavior = 'success', keep = '0') {
   `);
   const env = { TSP_SYSTEM_AGENT_ENABLED:'true', TSP_SYSTEM_AGENT_DSH_BIN:join(install,'lib','bin.js'),
     TSP_SYSTEM_AGENT_WORKSPACE_ROOT:root, TSP_SYSTEM_AGENT_API_KEY:'fixture-private-key',
-    TSP_SYSTEM_AGENT_TIMEOUT_MS:'1000', TSP_SYSTEM_AGENT_RETAIN_FAILED_RUNS:keep };
+    // Only the silent child is testing the deadline. A normal child also needs time for Node startup on a busy runner.
+    TSP_SYSTEM_AGENT_TIMEOUT_MS: behavior === 'timeout' ? '1000' : '10000', TSP_SYSTEM_AGENT_RETAIN_FAILED_RUNS:keep };
   return { directory, root, env, runtime:createSystemAgentRuntime(env), async remove() {
     const path=relative(resolve(tmpdir()),resolve(directory)); assert.ok(path&&!path.startsWith('..')&&!isAbsolute(path));
     await rm(directory,{recursive:true,force:true});

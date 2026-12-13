@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Client } from 'pg';
 import { and, eq, sql } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { schema } from '@team-synergy/persistence';
@@ -10,6 +11,12 @@ import { createIntakeUseCases } from '../dist/index.js';
 import { seedWorkspaceProject, useTestDb, insertUser } from './test-db.mjs';
 
 const fixture = useTestDb(import.meta.url);
+// Simulate another writer without taking the application's only pooled connection.
+async function externalWriter() {
+  const client = new Client({ connectionString: fixture.databaseUrl });
+  await client.connect();
+  return client;
+}
 const hash = value => createHash('sha256').update(value).digest('hex');
 const ok = value => { assert.equal(value.ok, true, JSON.stringify(value)); return value.data; };
 const bad = (value, code) => { assert.equal(value.ok, false, JSON.stringify(value)); if (code) assert.equal(value.error.code, code); };
@@ -68,6 +75,9 @@ test('material-only intake preserves source provenance and structured acceptance
   const frozen = await reviewed(ctx, staged), done = ok(await publish(ctx, frozen));
   assert.equal(done.status, 'applied'); assert.equal(done.publication.created, 5);
   assert.deepEqual(done.source, ctx.bundle.source);
+  const [documentRevision] = await ctx.db.select({ title: schema.requirementDocumentRevisions.title })
+    .from(schema.requirementDocumentRevisions).where(eq(schema.requirementDocumentRevisions.revision, 1));
+  assert.equal(documentRevision.title, ctx.bundle.items.find(item => item.kind === 'requirement_document').title);
   const requirement = done.items.find(row => row.item.kind === 'requirement');
   const [stored] = await ctx.db.select().from(schema.requirements).where(eq(schema.requirements.code, requirement.target_code));
   const [revision] = await ctx.db.select().from(schema.requirementRevisions).where(eq(schema.requirementRevisions.requirement_id, stored.id));
@@ -346,7 +356,7 @@ test('different request keys have exactly one publishing winner and only an expl
 
 test('material fence contention releases governance rows before retrying against an ordinary writer', async () => {
   const ctx = await seeded(), frozen = await reviewed(ctx, await draft(ctx));
-  const blocker = await ctx.db.$client.connect();
+  const blocker = await externalWriter();
   const originalTransaction = ctx.db.transaction.bind(ctx.db), dialect = new PgDialect();
   let sawTry, continueTry;
   const reachedTry = new Promise(resolve => { sawTry = resolve; });
@@ -375,7 +385,7 @@ test('material fence contention releases governance rows before retrying against
     assert.equal(ok(await running).status, 'applied');
     assert.equal(await count(ctx.db, schema.intakeBindings), 5);
   } finally {
-    continueTry?.(); await blocker.query('ROLLBACK'); blocker.release();
+    continueTry?.(); await blocker.end();
     if (running) await running;
     ctx.db.transaction = originalTransaction;
   }
@@ -397,7 +407,7 @@ test('serialization failures in a savepoint retry the whole item transaction wit
 
 test('a busy material fence returns a bounded retry response and preserves the running attempt for the same key', async () => {
   const ctx = await seeded(), frozen = await reviewed(ctx, await draft(ctx));
-  const blocker = await ctx.db.$client.connect();
+  const blocker = await externalWriter();
   try {
     await blocker.query('BEGIN'); await blocker.query('SELECT pg_advisory_xact_lock(hashtext($1)::bigint)', [`project:${ctx.project.id}`]);
     bad(await publish(ctx, frozen), 'intake_conflict');
@@ -408,7 +418,7 @@ test('a busy material fence returns a bounded retry response and preserves the r
     await blocker.query('COMMIT');
     assert.equal(ok(await publish(ctx, frozen)).status, 'applied');
     assert.equal(await count(ctx.db, schema.intakeAttempts), 1);
-  } finally { await blocker.query('ROLLBACK'); blocker.release(); }
+  } finally { await blocker.end(); }
 });
 
 test('cross-batch source identity requires explicit same-target binding and preserves existing revisions', async () => {

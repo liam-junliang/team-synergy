@@ -136,6 +136,7 @@ export function registerProjectRoutes(app: FastifyInstance, db: Db): void {
     return await projects.updateProjectRepository({
       repositoryCode: request.params.repository_code,
       principalCode: principalOf(request, body as PrincipalBody),
+      expectedUpdatedAt: body.expected_updated_at === undefined || typeof body.expected_updated_at === 'string' ? body.expected_updated_at : null,
       name: typeof body.name === 'string' ? body.name : undefined,
       purpose: body.purpose === undefined ? undefined : (typeof body.purpose === 'string' ? body.purpose : null),
       remoteUrl: typeof body.remote_url === 'string' ? body.remote_url : undefined,

@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 let vite, api, ui, i18n, rules;
 const originalFetch = globalThis.fetch;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   [api, ui, i18n, rules] = await Promise.all([
     ...['systemAgentApi.ts', 'SystemAgentPanel.tsx', 'i18n.ts'].map(file => vite.ssrLoadModule(`/src/${file}`)),
     vite.ssrLoadModule(fileURLToPath(new URL('../../../packages/contracts/src/document-quality.ts', import.meta.url))),
@@ -27,6 +28,21 @@ const makeJob = (overrides = {}) => ({
   ...overrides,
 });
 const render = (Component, props) => renderToStaticMarkup(createElement(Component, props));
+
+test('项目文档助手指明可处理的内容，打开前不读任务、文档或服务状态', () => {
+  const client = new QueryClient();
+  const launcher = () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(ui.SystemAgentPanel, { projectCode: 'P', projectName: 'Service', userCode: 'U' })));
+  try {
+    const zh = launcher();
+    assert.match(zh, /aria-label="打开系统 Agent 文档助手"/);
+    assert.match(zh, /文档助手/);
+    assert.doesNotMatch(zh, /role="dialog"/);
+    i18n.setLocale('en-US', false);
+    assert.match(launcher(), /Document assistant/);
+    assert.equal(client.isFetching(), 0);
+  } finally { client.clear(); }
+});
 function elements(node) { if (Array.isArray(node)) return node.flatMap(elements); if (!node?.props) return []; return [node, ...elements(node.props.children)]; }
 
 test('create and adopt API retain project, exact base revision, quote, request key and proposal digest', async () => {
@@ -180,4 +196,18 @@ test('job context preserves annotation and execution provenance and translates a
   const translated = render(ui.SystemAgentJobActions, { job, pending: false, applying: false, canWrite: true, refreshing: false, onAction() {}, onNew() {}, onRefresh() {} });
   assert.match(translated, /Confirm adoption and save new revision/);
   assert.doesNotMatch(translated, /确认采用|拒绝这份|刷新状态/);
+});
+
+test('system agent setup keeps a document route and localized fallback when no engine or document is ready', () => {
+  const props = { projectCode: 'MY-PROJECT', configured: false, canWrite: true, empty: true, onRetry() {} };
+  i18n.setLocale('en-US', false);
+  try {
+    const help = render(ui.SystemAgentSetupHelp, props);
+    assert.match(help, /administrator/);
+    assert.match(help, /href="\/projects\/MY-PROJECT\/documents"/);
+    assert.match(help, /Check again/);
+    assert.doesNotMatch(help, /[\u4e00-\u9fff]/);
+    assert.doesNotMatch(render(ui.SystemAgentSetupHelp, { ...props, canWrite: false }), /create a document/i);
+    assert.equal(render(ui.SystemAgentSetupHelp, { ...props, configured: true, empty: false }), '');
+  } finally { i18n.setLocale('zh-CN', false); }
 });

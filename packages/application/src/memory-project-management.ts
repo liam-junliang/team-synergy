@@ -3,6 +3,7 @@ import { DomainError, toAuditEvent } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import type { ProjectMemoryManagementView, ProjectMemoryProjectionStatus } from '@team-synergy/contracts';
 import { lockAggregate } from './aggregate-lock.js';
+import { memoryProjectScope } from './memory-read-snapshot.js';
 import { assertProjectAccess, isProjectManager } from './project-access.js';
 import { codeCondition, createPublicCode } from './public-code.js';
 import { insertAudit, now } from './task-service.js';
@@ -22,12 +23,12 @@ const safeError = (value: string | null | undefined, fallback = 'delivery_not_ve
 const leaseMs = 2 * 60 * 1000;
 
 async function authorize(tx: Tx, cmd: Actor, manage = false) {
-  const [identity] = await tx.select({ id: schema.projects.id }).from(schema.projects).where(codeCondition(schema.projects, cmd.projectCode.trim())).limit(1);
-  if (!identity) throw new DomainError('project_forbidden', '当前项目权限不足');
-  await lockAggregate(tx, 'project', identity.id, !manage);
+  const identity = await memoryProjectScope(tx, codeCondition(schema.projects, cmd.projectCode), !manage);
+  if (!identity || !cmd.principalCode.trim()) throw new DomainError('project_forbidden', '当前项目权限不足');
   const [project] = await tx.select().from(schema.projects).where(eq(schema.projects.id, identity.id)).limit(1);
-  const [principal] = await tx.select().from(schema.users).where(and(codeCondition(schema.users, cmd.principalCode.trim()),
-    eq(schema.users.status, 'active'), eq(schema.users.pending_deletion, false), isNull(schema.users.deleted_at))).limit(1).for('share');
+  const account = tx.select().from(schema.users).where(and(codeCondition(schema.users, cmd.principalCode),
+    eq(schema.users.status, 'active'), eq(schema.users.pending_deletion, false), isNull(schema.users.deleted_at))).limit(1);
+  const [principal] = await (identity.snapshot ? account : account.for('share'));
   if (!project || !principal) throw new DomainError('project_forbidden', '当前项目权限不足');
   const access = await assertProjectAccess(tx, project.id, principal.id, manage ? 'manage' : 'read');
   return { project, principal, canManage: project.status === 'active' && isProjectManager(access.role) };

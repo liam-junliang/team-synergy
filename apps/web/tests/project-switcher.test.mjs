@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
-import { fileURLToPath } from 'node:url';
+import { createSsrServer } from './ssr-server.mjs';
 import { filterSwitchableProjects, isExternalProject, projectSwitchPath, projectTeamName } from '../src/projectSwitching.ts';
 import { parseWorkspacePath, PROJECT_SECTIONS } from '../src/workspaceRouting.ts';
 
@@ -74,7 +73,7 @@ test('external classification respects server metadata and never infers exclusio
 
 let vite;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
 });
 after(async () => { await vite?.close(); });
 

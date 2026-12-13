@@ -30,6 +30,25 @@ async function seed() {
 }
 function value(result) { assert.equal(result.ok, true, JSON.stringify(result)); return result.data; }
 
+test('historical requirement material reads keep each revision title and flag missing legacy names', async () => {
+  const { db, requirement, users, actor, uc } = await seed();
+  const [named] = await db.insert(schema.requirementDocumentRevisions).values(['Second title', 'Third title'].map((title, index) => ({
+    document_id: requirement.id, revision: index + 2, title, summary: title, content: 'Body ' + title,
+    change_summary: 'Rename', created_by: users.owner.id, created_at: 't' + index,
+  }))).returning();
+  await db.update(schema.requirementDocuments).set({ title: 'Third title', current_revision: 3 })
+    .where(eq(schema.requirementDocuments.id, requirement.id));
+  const selected = value(await uc.read({ ...actor, sourceCitation: named.code }));
+  assert.equal(selected.title, 'Second title');
+  assert.equal(selected.current, false);
+  const previous = value(await uc.read({ ...actor, sourceKind: 'requirement', objectCode: requirement.code, revision: 1 }));
+  assert.equal(previous.title, requirement.code);
+  assert.equal(previous.historicalTitleUnknown, true);
+  const head = value(await uc.read({ ...actor, sourceKind: 'requirement', objectCode: requirement.code }));
+  assert.equal(head.title, 'Third title');
+  assert.equal(head.historicalTitleUnknown, undefined);
+});
+
 test('four-source catalog is metadata-only, stable, paginated and globbed', async () => {
   const f = await seed();
   const page = value(await f.uc.list({ ...f.actor, limit: 2 }));

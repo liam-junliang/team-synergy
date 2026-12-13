@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { and, eq } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { Client } from 'pg';
 import { schema } from '@team-synergy/persistence';
 import { createTaskService, createProjectUseCases, createProjectUseCasesProject, createVerificationUseCases, createDefectUseCases, createPublicCode, createOwnershipUseCases } from '../dist/index.js';
 import { assertExecutionWrite } from '../dist/execution-guard.js';
 import { createExecutionUseCases } from '../dist/execution-use-cases.js';
-import { addTeamMember, insertFeature, insertTask, insertUser, insertProject, insertRequirement, insertRequirementDocument, seedWorkspaceProject, useTestDb } from './test-db.mjs';
+import { addTeamMember, insertFeature, insertTask, insertUser, insertProject, insertRequirement, insertRequirementDocument, seedWorkspaceProject, useTestDb, waitForBlockedQuery } from './test-db.mjs';
 
 const fixture = useTestDb(import.meta.url);
 const acceptance = [{ id: 'AC-1', text: 'Works' }];
@@ -54,52 +56,94 @@ function claim(ctx, principal, overrides = {}) {
     profile: 'builder', baseSnapshot: 1, workspacePath: '/workspace/task', gitBase: 'abc123', ...overrides });
 }
 
-async function blockedQuery(db, blockerPid, table, settled) {
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    const { rows } = await db.$client.query(`
-      select pid from pg_stat_activity
-      where $1::integer = any(pg_blocking_pids(pid))
-        and query like $2 and query ilike '%for update%'
-    `, [blockerPid, `%"${table}"%`]);
-    if (rows.length) return rows[0].pid;
-    assert.equal(settled(), false, `${table} operation finished before the database lock barrier`);
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.fail(`PostgreSQL did not report the ${table} operation waiting on its lock`);
+async function pendingWrite(operation, ctx) {
+  const { db, task, tasks, users: { admin, member } } = ctx;
+  const command = { taskCode: task.code, principalCode: admin.code, baseSnapshot: 0 };
+  if (operation === 'ready') return [admin, () => tasks.readyTask(command)];
+  const assign = () => tasks.assignTask({ ...command, assigneePrincipalCode: member.code });
+  if (operation === 'assign') return [admin, assign];
+  if (operation === 'edit') return [admin, () => tasks.updateTaskContract({ ...command, title: 'Changed', acceptance })];
+  if (operation === 'cancel') return [admin, () => tasks.cancelTask({ ...command, reason: 'No longer needed' })];
+  const assigned = await assign();
+  assert.equal(assigned.ok, true, JSON.stringify(assigned));
+  if (operation === 'claim') return [member, () => claim(ctx, member)];
+  const run = await claim(ctx, member);
+  assert.equal(run.ok, true, JSON.stringify(run));
+  const submit = () => tasks.submitTask({ taskCode: task.code, principalCode: member.code, runCode: run.data.run_code, baseSnapshot: 2,
+    artifact: { kind: 'code', uri: 'git:abc', contentHash: 'abc' },
+    evidence: { type: 'self_test', result: 'pass', acceptanceRefs: ['AC-1'] } });
+  if (operation === 'submit') return [member, submit];
+  const submitted = await submit();
+  assert.equal(submitted.ok, true, JSON.stringify(submitted));
+  const review = await claim(ctx, admin, { profile: 'verifier', baseSnapshot: submitted.data.base_snapshot });
+  assert.equal(review.ok, true, JSON.stringify(review));
+  return [admin, () => createVerificationUseCases(db).verifyTask({ ...command, runCode: review.data.run_code,
+    baseSnapshot: submitted.data.base_snapshot, evidence: { type: 'verifier_review', result: 'pass', acceptanceRefs: ['AC-1'] } })];
+}
+
+for (const operation of ['edit', 'cancel', 'submit', 'verify', 'assign', 'ready', 'claim']) {
+  test(`${operation} rechecks a concurrent account suspension before writing`, async () => {
+    const ctx = await setup();
+    const [actor, invoke] = await pendingWrite(operation, ctx);
+    const current = () => ctx.db.select().from(schema.tasks).where(eq(schema.tasks.id, ctx.task.id));
+    const before = await current();
+    const result = await fixture.overlap(
+      holder => holder.query("update users set status = 'disabled' where id = $1", [actor.id]), invoke);
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'project_forbidden');
+    assert.deepEqual(await current(), before);
+  });
+
+  test(`${operation} keeps user, team and project permissions stable until the task write commits`, async () => {
+    const ctx = await setup();
+    const [actor, invoke] = await pendingWrite(operation, ctx);
+    const result = await fixture.overlap(
+      holder => holder.query('select id from tasks where id = $1 for update', [ctx.task.id]), invoke,
+      async holder => {
+        for (const [table, row] of [['users', actor], ['teams', ctx.team], ['projects', ctx.project]]) {
+          await holder.query('savepoint probe');
+          await assert.rejects(holder.query(`select id from ${table} where id = $1 for update nowait`, [row.id]), { code: '55P03' }, table);
+          await holder.query('rollback to savepoint probe');
+        }
+      });
+    assert.equal(result.ok, true, JSON.stringify(result));
+  });
+
+  test(`${operation} cannot mutate a different project after the task moves`, async () => {
+    const ctx = await setup();
+    const other = await insertProject(ctx.db, { teamId: ctx.team.id, name: 'Other' });
+    const feature = await insertFeature(ctx.db, { projectId: other.id, title: 'Unrelated' });
+    const [, invoke] = await pendingWrite(operation, ctx);
+    const current = () => ctx.db.select().from(schema.tasks).where(eq(schema.tasks.id, ctx.task.id));
+    const [before] = await current();
+    const result = await fixture.overlap(
+      holder => holder.query('update tasks set feature_id = $1 where id = $2', [feature.id, ctx.task.id]), invoke);
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'project_forbidden');
+    assert.deepEqual(await current(), [{ ...before, feature_id: feature.id }]);
+  });
 }
 
 for (const operation of ['assign', 'claim']) {
   test(`${operation} retains project permission locks while waiting for a task and serializes concurrent archive`, async () => {
     const ctx = await setup();
-    if (operation === 'claim') assert.equal((await ctx.tasks.assignTask({ taskCode: ctx.task.code,
-      principalCode: ctx.users.admin.code, assigneePrincipalCode: ctx.users.member.code, baseSnapshot: 0 })).ok, true);
-    const blocker = await ctx.db.$client.connect();
-    let taskWrite;
+    const [, invoke] = await pendingWrite(operation, ctx);
+    const archiver = new Client({ connectionString: fixture.databaseUrl });
+    await archiver.connect();
     let archive;
-    let blocked = false;
     try {
-      await blocker.query('begin');
-      blocked = true;
-      await blocker.query('select id from tasks where id = $1 for update', [ctx.task.id.toString()]);
-      const blockerPid = (await blocker.query('select pg_backend_pid() as pid')).rows[0].pid;
-      let taskSettled = false;
-      taskWrite = (operation === 'claim' ? claim(ctx, ctx.users.member) : ctx.tasks.assignTask({ taskCode: ctx.task.code,
-        principalCode: ctx.users.admin.code, assigneePrincipalCode: ctx.users.member.code, baseSnapshot: 0 }))
-        .then(result => { taskSettled = true; return result; });
-      const taskPid = await blockedQuery(ctx.db, blockerPid, 'tasks', () => taskSettled);
-
-      let archiveSettled = false;
-      archive = createProjectUseCasesProject(ctx.db).updateProjectStatus({ projectCode: ctx.project.code,
-        principalCode: ctx.users.owner.code, status: 'archived' }).then(result => { archiveSettled = true; return result; });
-      await blockedQuery(ctx.db, taskPid, 'projects', () => archiveSettled);
-      assert.equal(archiveSettled, false, 'archive must wait until the authorized task write commits');
-      const [before] = await ctx.db.select().from(schema.projects).where(eq(schema.projects.id, ctx.project.id));
-      assert.equal(before.status, 'active');
-
-      await blocker.query('commit');
-      blocked = false;
-      const result = await taskWrite;
+      const result = await fixture.overlap(
+        holder => holder.query('select id from tasks where id = $1 for update', [ctx.task.id]), invoke,
+        async (holder, taskPid) => {
+          assert.ok(taskPid, 'the task write must wait on the row lock');
+          let settled = false;
+          archive = createProjectUseCasesProject(drizzle(archiver, { schema })).updateProjectStatus({
+            projectCode: ctx.project.code, principalCode: ctx.users.owner.code, status: 'archived',
+          }).finally(() => { settled = true; });
+          assert.ok(await waitForBlockedQuery(holder, taskPid, () => settled), 'archive must wait until the authorized task write commits');
+          const { rows } = await holder.query('select status from projects where id = $1', [ctx.project.id]);
+          assert.equal(rows[0].status, 'active');
+        });
       assert.equal(result.ok, true, JSON.stringify(result));
       const archived = await archive;
       const [after] = await ctx.db.select().from(schema.tasks).where(eq(schema.tasks.id, ctx.task.id));
@@ -118,11 +162,7 @@ for (const operation of ['assign', 'claim']) {
         assert.equal(denied.error.code, 'project_archived');
       }
     } finally {
-      // Release the database barrier even if an assertion fails, before waiting
-      // for service transactions; this prevents leaking blocked pool clients.
-      if (blocked) await blocker.query('rollback');
-      await Promise.allSettled([taskWrite, archive].filter(Boolean));
-      blocker.release();
+      try { await archive; } finally { await archiver.end(); }
     }
   });
 }

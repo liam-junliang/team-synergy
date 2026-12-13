@@ -5,9 +5,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { DomainError } from '@team-synergy/domain';
 import { authDirectory } from './auth-store.js';
 import { memoryContext } from './memory.js';
+import type { MemorySourceScope } from './memory-context.js';
 
 export type MemoryContextResetReason = 'compaction' | 'resume' | 'new-chat';
-export type MemorySourceReference = { source: string; version: string };
+export type MemorySourceReference = { source: string; version: string; scope?: MemorySourceScope };
 export type MemoryWorkingSnapshot = {
   epoch: string;
   revision: number;
@@ -32,11 +33,13 @@ function references(value: unknown): MemorySourceReference[] {
   if (!Array.isArray(value) || value.length > maxSources) throw invalid();
   const seen = new Set<string>();
   return value.map(ref => {
-    if (!ref || typeof ref !== 'object' || Object.keys(ref).sort().join(',') !== 'source,version' ||
+    if (!ref || typeof ref !== 'object' ||
+        Object.keys(ref).sort().join(',') !== (Object.hasOwn(ref, 'scope') ? 'scope,source,version' : 'source,version') ||
+        (Object.hasOwn(ref, 'scope') && ref.scope !== 'project' && ref.scope !== 'personal') ||
         typeof ref.source !== 'string' || !/^[0-9A-HJKMNP-TV-Z]{20}$/u.test(ref.source) ||
         typeof ref.version !== 'string' || !/^[a-f0-9]{64}$/u.test(ref.version) || seen.has(ref.source)) throw invalid();
     seen.add(ref.source);
-    return { source: ref.source, version: ref.version };
+    return { source: ref.source, version: ref.version, ...(Object.hasOwn(ref, 'scope') ? { scope: ref.scope } : {}) };
   });
 }
 
@@ -114,15 +117,22 @@ export function createMemoryWorkingContextStore(owner: string, sessionId: string
     }));
   }
 
-  async function commit(base: MemoryWorkingSnapshot, next: MemorySourceReference[], unavailable: readonly string[]) {
+  async function commit(base: MemoryWorkingSnapshot, next: MemorySourceReference[], unavailable: readonly string[], scope?: MemorySourceScope) {
     const checked = references(next);
+    if (scope && checked.some(ref => ref.scope !== scope)) throw invalid();
     return transaction(db => {
       const row = get(db);
       if (!row || row.epoch !== base.epoch || row.revision !== base.revision ||
           typeof row.expires_at !== 'number' || row.expires_at <= now()) throw changed();
       const merged = new Map(snapshot(row).sources.map(ref => [ref.source, ref]));
-      for (const source of unavailable) merged.delete(source);
-      for (const ref of checked) { merged.delete(ref.source); merged.set(ref.source, ref); }
+      for (const source of unavailable) {
+        if (!scope || merged.get(source)?.scope === scope) merged.delete(source);
+      }
+      for (const ref of checked) {
+        const known = merged.get(ref.source);
+        if (known?.scope && known.scope !== ref.scope && (scope || !ref.scope)) throw invalid();
+        merged.delete(ref.source); merged.set(ref.source, ref);
+      }
       while (merged.size > maxSources) merged.delete(merged.keys().next().value as string);
       const expiresAt = now() + ttlMs;
       db.prepare(`update working_contexts set revision=revision+1, expires_at=?, sources_json=?

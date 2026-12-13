@@ -1,10 +1,14 @@
 import { useProjectAccess } from './useProjectAccess';
+import { projectHomeWorkspacePath, projectWorkspacePath, taskBoardPath } from './workspaceRouting';
+import { EmptyHint, ErrorMessage, Field, WorkbenchError, WorkbenchLoading } from './WorkspaceFeedback';
 import { useLocale } from './useLocale';
 import { t, translate, formatDate, formatNumber, getLocale, type Locale } from './i18n.ts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { projectReadErrors, ProjectSyncBoundary, refreshFeaturePlan } from './taskRefresh';
 import { Gantt, Willow, type IColumnConfig, type ITask } from '@svar-ui/react-gantt';
-import { useEffect, useId, useMemo, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { DialogLayer } from './DialogLayer';
+import { WorkspaceFormDialog } from './WorkspaceDialog';
 import '@svar-ui/react-gantt/all.css';
 import {
   createProjectMilestone,
@@ -27,14 +31,14 @@ import {
 import { useProjectDisplayNames } from './ProjectDisplayNames';
 import {
   deriveTimelineRange,
-  formatTimelineDate,
+  formatTimelineSpan,
 } from './projectPlanTimeline';
 import { buildPlanGanttTasks, decodeGanttDomTaskId, parseGanttTaskId, type PlanGanttTask } from './projectPlanGantt';
 import './project-plan-gantt.css';
 
-type PhaseDialogState = { mode: 'create' } | { mode: 'edit'; phase: ProjectPhase };
+type PhaseDialogState = { mode: 'create'; continueToMilestone: boolean } | { mode: 'edit'; phase: ProjectPhase };
 type MilestoneDialogState = { mode: 'create'; phaseCode?: string | null } | { mode: 'edit'; milestone: ProjectMilestone };
-type AssignmentDialogState = { feature: Feature };
+type AssignmentDialogState = { feature: Feature; suggestedMilestone?: string };
 
 const PHASE_STATUS_OPTIONS = [
   { value: 'planned', get label() { return t("规划中"); } },
@@ -53,20 +57,28 @@ const MILESTONE_STATUS_OPTIONS = [
 
 type TimelineScale = 'day' | 'week' | 'month';
 
+export function milestoneBacklog(milestone: ProjectMilestone | undefined, unplanned: Feature[]) {
+  if (!milestone?.start_at || !milestone.target_at || milestone.start_at > milestone.target_at ||
+    milestone.status === 'cancelled' || milestone.status === 'completed') return [];
+  return unplanned.filter(feature => feature.project_code === milestone.project_code &&
+    (!feature.milestone_code || feature.milestone_code === milestone.code));
+}
+
 export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
   const locale = useLocale();
   const queryClient = useQueryClient();
-  const { canManage } = useProjectAccess(projectCode);
+  const { canManage, keepManageDraft } = useProjectAccess(projectCode);
   const { projectName } = useProjectDisplayNames();
   const [search, setSearch] = useState('');
   const [selectedPhaseCode, setSelectedPhaseCode] = useState<string | null>(null);
   const [timelineScale, setTimelineScale] = useState<TimelineScale>('week');
-  const [backlogOpen, setBacklogOpen] = useState(false);
+  const [listView, setListView] = useState(() => typeof window !== 'undefined' && Boolean(window.matchMedia?.('(max-width: 767px)').matches));
+  const [backlog, setBacklog] = useState<'all' | 'saved' | null>(null);
   const [backlogSearch, setBacklogSearch] = useState('');
   const [phaseDialog, setPhaseDialog] = useState<PhaseDialogState | null>(null);
   const [milestoneDialog, setMilestoneDialog] = useState<MilestoneDialogState | null>(null);
   const [assignmentDialog, setAssignmentDialog] = useState<AssignmentDialogState | null>(null);
-  const [notice, setNotice] = useState<Parameters<typeof t> | null>(null);
+  const [notice, setNotice] = useState<{ message: Parameters<typeof t>; feature?: string; milestone?: string } | null>(null);
 
   const phasesQuery = useQuery({
     queryKey: ['project-phases', projectCode],
@@ -86,7 +98,7 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
 
   const phases = useMemo(() => phasesQuery.data ?? [], [phasesQuery.data]);
   const milestones = useMemo(() => milestonesQuery.data ?? [], [milestonesQuery.data]);
-  const features = useMemo(() => featuresQuery.data ?? [], [featuresQuery.data]);
+  const features = useMemo(() => (featuresQuery.data ?? []).filter(feature => feature.status !== 'archived'), [featuresQuery.data]);
   const phaseMap = useMemo(() => new Map(phases.map((phase) => [phase.code, phase])), [phases]);
   const milestoneMap = useMemo(() => new Map(milestones.map((milestone) => [milestone.code, milestone])), [milestones]);
   const timeline = useMemo(() => deriveTimelineRange(phases, milestones, undefined, locale), [phases, milestones, locale]);
@@ -96,29 +108,39 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
     || !feature.start_at
     || !feature.end_at
   )), [features, milestoneMap]);
+  const savedMilestone = canManage && notice?.milestone ? milestoneMap.get(notice.milestone) : undefined;
+  const readyForScheduling = useMemo(() => milestoneBacklog(savedMilestone, unplannedFeatures), [savedMilestone, unplannedFeatures]);
+  const backlogFeatures = backlog === 'saved' ? readyForScheduling : unplannedFeatures;
   const filteredUnplannedFeatures = useMemo(() => {
     const needle = backlogSearch.trim().toLocaleLowerCase();
-    if (!needle) return unplannedFeatures;
-    return unplannedFeatures.filter((feature) => [feature.title, feature.goal ?? '', feature.code, feature.module_name ?? '', feature.module_code ?? ''].join(' ').toLocaleLowerCase().includes(needle));
-  }, [backlogSearch, unplannedFeatures]);
+    if (!needle) return backlogFeatures;
+    return backlogFeatures.filter((feature) => [feature.title, feature.goal ?? '', feature.code, feature.module_name ?? '', feature.module_code ?? ''].join(' ').toLocaleLowerCase().includes(needle));
+  }, [backlogSearch, backlogFeatures]);
   const ganttTasks = useMemo(() => buildPlanGanttTasks(phases, milestones, features, {
     phaseCode: selectedPhaseCode,
     search,
     locale,
   }), [features, milestones, phases, search, selectedPhaseCode, locale]);
-  const plannedFeatureCount = features.filter((feature) => feature.milestone_code && feature.start_at && feature.end_at).length;
-  const unscheduledPhaseCount = phases.filter((phase) => !phase.start_at && !phase.end_at).length;
+  const plannedFeatureCount = features.length - unplannedFeatures.length;
+  const firstPlan = !phases.length && !milestones.length;
+  const needsDates = milestones.find(item => item.status !== 'cancelled' && item.status !== 'completed' && (!item.start_at || !item.target_at));
+  const hasInferredDates = ganttTasks.some(item => item.derivedSchedule);
   const scales = useMemo(() => ganttScales(timelineScale, timeline.start, locale), [timeline.start, timelineScale, locale]);
+  const spansYears = timeline.start.getFullYear() !== timeline.end.getFullYear();
   const columns = useMemo<IColumnConfig[]>(() => [
     { id: 'text', header: translate(locale, '计划结构'), flexgrow: 1 },
-    { id: 'scheduleLabel', header: translate(locale, '排期'), width: 132, align: 'center' },
+    { id: 'scheduleLabel', header: translate(locale, '排期'), width: spansYears ? 198 : 132, align: 'center' },
     { id: 'statusLabel', header: translate(locale, '状态'), width: 82, align: 'center' },
-  ], [locale]);
+  ], [locale, spansYears]);
   const createPhaseMutation = useMutation({
     mutationFn: (input: CreateProjectPhaseInput) => createProjectPhase(projectCode, input),
     onSuccess: (phase) => {
+      queryClient.setQueryData<ProjectPhase[]>(['project-phases', projectCode], current =>
+        [...(current ?? []).filter(item => item.code !== phase.code), phase]);
+      if (phaseDialog?.mode === 'create' && phaseDialog.continueToMilestone) openCreateMilestone(phase.code);
       setPhaseDialog(null);
-      setNotice(["阶段「{p0}」已保存", { p0: phase.name }]);
+      clearFilters();
+      setNotice({ message: ["阶段「{p0}」已保存", { p0: phase.name }] });
       void queryClient.invalidateQueries({ queryKey: ['project-phases', projectCode] });
     },
   });
@@ -126,7 +148,7 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
     mutationFn: ({ phaseCode, input }: { phaseCode: string; input: UpdateProjectPhaseInput }) => updateProjectPhase(projectCode, phaseCode, input),
     onSuccess: (phase) => {
       setPhaseDialog(null);
-      setNotice(["阶段「{p0}」已更新", { p0: phase.name }]);
+      setNotice({ message: ["阶段「{p0}」已更新", { p0: phase.name }] });
       void queryClient.invalidateQueries({ queryKey: ['project-phases', projectCode] });
     },
   });
@@ -134,7 +156,8 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
     mutationFn: (input: CreateProjectMilestoneInput) => createProjectMilestone(projectCode, input),
     onSuccess: (milestone) => {
       setMilestoneDialog(null);
-      setNotice(["里程碑「{p0}」已保存", { p0: milestone.name }]);
+      clearFilters();
+      setNotice({ milestone: milestone.code, message: ["里程碑「{p0}」已保存", { p0: milestone.name }] });
       void queryClient.invalidateQueries({ queryKey: ['project-milestones', projectCode] });
     },
   });
@@ -142,7 +165,7 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
     mutationFn: ({ milestoneCode, input }: { milestoneCode: string; input: UpdateProjectMilestoneInput }) => updateProjectMilestone(projectCode, milestoneCode, input),
     onSuccess: (milestone) => {
       setMilestoneDialog(null);
-      setNotice(["里程碑「{p0}」已更新", { p0: milestone.name }]);
+      setNotice({ milestone: milestone.code, message: ["里程碑「{p0}」已更新", { p0: milestone.name }] });
       void queryClient.invalidateQueries({ queryKey: ['project-milestones', projectCode] });
     },
   });
@@ -150,15 +173,30 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
     mutationFn: ({ feature, input }: { feature: Feature; input: UpdateFeatureInput }) => updateFeature(feature.code, input, projectCode),
     onSuccess: (feature) => {
       setAssignmentDialog(null);
-      setNotice(["Feature「{p0}」已更新排期", { p0: feature.title }]);
-      void queryClient.invalidateQueries({ queryKey: ['features', projectCode] });
+      setNotice({
+        message: [feature.start_at && feature.end_at ? '已更新功能「{p0}」的排期' : feature.milestone_code ? '「{p0}」已关联里程碑，日期待安排。' : '「{p0}」已移回待规划列表。', { p0: feature.title }],
+        feature: feature.code,
+      });
+      void refreshFeaturePlan(queryClient, projectCode);
     },
   });
+  const phaseMutation = phaseDialog?.mode === 'edit' ? updatePhaseMutation : createPhaseMutation;
+  const milestoneMutation = milestoneDialog?.mode === 'edit' ? updateMilestoneMutation : createMilestoneMutation;
 
-  function openCreatePhase() {
+  function openBacklog(scope: 'all' | 'saved') {
+    setBacklogSearch('');
+    setBacklog(scope);
+  }
+
+  function clearFilters() {
+    setSearch('');
+    setSelectedPhaseCode(null);
+  }
+
+  function openCreatePhase(continueToMilestone = false) {
     if (!canManage) return;
     createPhaseMutation.reset();
-    setPhaseDialog({ mode: 'create' });
+    setPhaseDialog({ mode: 'create', continueToMilestone });
   }
 
   function openEditPhase(phase: ProjectPhase) {
@@ -183,42 +221,77 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
     if (!canManage) return;
     if (!(event.target instanceof Element) || event.target.closest('[data-action]')) return;
     const row = event.target.closest<HTMLElement>('[data-task-id], [data-id]');
-    const taskId = decodeGanttDomTaskId(row?.dataset.taskId ?? row?.dataset.id);
-    const entity = resolveSelectedEntity(taskId, phaseMap, milestoneMap, features);
-    if (entity?.kind === 'phase') openEditPhase(entity.value);
-    else if (entity?.kind === 'milestone') openEditMilestone(entity.value);
-    else if (entity?.kind === 'feature') setAssignmentDialog({ feature: entity.value });
+    editPlanItem(decodeGanttDomTaskId(row?.dataset.taskId ?? row?.dataset.id));
+  }
+
+  function editPlanItem(id: string | null) {
+    if (!canManage) return;
+    const item = parseGanttTaskId(id);
+    if (item?.kind === 'phase') {
+      const phase = phaseMap.get(item.code);
+      if (phase) openEditPhase(phase);
+    } else if (item?.kind === 'milestone') {
+      const milestone = milestoneMap.get(item.code);
+      if (milestone) openEditMilestone(milestone);
+    } else if (item?.kind === 'feature') {
+      const feature = features.find(value => value.code === item.code);
+      if (feature) {
+        assignFeatureMutation.reset();
+        setAssignmentDialog({ feature });
+      }
+    }
   }
 
   if (!projectCode) return <WorkbenchError error={t("缺少项目编码")} />;
   if (phasesQuery.isLoading || milestonesQuery.isLoading || featuresQuery.isLoading) return <WorkbenchLoading label={t("正在加载计划…")} />;
-  if (phasesQuery.error || milestonesQuery.error || featuresQuery.error) return <WorkbenchError error={phasesQuery.error ?? milestonesQuery.error ?? featuresQuery.error} />;
+  const { failed, retry } = projectReadErrors([phasesQuery, milestonesQuery, featuresQuery]);
+  if (failed) return <WorkbenchError error={failed.error} retry={failed.refetch} />;
 
   return (
+    <ProjectSyncBoundary retry={retry}>
     <main className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-4 lg:p-6">
       <section className="mx-auto max-w-[1840px]">
         <header className="mb-4 flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="text-[11px] font-bold tracking-[0.2em] text-cyan-700">PROJECT ROADMAP</p>
-            <h1 className="mt-1 text-2xl font-bold text-slate-950">{projectName || t("项目")} {t("· 计划")}</h1>
-            <p className="mt-1 text-sm text-slate-500">{t("用一个路线图查看阶段、里程碑与 Feature 的交付节奏。")}</p>
+            <h1 className="ui-page-title">{projectName || t("项目")} {t("· 计划")}</h1>
+            <p className="ui-page-description">{t("查看阶段、里程碑和功能的交付计划。")}</p>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+          {!firstPlan && <div className="flex flex-wrap items-center gap-1.5">
             <div className="mr-1 hidden h-8 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-[12px] font-medium leading-4 text-slate-500 shadow-sm lg:flex">
-              <Metric value={phases.length} label={t("阶段")} />
+              <Metric value={phases.length} label={t("阶段数")} />
               <span className="h-4 w-px bg-slate-200" />
-              <Metric value={milestones.length} label={t("里程碑")} />
+              <Metric value={milestones.length} label={t("里程碑数")} />
               <span className="h-4 w-px bg-slate-200" />
               <Metric value={plannedFeatureCount} label={t("已规划")} />
             </div>
-            {canManage && <button type="button" onClick={openCreatePhase} className="ui-button ui-button-secondary"><PlusIcon />{t("新建阶段")}</button>}
-            {canManage && <button type="button" onClick={() => openCreateMilestone(selectedPhaseCode)} className="ui-button ui-button-primary"><PlusIcon />{t("新建里程碑")}</button>}
-          </div>
+            {canManage && <button type="button" onClick={() => openCreatePhase()} className="ui-button ui-button-secondary"><PlusIcon />{t("新建阶段")}</button>}
+            {canManage && phases.length > 0 && <button type="button" onClick={() => openCreateMilestone(selectedPhaseCode ?? (phases.length === 1 && phases[0]?.status !== 'archived' ? phases[0]?.code : null))} className="ui-button ui-button-primary"><PlusIcon />{t("新建里程碑")}</button>}
+          </div>}
         </header>
 
-        {notice && <NoticeBar notice={notice} onClose={() => setNotice(null)} />}
+        {notice && <div role="status" className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+          <span className="min-w-0 break-words">{t(...notice.message)}</span>
+          {notice.feature && <a className="ui-next-action" href={taskBoardPath(projectCode, 'all', undefined, notice.feature)}>{t('查看功能任务')}</a>}
+          {readyForScheduling.length > 0 && <button type="button" className="ui-next-action" onClick={() => openBacklog('saved')}>{t('安排功能排期')}</button>}
+          <button type="button" onClick={() => setNotice(null)} className="ml-auto text-xs font-bold">{t('关闭')}</button>
+        </div>}
 
+        {firstPlan ? (
+          <PlanStart projectCode={projectCode} features={unplannedFeatures} onPhase={canManage ? () => openCreatePhase(true) : undefined} />
+        ) : (
         <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-label={t("项目路线图")}>
+          {canManage && (milestones.length === 0 || needsDates || !features.length) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-100 bg-cyan-50 px-4 py-3 text-sm text-cyan-950">
+              {!milestones.length ? <span>{t('为阶段添加里程碑，确定下次交付目标。')}</span>
+                : needsDates ? <>
+                  <span className="min-w-0 flex-1 break-words">{t('补齐「{name}」的起止日期，就能为功能排期。', { name: needsDates.name })}</span>
+                  <button type="button" className="ui-button ui-button-secondary" onClick={() => openEditMilestone(needsDates)}>{t('设置里程碑日期')}</button>
+                </> : <>
+                  <span>{t('在功能模块中添加功能后，就能在这里安排交付日期。')}</span>
+                  <a className="ui-next-action" href={projectHomeWorkspacePath(projectCode, 'structure')}>{t('前往功能模块')}</a>
+                </>}
+            </div>
+          )}
           <div className="border-b border-slate-200 bg-white px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
@@ -227,35 +300,42 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
                 </div>
                 <div className="min-w-0">
                   <h2 className="text-sm font-bold text-slate-950">{t("交付路线图")}</h2>
-                  <p className="truncate text-[11px] text-slate-400">
-                    {formatTimelineDate(timeline.startKey)}—{formatTimelineDate(timeline.endKey)} · {formatNumber(timeline.dayCount)} {t("天")} {unscheduledPhaseCount > 0 ? t(" · {p0} 个阶段待补日期", { p0: unscheduledPhaseCount }) : ''}
-                  </p>
+                  {!listView && <p className="text-xs text-slate-500">
+                    {formatTimelineSpan(timeline.startKey, timeline.endKey)} · {formatNumber(timeline.dayCount)} {t("天")} {hasInferredDates && t('· 空白阶段日期按里程碑推算')}
+                  </p>}
                 </div>
               </div>
 
-              <div className="flex flex-1 flex-wrap items-center justify-end gap-1.5">
-                <label className="relative min-w-[220px] max-w-sm flex-1 lg:flex-none">
+              <div className="flex min-w-0 basis-full flex-wrap items-center gap-2 xl:flex-1 xl:justify-end">
+                <label className="relative min-w-0 basis-full sm:max-w-sm sm:flex-1 lg:flex-none">
                   <span className="sr-only">{t("搜索计划项")}</span>
                   <SearchIcon />
-                  <input value={search} onChange={(event) => setSearch(event.target.value)} aria-label={t("搜索计划项")} placeholder={t("搜索阶段、里程碑或 Feature")} className="h-8 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 !text-[12px] !font-medium !leading-4 text-slate-700 shadow-sm outline-none transition placeholder:!text-[12px] placeholder:!font-medium placeholder:text-slate-500 placeholder:opacity-100 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 lg:w-72" />
+                  <input value={search} onChange={(event) => setSearch(event.target.value)} aria-label={t("搜索计划项")} placeholder={t("搜索阶段、里程碑或功能")} className="form-control form-control-compact !pl-9 lg:!w-72" />
                 </label>
-                <select value={selectedPhaseCode ?? ''} onChange={(event) => setSelectedPhaseCode(event.target.value || null)} aria-label={t("筛选阶段")} className="h-8 min-w-[132px] rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-medium leading-4 text-slate-600 shadow-sm outline-none transition hover:border-slate-300 focus:border-cyan-400">
+                {phases.length > 0 && <select value={selectedPhaseCode ?? ''} onChange={(event) => setSelectedPhaseCode(event.target.value || null)} aria-label={t("筛选阶段")} className="form-control form-control-compact !w-auto min-w-[132px] max-w-full">
                   <option value="">{t("全部阶段")}</option>
                   {phases.map((phase) => <option key={phase.code} value={phase.code}>{phase.name}</option>)}
-                </select>
-                <ScaleSwitcher value={timelineScale} onChange={setTimelineScale} />
-                <button type="button" onClick={() => setBacklogOpen(true)} className={`ui-button ${unplannedFeatures.length > 0 ? 'ui-button-warning' : 'ui-button-secondary'}`}> {t("待规划")} <span className="grid h-4 min-w-4 place-items-center rounded-full bg-white px-1 text-[10px] font-medium shadow-sm">{unplannedFeatures.length}</span>
+                </select>}
+                <div className="ui-segmented" role="group" aria-label={t('路线图视图')}>
+                  <button type="button" className="ui-segmented-item" aria-pressed={!listView} onClick={() => setListView(false)}>{t('时间轴')}</button>
+                  <button type="button" className="ui-segmented-item" aria-pressed={listView} onClick={() => setListView(true)}>{t('列表')}</button>
+                </div>
+                {!listView && <ScaleSwitcher value={timelineScale} onChange={setTimelineScale} />}
+                <button type="button" onClick={() => openBacklog('all')} className={`ui-button ${unplannedFeatures.length > 0 ? 'ui-button-warning' : 'ui-button-secondary'}`}> {t("待规划")} <span className="grid h-4 min-w-4 place-items-center rounded-full bg-white px-1 text-[10px] font-medium shadow-sm">{unplannedFeatures.length}</span>
                 </button>
               </div>
             </div>
           </div>
 
-          <div className="acp-plan-gantt h-[clamp(520px,68vh,780px)] min-h-[520px]" data-scale={timelineScale} onDoubleClickCapture={handleGanttDoubleClick}>
-            {ganttTasks.length === 0 ? (
-              <div className="grid h-full place-items-center p-8">
-                <EmptyHint title={t("没有匹配的计划项")} description={phases.length === 0 ? t("先创建阶段，再为里程碑安排时间。") : t("调整搜索或阶段筛选后再试。")} action={phases.length === 0 ? (canManage && <button type="button" onClick={openCreatePhase} className="ui-button ui-button-primary mt-4">{t("新建阶段")}</button>) : undefined} />
-              </div>
-            ) : (
+          {!ganttTasks.length ? (
+            <div className="grid justify-items-center gap-3 p-8">
+              <EmptyHint title={t('没有匹配的计划项')} description={t('调整搜索或阶段筛选后再试。')} />
+              <button type="button" className="ui-button ui-button-secondary" onClick={clearFilters}>{t('清除筛选')}</button>
+            </div>
+          ) : listView ? (
+            <PlanList projectCode={projectCode} rows={ganttTasks} onEdit={canManage ? editPlanItem : undefined} />
+          ) : <>
+            <div className="acp-plan-gantt h-[clamp(520px,68vh,780px)] min-h-[520px]" data-scale={timelineScale} onDoubleClickCapture={handleGanttDoubleClick}>
               <Willow fonts={false}>
                 <Gantt
                   tasks={ganttTasks}
@@ -276,63 +356,66 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
                   highlightTime={highlightTimelineCell}
                 />
               </Willow>
-            )}
-          </div>
-
-          <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/70 px-4 py-2.5 text-[11px] text-slate-500">
-            <div className="flex flex-wrap items-center gap-4">
-              <Legend color="bg-cyan-600" label={t("阶段")} />
-              <Legend color="bg-indigo-600" label={t("里程碑")} />
-              <Legend color="bg-slate-500" label="Feature" />
             </div>
-            {canManage && <span>{t("双击阶段、里程碑或 Feature 行可编辑；排期条保持只读。")}</span>}
-          </footer>
+
+            <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/70 px-4 py-2.5 text-[11px] text-slate-500">
+              <div className="flex flex-wrap items-center gap-4">
+                <Legend color="bg-cyan-600" label={t("阶段")} />
+                <Legend color="bg-indigo-600" label={t("里程碑")} />
+                <Legend color="bg-slate-500" label={t("功能")} />
+              </div>
+              {canManage && <span>{t("双击阶段、里程碑或功能行可编辑。排期条只读。")}</span>}
+            </footer>
+          </>}
         </section>
+        )}
       </section>
 
-      {backlogOpen && (
+      {backlog && (
         <UnplannedFeatureDrawer
-          canManage={canManage}
+          canManage={canManage && milestones.length > 0}
+          milestoneName={backlog === 'saved' ? savedMilestone?.name : undefined}
           features={filteredUnplannedFeatures}
-          total={unplannedFeatures.length}
+          total={backlogFeatures.length}
           search={backlogSearch}
           onSearch={setBacklogSearch}
-          onClose={() => setBacklogOpen(false)}
+          onClose={() => setBacklog(null)}
           onAssign={(feature) => {
-            setBacklogOpen(false);
-            setAssignmentDialog({ feature });
+            setBacklog(null);
+            assignFeatureMutation.reset();
+            setAssignmentDialog({ feature, suggestedMilestone: backlog === 'saved' ? savedMilestone?.code : undefined });
           }}
         />
       )}
 
-      {canManage && phaseDialog && (
+      {keepManageDraft && phaseDialog && (
         <PhaseDialog
+          key={phaseDialog.mode === 'edit' ? phaseDialog.phase.code : 'phase-create'}
           state={phaseDialog}
-          pending={createPhaseMutation.isPending || updatePhaseMutation.isPending}
-          error={(createPhaseMutation.error ?? updatePhaseMutation.error) as Error | null}
+          pending={phaseMutation.isPending}
+          error={phaseMutation.error}
           onClose={() => setPhaseDialog(null)}
-          onSubmit={(input) => {
-            if (phaseDialog.mode === 'create') createPhaseMutation.mutate(input);
-            else updatePhaseMutation.mutate({ phaseCode: phaseDialog.phase.code, input });
-          }}
+          onSubmit={createPhaseMutation.mutate}
+          onUpdate={updatePhaseMutation.mutate}
         />
       )}
-      {canManage && milestoneDialog && (
+      {keepManageDraft && milestoneDialog && (
         <MilestoneDialog
+          key={milestoneDialog.mode === 'edit' ? milestoneDialog.milestone.code : 'milestone-create'}
           state={milestoneDialog}
           phases={phases}
-          pending={createMilestoneMutation.isPending || updateMilestoneMutation.isPending}
-          error={(createMilestoneMutation.error ?? updateMilestoneMutation.error) as Error | null}
+          pending={milestoneMutation.isPending}
+          error={milestoneMutation.error}
           onClose={() => setMilestoneDialog(null)}
-          onSubmit={(input) => {
-            if (milestoneDialog.mode === 'create') createMilestoneMutation.mutate(input);
-            else updateMilestoneMutation.mutate({ milestoneCode: milestoneDialog.milestone.code, input });
-          }}
+          onSubmit={createMilestoneMutation.mutate}
+          onUpdate={updateMilestoneMutation.mutate}
         />
       )}
-      {canManage && assignmentDialog && (
+      {keepManageDraft && assignmentDialog && (
         <AssignmentDialog
+          key={assignmentDialog.feature.code}
           feature={assignmentDialog.feature}
+          suggestedMilestone={assignmentDialog.suggestedMilestone}
           milestones={milestones}
           phase={assignmentDialog.feature.milestone_code ? phaseMap.get(milestoneMap.get(assignmentDialog.feature.milestone_code)?.phase_code ?? '') ?? null : selectedPhaseCode ? phaseMap.get(selectedPhaseCode) ?? null : null}
           pending={assignFeatureMutation.isPending}
@@ -342,13 +425,75 @@ export function ProjectPlanWorkbench({ projectCode }: { projectCode: string }) {
         />
       )}
     </main>
+    </ProjectSyncBoundary>
+  );
+}
+
+function PlanStart({ projectCode, features, onPhase }: {
+  projectCode: string;
+  features: Feature[];
+  onPhase?: () => void;
+}) {
+  return (
+    <section className="grid gap-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7 lg:grid-cols-[1.4fr_1fr] lg:gap-10">
+      <div className="min-w-0 self-center">
+        <div className="mb-4 grid h-10 w-10 place-items-center rounded-xl bg-cyan-50 text-cyan-800" aria-hidden="true"><RoadmapIcon /></div>
+        <h2 className="text-lg font-semibold text-slate-950">{t('还没有交付计划')}</h2>
+        <p className="mt-2 max-w-xl text-pretty text-sm leading-6 text-slate-600">{onPhase
+          ? t('先创建一个阶段，再为它添加里程碑。填好里程碑的起止日期，就能为功能排期。')
+          : t('负责人或管理员设置里程碑后，你就能在这里查看交付日期和功能排期。')}</p>
+        <div className="mt-5 flex flex-wrap gap-2">
+          {onPhase
+            ? <button type="button" onClick={onPhase} className="ui-button ui-button-primary"><PlusIcon />{t('新建阶段')}</button>
+            : <a href={projectWorkspacePath(projectCode, 'board')} className="ui-button ui-button-secondary">{t('打开任务看板')}</a>}
+        </div>
+      </div>
+      <aside className="min-w-0 self-stretch rounded-xl bg-slate-50 p-4 sm:p-5">
+        <h3 className="text-sm font-semibold text-slate-800">{t('待规划功能')} · {formatNumber(features.length)}</h3>
+        {features.length ? <ul className="my-2 divide-y divide-slate-200 text-sm text-slate-700">
+          {features.slice(0, 3).map(feature => <li key={feature.code} className="break-words py-2">{feature.title}</li>)}
+        </ul> : <p className="my-3 text-sm leading-6 text-slate-600">{t('在功能模块中添加功能后，就能在这里安排交付日期。')}</p>}
+        <a className="ui-next-action" href={projectHomeWorkspacePath(projectCode, 'structure')}>{t('前往功能模块')}</a>
+      </aside>
+    </section>
+  );
+}
+
+function PlanList({ projectCode, rows, onEdit }: { projectCode: string; rows: PlanGanttTask[]; onEdit?: (id: string) => void }) {
+  return (
+    <ul className="divide-y divide-slate-100">
+      {rows.map(row => {
+        const phase = row.entityKind === 'phase';
+        const milestone = row.entityKind === 'milestone';
+        const action = phase ? t('编辑阶段：{name}', { name: row.text })
+          : milestone ? t('编辑里程碑：{name}', { name: row.text }) : t('安排功能排期：{name}', { name: row.text });
+        return (
+          <li key={row.id} className={`flex items-center gap-3 py-3 pr-4 ${phase ? 'bg-slate-50 pl-4' : milestone ? 'pl-6 sm:pl-9' : 'pl-9 sm:pl-14'}`}>
+            <div className="min-w-0 flex-1">
+              <div className="mb-1 flex flex-wrap items-center gap-x-2 text-xs text-slate-600">
+                <span className={phase ? 'text-cyan-800' : milestone ? 'text-indigo-700' : ''}>{phase ? t('阶段') : milestone ? t('里程碑') : t('功能')}</span>
+                <span>{row.statusLabel}</span>
+                <span>{row.scheduleLabel}</span>
+                {row.derivedSchedule && <span>{t('按里程碑推算')}</span>}
+              </div>
+              <p className="break-words text-sm font-semibold text-slate-900">{row.text}</p>
+              {row.entityKind === 'feature' && <a className="ui-next-action mt-1"
+                href={taskBoardPath(projectCode, 'all', undefined, row.code)}
+                aria-label={t('查看「{name}」的任务', { name: row.text })}>{t('查看任务')}</a>}
+            </div>
+            {onEdit && row.id !== 'phase:unassigned' && <button type="button" className="ui-button ui-button-secondary ui-button-compact shrink-0"
+              aria-label={action} onClick={() => onEdit(row.id)}>{phase || milestone ? t('编辑') : t('排期')}</button>}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
 const PLAN_TASK_TYPES = [
   { id: 'phase', get label() { return t("阶段"); } },
   { id: 'milestone-group', get label() { return t("里程碑"); } },
-  { id: 'feature', label: 'Feature' },
+  { id: 'feature', get label() { return t("功能"); } },
 ];
 
 export function ganttScales(scale: TimelineScale, rangeStart = new Date(), locale: Locale = getLocale()) {
@@ -408,8 +553,9 @@ function ScaleSwitcher({ value, onChange }: { value: TimelineScale; onChange: (v
   );
 }
 
-function UnplannedFeatureDrawer({ canManage, features, total, search, onSearch, onClose, onAssign }: {
+function UnplannedFeatureDrawer({ canManage, milestoneName, features, total, search, onSearch, onClose, onAssign }: {
   canManage: boolean;
+  milestoneName?: string;
   features: Feature[];
   total: number;
   search: string;
@@ -423,16 +569,17 @@ function UnplannedFeatureDrawer({ canManage, features, total, search, onSearch, 
       <aside role="dialog" aria-modal="true" aria-labelledby="unplanned-title" className="ml-auto flex h-full w-full max-w-md flex-col bg-white shadow-2xl">
         <header className="border-b border-slate-200 px-5 py-5">
           <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-amber-700">PLAN INBOX</p>
-              <h2 id="unplanned-title" className="mt-1 text-xl font-bold text-slate-950">{t("待规划 Feature")}</h2>
-              <p className="mt-1 text-xs text-slate-500">{t("把尚未进入路线图的 Feature 安排到里程碑。")}</p>
+            <div className="min-w-0 break-words">
+              <h2 id="unplanned-title" className="text-lg font-bold text-slate-950">{t("待规划功能")}</h2>
+              <p className="mt-1 text-xs text-slate-500">{!canManage ? t('缺少里程碑或起止日期的功能会显示在这里。')
+                : milestoneName ? t('选择要排到「{name}」的功能。保存前可以调整里程碑和日期。', { name: milestoneName })
+                : t("选择里程碑，为待规划功能安排日期。")}</p>
             </div>
             <button type="button" onClick={onClose} className="ui-button ui-button-secondary">{t("关闭")}</button>
           </div>
           <div className="relative mt-4">
             <SearchIcon />
-            <input value={search} onChange={(event) => onSearch(event.target.value)} placeholder={t("搜索待规划 Feature")} className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-cyan-600 focus:ring-2 focus:ring-cyan-100" />
+            <input value={search} onChange={(event) => onSearch(event.target.value)} aria-label={t("搜索待规划功能")} placeholder={t("搜索待规划功能")} className="form-control !pl-9" />
           </div>
         </header>
         <div className="flex-1 space-y-3 overflow-y-auto p-4">
@@ -440,17 +587,17 @@ function UnplannedFeatureDrawer({ canManage, features, total, search, onSearch, 
             <article key={feature.code} className="rounded-xl border border-slate-200 p-4 transition hover:border-cyan-200 hover:bg-cyan-50/30">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-slate-900">{feature.title}</h3>
-                  <p className="mt-1 text-xs text-slate-500">{feature.module_name ?? t("未归属模块")}</p>
+                  <h3 className="break-words text-sm font-semibold text-slate-900">{feature.title}</h3>
+                  <p className="mt-1 break-words text-xs text-slate-500">{feature.module_name ?? t("未归属模块")}</p>
                 </div>
                 {canManage && <button type="button" onClick={() => onAssign(feature)} className="ui-button ui-button-strong ui-button-compact shrink-0">{t("安排")}</button>}
               </div>
               {feature.goal && <p className="mt-3 line-clamp-2 text-xs leading-5 text-slate-500">{feature.goal}</p>}
             </article>
           ))}
-          {features.length === 0 && <EmptyHint title={total === 0 ? t("没有待规划 Feature") : t("没有匹配结果")} description={total === 0 ? t("所有 Feature 都已进入里程碑。") : t("换一个关键词再试。")} />}
+          {features.length === 0 && <EmptyHint title={total === 0 ? t("没有待规划功能") : t("没有匹配结果")} description={total === 0 ? t("缺少里程碑或起止日期的功能会显示在这里。") : t("换一个关键词再试。")} />}
         </div>
-        <footer className="border-t border-slate-200 bg-slate-50 px-5 py-3 text-xs text-slate-500">{t("共 {count} 条待规划 Feature", { count: total })}</footer>
+        <footer className="border-t border-slate-200 bg-slate-50 px-5 py-3 text-xs text-slate-500">{t("共 {count} 个待规划功能", { count: total })}</footer>
       </aside>
     </DialogLayer>
   );
@@ -458,7 +605,7 @@ function UnplannedFeatureDrawer({ canManage, features, total, search, onSearch, 
 
 function Metric({ value, label }: { value: number; label: string }) {
   useLocale();
-  return <span className="inline-flex items-baseline gap-1"><strong className="font-semibold text-slate-800">{value}</strong>{label}</span>;
+  return <span className="inline-flex items-baseline gap-1">{label}<strong className="font-semibold text-slate-800">{formatNumber(value)}</strong></span>;
 }
 
 function Legend({ color, label }: { color: string; label: string }) {
@@ -485,29 +632,23 @@ function highlightTimelineCell(date: Date): string {
   return '';
 }
 
-type SelectedPlanEntity =
-  | { kind: 'phase'; name: string; schedule: string; value: ProjectPhase }
-  | { kind: 'milestone'; name: string; schedule: string; value: ProjectMilestone }
-  | { kind: 'feature'; name: string; schedule: string; value: Feature };
+function initialPlanFields(item: ProjectPhase | ProjectMilestone | null) {
+  return {
+    name: item?.name.trim() ?? '',
+    summary: item?.summary?.trim() ?? '',
+    order: item?.order ?? 0,
+    status: item?.status ?? 'planned',
+    start_at: item?.start_at?.trim() || null,
+  };
+}
 
-function resolveSelectedEntity(
-  selectedTaskId: string | null,
-  phaseMap: Map<string, ProjectPhase>,
-  milestoneMap: Map<string, ProjectMilestone>,
-  features: Feature[],
-): SelectedPlanEntity | null {
-  const parsed = parseGanttTaskId(selectedTaskId);
-  if (!parsed) return null;
-  if (parsed.kind === 'phase') {
-    const phase = phaseMap.get(parsed.code);
-    return phase ? { kind: 'phase', name: phase.name, schedule: `${formatTimelineDate(phase.start_at)}—${formatTimelineDate(phase.end_at)}`, value: phase } : null;
+// Compare against the dialog's opening values, even after the project list refreshes.
+function changedPlanFields<T extends object>(initial: T, draft: T): Partial<T> {
+  const changes: Partial<T> = {};
+  for (const key in draft) {
+    if (draft[key] !== initial[key]) changes[key] = draft[key];
   }
-  if (parsed.kind === 'milestone') {
-    const milestone = milestoneMap.get(parsed.code);
-    return milestone ? { kind: 'milestone', name: milestone.name, schedule: `${formatTimelineDate(milestone.start_at)}—${formatTimelineDate(milestone.target_at)}`, value: milestone } : null;
-  }
-  const feature = features.find((item) => item.code === parsed.code);
-  return feature ? { kind: 'feature', name: feature.title, schedule: feature.start_at && feature.end_at ? `${formatTimelineDate(feature.start_at)}—${formatTimelineDate(feature.end_at)}` : t("待安排"), value: feature } : null;
+  return changes;
 }
 
 function PhaseDialog({
@@ -516,62 +657,62 @@ function PhaseDialog({
   error,
   onClose,
   onSubmit,
+  onUpdate,
 }: {
   state: PhaseDialogState;
   pending: boolean;
   error: Error | null;
   onClose: () => void;
   onSubmit: (input: CreateProjectPhaseInput) => void;
+  onUpdate: (update: { phaseCode: string; input: UpdateProjectPhaseInput }) => void;
 }) {
   useLocale();
   const initial = state.mode === 'edit' ? state.phase : null;
-  const [name, setName] = useState(initial?.name ?? '');
-  const [summary, setSummary] = useState(initial?.summary ?? '');
-  const [order, setOrder] = useState(initial?.order ? String(initial.order) : '');
-  const [status, setStatus] = useState(initial?.status ?? 'planned');
-  const [startAt, setStartAt] = useState(initial?.start_at ?? '');
-  const [endAt, setEndAt] = useState(initial?.end_at ?? '');
+  const continueToMilestone = state.mode === 'create' && state.continueToMilestone;
+  const [base] = useState(() => ({ ...initialPlanFields(initial), end_at: initial?.end_at?.trim() || null }));
+  const [name, setName] = useState(base.name);
+  const [summary, setSummary] = useState(base.summary);
+  const [order, setOrder] = useState(base.order ? String(base.order) : '');
+  const [status, setStatus] = useState(base.status);
+  const [startAt, setStartAt] = useState(base.start_at ?? '');
+  const [endAt, setEndAt] = useState(base.end_at ?? '');
+  const reversed = Boolean(startAt && endAt && endAt < startAt);
+  const draft = {
+    name: name.trim(), summary: summary.trim(), status, order: Number(order),
+    start_at: startAt || null, end_at: endAt || null,
+  };
+  const changes = changedPlanFields(base, draft);
+  const dirty = Object.keys(changes).length > 0;
+  const submitDisabled = !draft.name || reversed || !dirty;
 
-  useEffect(() => {
-    setName(initial?.name ?? '');
-    setSummary(initial?.summary ?? '');
-    setOrder(initial?.order ? String(initial.order) : '');
-    setStatus(initial?.status ?? 'planned');
-    setStartAt(initial?.start_at ?? '');
-    setEndAt(initial?.end_at ?? '');
-  }, [initial?.code, initial?.name, initial?.summary, initial?.order, initial?.status, initial?.start_at, initial?.end_at]);
-
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    onSubmit({
-      name: name.trim(),
-      summary: summary.trim() || undefined,
-      status,
-      order: Number(order) || undefined,
-      start_at: startAt.trim() || null,
-      end_at: endAt.trim() || null,
-    });
+  function submit() {
+    if (submitDisabled) return;
+    if (initial) onUpdate({ phaseCode: initial.code, input: changes });
+    else onSubmit(draft);
   }
 
   return (
-    <ModalShell title={state.mode === 'create' ? t("新建阶段") : t("编辑阶段")} eyebrow="PHASE" description={t("阶段是计划甘特图的一级排期容器。")} pending={pending} onClose={onClose}>
-      <form onSubmit={submit}>
-        <div className="space-y-5 p-6">
-          <Field label={t("阶段名称")}><input autoFocus required value={name} onChange={(event) => setName(event.target.value)} className="form-control" /></Field>
-          <Field label={t("阶段摘要")}><textarea rows={4} value={summary} onChange={(event) => setSummary(event.target.value)} className="form-control resize-y leading-6" /></Field>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label={t("开始日期")}><input type="date" value={startAt} onChange={(event) => setStartAt(event.target.value)} className="form-control" /></Field>
-            <Field label={t("结束日期")}><input type="date" value={endAt} onChange={(event) => setEndAt(event.target.value)} className="form-control" /></Field>
-          </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label={t("排序")}><input type="number" min={0} value={order} onChange={(event) => setOrder(event.target.value)} className="form-control" /></Field>
-            <Field label={t("状态")}><select value={status} onChange={(event) => setStatus(event.target.value)} className="form-control bg-white">{PHASE_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>
-          </div>
-          {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
+    <WorkspaceFormDialog
+      title={state.mode === 'create' ? t("新建阶段") : t("编辑阶段")} size="wide"
+      description={continueToMilestone ? t('先填写阶段名称，保存后可以接着为这个阶段添加里程碑。') : t('用阶段划分项目进度，再为每个阶段添加里程碑。')}
+      dirty={dirty} pending={pending} onClose={onClose} onSubmit={submit}
+      submitLabel={continueToMilestone ? t('创建阶段并继续') : state.mode === 'create' ? t("创建阶段") : t("保存阶段")} submitDisabled={submitDisabled}
+    >
+      <div className="space-y-5">
+        <Field label={t("阶段名称")}><input autoFocus required value={name} onChange={(event) => setName(event.target.value)} className="form-control" /></Field>
+        <Field label={t("阶段摘要")}><textarea rows={4} value={summary} onChange={(event) => setSummary(event.target.value)} className="form-control resize-y leading-6" /></Field>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label={t("开始日期")}><input type="date" value={startAt} max={endAt || undefined} onChange={(event) => setStartAt(event.target.value)} className="form-control" /></Field>
+          <Field label={t("结束日期")}><input type="date" value={endAt} min={startAt || undefined} onChange={(event) => setEndAt(event.target.value)} className="form-control" /></Field>
         </div>
-        <ModalFooter onClose={onClose} pending={pending} submitLabel={state.mode === 'create' ? t("创建阶段") : t("保存阶段")} disabled={!name.trim()} />
-      </form>
-    </ModalShell>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label={t("排序")}><input type="number" min={0} value={order} onChange={(event) => setOrder(event.target.value)} className="form-control" /></Field>
+          <Field label={t("状态")}><select value={status} onChange={(event) => setStatus(event.target.value)} className="form-control">{PHASE_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>
+        </div>
+        {reversed && <p role="alert" className="text-xs text-rose-700">{t('结束日期不能早于开始日期。')}</p>}
+        {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
+      </div>
+    </WorkspaceFormDialog>
   );
 }
 
@@ -582,6 +723,7 @@ function MilestoneDialog({
   error,
   onClose,
   onSubmit,
+  onUpdate,
 }: {
   state: MilestoneDialogState;
   phases: ProjectPhase[];
@@ -589,68 +731,67 @@ function MilestoneDialog({
   error: Error | null;
   onClose: () => void;
   onSubmit: (input: CreateProjectMilestoneInput) => void;
+  onUpdate: (update: { milestoneCode: string; input: UpdateProjectMilestoneInput }) => void;
 }) {
   useLocale();
   const initial = state.mode === 'edit' ? state.milestone : null;
-  const [name, setName] = useState(initial?.name ?? '');
-  const [summary, setSummary] = useState(initial?.summary ?? '');
-  const [phaseCode, setPhaseCode] = useState(initial?.phase_code ?? (state.mode === 'create' ? state.phaseCode ?? '' : ''));
-  const [order, setOrder] = useState(initial?.order ? String(initial.order) : '');
-  const [status, setStatus] = useState(initial?.status ?? 'planned');
-  const [startAt, setStartAt] = useState(initial?.start_at ?? '');
-  const [targetAt, setTargetAt] = useState(initial?.target_at ?? '');
-
-  useEffect(() => {
-    setName(initial?.name ?? '');
-    setSummary(initial?.summary ?? '');
-    setPhaseCode(initial?.phase_code ?? (state.mode === 'create' ? state.phaseCode ?? '' : ''));
-    setOrder(initial?.order ? String(initial.order) : '');
-    setStatus(initial?.status ?? 'planned');
-    setStartAt(initial?.start_at ?? '');
-    setTargetAt(initial?.target_at ?? '');
-  }, [initial?.code, initial?.name, initial?.summary, initial?.phase_code, initial?.order, initial?.status, initial?.start_at, initial?.target_at, state.mode, state.mode === 'create' ? state.phaseCode : null]);
-
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    const phase = phases.find((item) => item.code === phaseCode) ?? null;
-    onSubmit({
-      name: name.trim(),
-      summary: summary.trim() || undefined,
-      phase_code: phaseCode || null,
-      phase_name: phase?.name ?? null,
-      order: Number(order) || undefined,
-      start_at: startAt.trim() || null,
-      target_at: targetAt.trim() || null,
-      status,
-    });
+  const [base] = useState(() => ({
+    ...initialPlanFields(initial),
+    phase_code: (state.mode === 'create' ? state.phaseCode : state.milestone.phase_code) ?? '',
+    target_at: initial?.target_at?.trim() || null,
+  }));
+  const [name, setName] = useState(base.name);
+  const [summary, setSummary] = useState(base.summary);
+  const [phaseCode, setPhaseCode] = useState(base.phase_code);
+  const [order, setOrder] = useState(base.order ? String(base.order) : '');
+  const [status, setStatus] = useState(base.status);
+  const [startAt, setStartAt] = useState(base.start_at ?? '');
+  const [targetAt, setTargetAt] = useState(base.target_at ?? '');
+  const reversed = Boolean(startAt && targetAt && targetAt < startAt);
+  const draft = {
+    name: name.trim(), summary: summary.trim(), status, order: Number(order),
+    phase_code: phaseCode, start_at: startAt || null, target_at: targetAt || null,
+  };
+  const changes = changedPlanFields(base, draft);
+  const dirty = Object.keys(changes).length > 0;
+  const phase = phases.find(item => item.code === phaseCode);
+  const submitDisabled = !phase || !draft.name || reversed || !dirty;
+  function submit() {
+    if (submitDisabled) return;
+    if (initial) onUpdate({ milestoneCode: initial.code, input: changes });
+    else onSubmit({ ...draft, phase_name: phase.name });
   }
 
   return (
-    <ModalShell title={state.mode === 'create' ? t("新建里程碑") : t("编辑里程碑")} eyebrow="MILESTONE" description={t("里程碑承接阶段排期，并汇聚对应的 Feature。")} pending={pending} onClose={onClose}>
-      <form onSubmit={submit}>
-        <div className="space-y-5 p-6">
-          <Field label={t("里程碑名称")}><input autoFocus required value={name} onChange={(event) => setName(event.target.value)} className="form-control" /></Field>
-          <Field label={t("里程碑摘要")}><textarea rows={4} value={summary} onChange={(event) => setSummary(event.target.value)} className="form-control resize-y leading-6" /></Field>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label={t("所属阶段")}><select value={phaseCode} onChange={(event) => setPhaseCode(event.target.value)} className="form-control bg-white"><option value="">{t("暂不归属")}</option>{phases.map((phase) => <option key={phase.code} value={phase.code}>{phase.name} · {phase.code}</option>)}</select></Field>
-            <Field label={t("排序")}><input type="number" min={0} value={order} onChange={(event) => setOrder(event.target.value)} className="form-control" /></Field>
-          </div>
-          <div className="grid gap-4 sm:grid-cols-3">
-            <Field label={t("开始日期")}><input type="date" value={startAt} onChange={(event) => setStartAt(event.target.value)} className="form-control" /></Field>
-            <Field label={t("目标日期")}><input type="date" value={targetAt} onChange={(event) => setTargetAt(event.target.value)} className="form-control" /></Field>
-            <Field label={t("状态")}><select value={status} onChange={(event) => setStatus(event.target.value)} className="form-control bg-white">{MILESTONE_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>
-          </div>
-          {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
+    <WorkspaceFormDialog
+      title={state.mode === 'create' ? t("新建里程碑") : t("编辑里程碑")} size="wide"
+      description={t("将里程碑添加到一个阶段。填好起止日期后，就能为功能排期。")}
+      dirty={dirty} pending={pending} onClose={onClose} onSubmit={submit}
+      submitLabel={state.mode === 'create' ? t("创建里程碑") : t("保存里程碑")} submitDisabled={submitDisabled}
+    >
+      <div className="space-y-5">
+        <Field label={t("里程碑名称")}><input autoFocus required value={name} onChange={(event) => setName(event.target.value)} className="form-control" /></Field>
+        <Field label={t("所属阶段")}><select required value={phaseCode} onChange={(event) => setPhaseCode(event.target.value)} className="form-control"><option value="" disabled>{t("选择阶段")}</option>{phases.map((phase) => <option key={phase.code} value={phase.code}>{phase.name} · {phase.code}</option>)}</select></Field>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label={t("开始日期")}><input type="date" value={startAt} max={targetAt || undefined} onChange={(event) => setStartAt(event.target.value)} className="form-control" /></Field>
+          <Field label={t("目标日期")}><input type="date" value={targetAt} min={startAt || undefined} onChange={(event) => setTargetAt(event.target.value)} className="form-control" /></Field>
         </div>
-        <ModalFooter onClose={onClose} pending={pending} submitLabel={state.mode === 'create' ? t("创建里程碑") : t("保存里程碑")} disabled={!name.trim()} />
-      </form>
-    </ModalShell>
+        <Field label={t("里程碑摘要")}><textarea rows={2} value={summary} onChange={(event) => setSummary(event.target.value)} className="form-control resize-y leading-6" /></Field>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label={t("状态")}><select value={status} onChange={(event) => setStatus(event.target.value)} className="form-control">{MILESTONE_STATUS_OPTIONS.filter(option => state.mode === 'edit' || option.value !== 'completed').map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>
+          <Field label={t("排序")}><input type="number" min={0} value={order} onChange={(event) => setOrder(event.target.value)} className="form-control" /></Field>
+        </div>
+        {reversed && <p role="alert" className="text-xs text-rose-700">{t('目标日期不能早于开始日期。')}</p>}
+        {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
+      </div>
+    </WorkspaceFormDialog>
   );
 }
 
 function AssignmentDialog({
   feature,
   milestones,
+  suggestedMilestone,
   phase,
   pending,
   error,
@@ -659,6 +800,7 @@ function AssignmentDialog({
 }: {
   feature: Feature;
   milestones: ProjectMilestone[];
+  suggestedMilestone?: string;
   phase: ProjectPhase | null;
   pending: boolean;
   error: Error | null;
@@ -666,20 +808,29 @@ function AssignmentDialog({
   onSubmit: (input: UpdateFeatureInput) => void;
 }) {
   useLocale();
-  const [milestoneCode, setMilestoneCode] = useState(feature.milestone_code ?? '');
+  const [initialCode] = useState(() => {
+    if (feature.milestone_code) return feature.milestone_code;
+    if (suggestedMilestone) return suggestedMilestone;
+    const available = milestones.filter(milestone => milestone.status !== 'cancelled' && milestone.status !== 'completed');
+    return available.length === 1 ? available[0]?.code ?? '' : '';
+  });
+  const [milestoneCode, setMilestoneCode] = useState(initialCode);
   const [startDate, setStartDate] = useState(feature.start_at ?? '');
   const [endDate, setEndDate] = useState(feature.end_at ?? '');
 
-  useEffect(() => {
-    setMilestoneCode(feature.milestone_code ?? '');
-    setStartDate(feature.start_at ?? '');
-    setEndDate(feature.end_at ?? '');
-  }, [feature.code, feature.end_at, feature.milestone_code, feature.start_at]);
-
   const selectedMilestone = milestones.find((milestone) => milestone.code === milestoneCode) ?? null;
+  const dirty = milestoneCode !== initialCode || startDate !== (feature.start_at ?? '') || endDate !== (feature.end_at ?? '');
+  const incompleteDates = Boolean(startDate) !== Boolean(endDate);
+  const windowStart = selectedMilestone?.start_at;
+  const windowEnd = selectedMilestone?.target_at;
+  const hasMilestoneWindow = Boolean(windowStart && windowEnd);
+  const invalidDates = Boolean(startDate && endDate &&
+    (!windowStart || !windowEnd || startDate < windowStart || endDate > windowEnd || endDate < startDate));
+  const remove = !milestoneCode && Boolean(feature.milestone_code);
+  const submitDisabled = !remove && (!selectedMilestone || incompleteDates || invalidDates);
 
-  function submit(event: FormEvent) {
-    event.preventDefault();
+  function submit() {
+    if (submitDisabled) return;
     onSubmit({
       milestone_code: selectedMilestone?.code ?? null,
       milestone_name: selectedMilestone?.name ?? null,
@@ -688,105 +839,55 @@ function AssignmentDialog({
     });
   }
 
-  const incompleteDates = Boolean(startDate) !== Boolean(endDate);
-  const hasMilestoneWindow = Boolean(selectedMilestone?.start_at && selectedMilestone?.target_at);
-
   return (
-    <ModalShell title={t("安排 Feature 排期")} eyebrow={feature.code} description={t("Feature 使用自己的起止日期，并且必须落在目标里程碑窗口内。")} pending={pending} onClose={onClose}>
-      <form onSubmit={submit}>
-        <div className="space-y-5 p-6">
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <h3 className="text-sm font-bold text-slate-900">{feature.title}</h3>
-            <code className="mt-1 block text-[11px] text-slate-400">{feature.code}</code>
-            <div className="mt-3 flex flex-wrap gap-1.5 text-[10px] font-semibold">
-              <span className="rounded-full bg-white px-2 py-1 text-slate-600 ring-1 ring-slate-200">{feature.module_name ?? feature.module_code ?? t("未归属模块")}</span>
-              <span className="rounded-full bg-white px-2 py-1 text-slate-600 ring-1 ring-slate-200">{feature.milestone_name ?? feature.milestone_code ?? t("未规划里程碑")}</span>
-            </div>
-            {phase && <p className="mt-3 text-xs text-cyan-800">{t("当前阶段：")}{phase.name}</p>}
+    <WorkspaceFormDialog
+      title={t("安排功能排期")} size="wide"
+      description={t("功能的起止日期必须在所选里程碑的日期范围内。")}
+      dirty={dirty} pending={pending} onClose={onClose} onSubmit={submit}
+      submitLabel={remove ? t('取消规划') : !startDate && !endDate && !feature.milestone_code ? t('保存归属') : t('保存排期')}
+      submitDisabled={submitDisabled}
+    >
+      <div className="space-y-5">
+        <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+          <h3 className="text-sm font-bold text-slate-900">{feature.title}</h3>
+          <code className="mt-1 block text-[11px] text-slate-400">{feature.code}</code>
+          <div className="mt-3 flex flex-wrap gap-1.5 text-[10px] font-semibold">
+            <span className="rounded-full bg-white px-2 py-1 text-slate-600 ring-1 ring-slate-200">{feature.module_name ?? feature.module_code ?? t("未归属模块")}</span>
+            <span className="rounded-full bg-white px-2 py-1 text-slate-600 ring-1 ring-slate-200">{feature.milestone_name ?? feature.milestone_code ?? t("未规划里程碑")}</span>
           </div>
-
-          <Field label={t("目标里程碑")}>
-            <select value={milestoneCode} onChange={(event) => {
-              setMilestoneCode(event.target.value);
-              if (!event.target.value) {
-                setStartDate('');
-                setEndDate('');
-              }
-            }} className="form-control bg-white">
-              <option value="">{t("取消规划")}</option>
-              {milestones.map((milestone) => <option key={milestone.code} value={milestone.code}>{milestone.name} · {milestone.code}</option>)}
-            </select>
-          </Field>
-          {selectedMilestone && (
-            <div className={`rounded-lg px-3 py-2 text-xs ${hasMilestoneWindow ? 'bg-cyan-50 text-cyan-800' : 'bg-amber-50 text-amber-800'}`}>
-              <p>{t("里程碑窗口：")}<strong>{selectedMilestone.name}</strong>{selectedMilestone.phase_name ? ` · ${selectedMilestone.phase_name}` : ''}</p>
-              <p className="mt-1 font-semibold">{hasMilestoneWindow ? `${formatTimelineDate(selectedMilestone.start_at)}—${formatTimelineDate(selectedMilestone.target_at)}` : t("请先为该里程碑设置完整日期")}</p>
-            </div>
-          )}
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label={t("Feature 开始日期")}><input type="date" value={startDate} min={selectedMilestone?.start_at ?? undefined} max={selectedMilestone?.target_at ?? undefined} disabled={!selectedMilestone || !hasMilestoneWindow} onChange={(event) => setStartDate(event.target.value)} className="form-control disabled:bg-slate-100" /></Field>
-            <Field label={t("Feature 结束日期")}><input type="date" value={endDate} min={startDate || selectedMilestone?.start_at || undefined} max={selectedMilestone?.target_at ?? undefined} disabled={!selectedMilestone || !hasMilestoneWindow} onChange={(event) => setEndDate(event.target.value)} className="form-control disabled:bg-slate-100" /></Field>
-          </div>
-          {incompleteDates && <p className="text-xs font-semibold text-amber-700">{t("开始日期和结束日期需要同时填写；两项都留空表示暂未排期。")}</p>}
-          {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
+          {phase && <p className="mt-3 text-xs text-cyan-800">{t("当前阶段：")}{phase.name}</p>}
         </div>
-        <ModalFooter onClose={onClose} pending={pending} submitLabel={t("保存排期")} disabled={incompleteDates} />
-      </form>
-    </ModalShell>
-  );
-}
 
-function ModalShell({ title, eyebrow, description, children, pending, onClose }: { title: string; eyebrow: string; description: string; children: ReactNode; pending: boolean; onClose: () => void }) {
-  useLocale();
-  const titleId = useId();
-  return (
-    <DialogLayer className="grid place-items-center bg-slate-950/55 p-4" onDismiss={onClose} dismissDisabled={pending}>
-      <section role="dialog" aria-modal="true" aria-labelledby={titleId} aria-busy={pending} className="max-h-[94vh] w-full max-w-5xl overflow-y-auto rounded-2xl bg-white shadow-2xl">
-        <header className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-slate-200 bg-white px-6 py-5">
-          <div>
-            <p className="text-xs font-bold tracking-[0.16em] text-cyan-700">{eyebrow}</p>
-            <h2 id={titleId} className="mt-1 text-xl font-bold text-slate-950">{title}</h2>
-            <p className="mt-1 text-xs text-slate-500">{description}</p>
+        <Field label={t("目标里程碑")}>
+          <select value={milestoneCode} onChange={(event) => {
+            setMilestoneCode(event.target.value);
+            if (!event.target.value) {
+              setStartDate('');
+              setEndDate('');
+            }
+          }} className="form-control">
+            <option value="">{feature.milestone_code ? t('取消规划') : t('选择里程碑')}</option>
+            {milestones.map((milestone) => <option key={milestone.code} value={milestone.code}>{milestone.name} · {milestone.code}</option>)}
+          </select>
+        </Field>
+        {selectedMilestone && (
+          <div className={`rounded-lg px-3 py-2 text-xs ${hasMilestoneWindow ? 'bg-cyan-50 text-cyan-800' : 'bg-amber-50 text-amber-800'}`}>
+            <p>{t("里程碑日期范围：")}<strong>{selectedMilestone.name}</strong>{selectedMilestone.phase_name ? ` · ${selectedMilestone.phase_name}` : ''}</p>
+            <p className="mt-1 font-semibold">{hasMilestoneWindow ? formatTimelineSpan(windowStart, windowEnd) : t("请先为该里程碑设置完整日期")}</p>
+            {windowStart && windowEnd && <button type="button" className="ui-button ui-button-compact ui-button-secondary mt-2"
+              onClick={() => { setStartDate(windowStart); setEndDate(windowEnd); }}>{t('使用里程碑日期')}</button>}
           </div>
-          <button type="button" disabled={pending} onClick={onClose} aria-label={t("关闭弹窗")} className="ui-button ui-button-secondary">{t("关闭")}</button>
-        </header>
-        {children}
-      </section>
-    </DialogLayer>
+        )}
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label={t("功能开始日期")}><input type="date" value={startDate} min={selectedMilestone?.start_at ?? undefined} max={selectedMilestone?.target_at ?? undefined} disabled={!selectedMilestone || !hasMilestoneWindow} onChange={(event) => setStartDate(event.target.value)} className="form-control disabled:bg-slate-100" /></Field>
+          <Field label={t("功能结束日期")}><input type="date" value={endDate} min={startDate || selectedMilestone?.start_at || undefined} max={selectedMilestone?.target_at ?? undefined} disabled={!selectedMilestone || !hasMilestoneWindow} onChange={(event) => setEndDate(event.target.value)} className="form-control disabled:bg-slate-100" /></Field>
+        </div>
+        {incompleteDates && <p className="text-xs font-semibold text-amber-700">{t("请同时填写开始日期和结束日期。暂不排期时，两项都留空。")}</p>}
+        {invalidDates && <p role="alert" className="text-xs text-rose-700">{t('请选择里程碑日期范围内的起止日期，结束日期不能早于开始日期。')}</p>}
+        {selectedMilestone && !startDate && !endDate && <p className="ui-help">{t('如不填写日期，功能将保留在待规划列表。')}</p>}
+        {!selectedMilestone && !remove && <p className="ui-help">{t('请先选择目标里程碑。')}</p>}
+        {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
+      </div>
+    </WorkspaceFormDialog>
   );
-}
-
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  useLocale();
-  return <label className="block text-sm font-semibold text-slate-700">{label}<div className="mt-1.5">{children}</div></label>;
-}
-
-function ModalFooter({ onClose, pending, submitLabel, disabled }: { onClose: () => void; pending: boolean; submitLabel: string; disabled: boolean }) {
-  useLocale();
-  return <footer className="sticky bottom-0 flex justify-end gap-2 border-t border-slate-200 bg-white px-6 py-4"><button type="button" disabled={pending} onClick={onClose} className="ui-button ui-button-secondary">{t("取消")}</button><button disabled={pending || disabled} className="ui-button ui-button-primary">{pending ? t("保存中…") : submitLabel}</button></footer>;
-}
-
-function NoticeBar({ notice, onClose }: { notice: Parameters<typeof t>; onClose: () => void }) {
-  useLocale();
-  return <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700"><span>{t(...notice)}</span><button type="button" onClick={onClose} className="text-xs font-bold">{t("关闭")}</button></div>;
-}
-
-function EmptyHint({ title, description, action }: { title: string; description: string; action?: ReactNode }) {
-  useLocale();
-  return <div className="rounded-xl border border-dashed border-slate-300 px-5 py-8 text-center"><h3 className="text-sm font-bold text-slate-800">{title}</h3><p className="mt-2 text-xs leading-5 text-slate-500">{description}</p>{action}</div>;
-}
-
-function ErrorMessage({ prefix, error }: { prefix: string; error: Error }) {
-  useLocale();
-  return <p role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{prefix}：{error.message}</p>;
-}
-
-function WorkbenchLoading({ label }: { label: string }) {
-  useLocale();
-  return <div className="flex min-h-56 flex-1 items-center justify-center bg-slate-50 text-sm text-slate-500">{label}</div>;
-}
-
-function WorkbenchError({ error }: { error: unknown }) {
-  useLocale();
-  return <div className="m-7 rounded-xl border border-red-200 bg-red-50 p-5 text-sm text-red-700">{t("无法连接 core-api：")}{error instanceof Error ? error.message : String(error)}</div>;
 }

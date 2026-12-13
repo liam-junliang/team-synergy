@@ -79,6 +79,7 @@ function bundledMigrationsFolder(): string {
 export async function buildServer(options: BuildServerOptions = {}): Promise<FastifyInstance> {
   const remoteMcpUrl = configuredRemoteMcpUrl();
   const memoryEnabled = process.env.TSP_MEMORY_ENABLED === '1';
+  const memoryReadEnabled = memoryEnabled || Boolean(remoteMcpUrl);
   const memoryFile = options.memoryEnginesFile ?? process.env.TSP_MEMORY_ENGINES_FILE;
   const memoryEngines = memoryEnabled && memoryFile ? await loadMemoryEngines(memoryFile) : undefined;
   const ownsDb = options.db === undefined;
@@ -269,7 +270,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   registerMemoryCenterRoutes(app, db, memoryEngines);
   registerMemoryWikiGraphRoutes(app, db);
   // The owner can manage durable personal records while capture is paused.
-  registerPersonalMemoryRoutes(app, db);
+  registerPersonalMemoryRoutes(app, db, memoryReadEnabled);
   // Native materials are automatically catalogued even without capture or an
   // engine configuration. Absence/pause/failures remain explicit status.
   if (ownsDb) {
@@ -279,7 +280,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
       onError: () => app.log.warn('Project material index maintenance unavailable'),
     });
   }
-  registerMemoryRoutes(app, db, { engines: memoryEngines, captureEnabled: memoryEnabled, readEnabled: memoryEnabled || Boolean(remoteMcpUrl) });
+  registerMemoryRoutes(app, db, { engines: memoryEngines, captureEnabled: memoryEnabled, readEnabled: memoryReadEnabled });
   if (memoryEnabled) {
     if (ownsDb) {
       registerBackgroundLoop(app, {

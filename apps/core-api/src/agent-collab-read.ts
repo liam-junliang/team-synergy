@@ -1,6 +1,6 @@
 import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import {
-  assertProjectAccess, listCurrentProjectMaterialCandidates, lockProjectByCode, visibleProjectIds, type AccessDb,
+  accessibleProjects, activeProjectScope, assertProjectAccess, listCurrentProjectMaterialCandidates, lockProjectByCode, lockProjectWriteRows, visibleProjectIds, type AccessDb,
 } from '@team-synergy/application';
 import {
   AGENT_ONLINE_HEARTBEAT_TTL_MS, type CollabMessageItem, type CollabThreadDetail, type CollabThreadFilters, type CollabThreadSummary,
@@ -31,8 +31,9 @@ export async function projectAccess(db: AccessDb, actor: Actor, code: string, mo
   await lockProjectByCode(db, code, mode === 'read');
   const [project] = await db.select().from(schema.projects).where(eq(schema.projects.code, code));
   if (!project) throw new DomainError('project_not_found', '项目不存在');
-  await assertProjectAccess(db, project.id, actor.id, mode);
-  return project;
+  if (mode === 'write') await lockProjectWriteRows(db, project.id, actor.id);
+  const access = await assertProjectAccess(db, project.id, actor.id, mode);
+  return { ...project, canWrite: access.role !== 'viewer' && project.status === 'active' };
 }
 
 export async function threadAccess(db: AccessDb, actor: Actor, code: string, lock = false): Promise<Thread> {
@@ -44,9 +45,14 @@ export async function threadAccess(db: AccessDb, actor: Actor, code: string, loc
     throw new DomainError('not_found', '协作线程不存在');
   }
   if (lock) {
-    if (identity.project_code) await lockProjectByCode(db, identity.project_code);
+    const { project_id, project_code, visibility } = identity;
+    if (project_code && project_id) {
+      await lockProjectByCode(db, project_code);
+      await lockProjectWriteRows(db, BigInt(project_id), actor.id);
+    }
     [identity] = await rows<Thread & {project_status: string}>(db, sql`${query} for update of t`);
-    if (!identity || (identity.visibility === 'private' && BigInt(identity.owner_principal_id) !== actor.id)) {
+    if (!identity || identity.project_id !== project_id || identity.visibility !== visibility
+      || (identity.visibility === 'private' && BigInt(identity.owner_principal_id) !== actor.id)) {
       throw new DomainError('not_found', '协作线程不存在');
     }
   }
@@ -81,16 +87,64 @@ async function summaries(db: AccessDb, conditions: SQL[]) {
     where ${sql.join(conditions, sql` and `)} order by t.updated_at desc, t.id desc`);
 }
 
-export async function listThreads(db: AccessDb, actor: Actor, filter: CollabThreadFilters) {
-  const projects = filter.project ? [(await projectAccess(db, actor, filter.project, 'read')).id] : await visibleProjectIds(db, actor.id);
+function publicThreads(projects: bigint[]) {
+  return projects.length ? sql`(t.visibility='public' and t.project_id in (${sql.join(projects.map(id => sql`${id}`), sql`,`)}))` : sql`false`;
+}
+
+// Ownership permits refusal without authorizing delivery. Approval is checked again under the thread lock.
+function pendingGateFor(actor: Actor) {
+  return sql`(d.target_principal_id=${actor.id} and d.gate_status='pending' and d.a2a_state in ('submitted','working','input-required'))`;
+}
+
+// Correlate both participants with this task (d) and this project for the preview and the locked decision.
+export function gateParticipantsEligible(db: AccessDb, project: string | null) {
+  const access = (mode: 'read' | 'write') => {
+    const eligible = accessibleProjects(db, sql`${schema.users.id}=party.principal_id`, mode);
+    return sql`exists(select 1 from ${eligible} where ${eligible.projectId}=${project})`;
+  };
+  const shared = project ? sql`and exists(select 1 from project_agent_bindings b
+    where b.project_id=${project} and b.agent_id=a.id and b.enabled)` : sql``;
+  const permitted = project ? sql`and exists(select 1 from projects where id=${project} and status='active')
+    and case when d.task_kind='write_delegation' then ${access('write')} else ${access('read')} end` : sql``;
+  return sql`not exists(
+    select 1 from (values (d.target_principal_id, d.target_agent_id), (d.requester_principal_id, d.requester_agent_id))
+      party(principal_id, agent_id)
+    where not exists(select 1 from users account where account.id=party.principal_id and account.status='active'
+      and account.deleted_at is null and not account.pending_deletion and not account.must_change_password
+      and (party.agent_id is null or exists(select 1 from registered_agents a where a.id=party.agent_id
+        and a.principal_id=party.principal_id and a.revoked_at is null ${shared}))
+      ${permitted}))`;
+}
+
+function pendingFor(actor: Actor, canRule: SQL) {
+  return sql`(exists(select 1 from a2a_tasks d where d.thread_id=t.id and ${pendingGateFor(actor)})
+    or (t.status='awaiting_ruling' and t.owner_principal_id=${actor.id} and ${canRule}))`;
+}
+
+async function visibleThreads(db: AccessDb, actor: Actor, projectCode: string | undefined, pending: boolean) {
+  if (projectCode) {
+    const project = await projectAccess(db, actor, projectCode, 'read');
+    const visible = publicThreads([project.id]);
+    return pending ? sql`${visible} and ${pendingFor(actor, sql`${project.canWrite}`)}` : visible;
+  }
   const privateAccess = sql`(t.visibility='private' and t.owner_principal_id=${actor.id})`;
-  const publicAccess = projects.length ? sql`(t.visibility='public' and t.project_id in (${sql.join(projects.map(id => sql`${id}`), sql`,`)}))` : sql`false`;
-  const conditions = [sql`(${privateAccess} or ${publicAccess})`];
-  if (filter.project) conditions.push(sql`p.code=${filter.project}`);
+  const accessible = (ids: bigint[]) => sql`(${privateAccess} or ${publicThreads(ids)})`;
+  if (!pending) return accessible(await visibleProjectIds(db, actor.id));
+  const { visible, writable } = await activeProjectScope(db, actor.id);
+  return sql`${accessible(visible)} and ${pendingFor(actor, accessible(writable))}`;
+}
+
+export async function pendingThreadCount(db: AccessDb, actor: Actor, projectCode?: string) {
+  const visible = await visibleThreads(db, actor, projectCode, true);
+  const [result] = await rows<{ thread_count: number }>(db, sql`
+    select count(*)::int as thread_count from a2a_threads t where ${visible}`);
+  return result;
+}
+
+export async function listThreads(db: AccessDb, actor: Actor, filter: CollabThreadFilters) {
+  const conditions = [await visibleThreads(db, actor, filter.project, filter.scope === 'pending')];
   if (filter.task) conditions.push(sql`k.code=${filter.task}`);
   if (filter.scope === 'private' || filter.scope === 'public') conditions.push(sql`t.visibility=${filter.scope}`);
-  if (filter.scope === 'pending') conditions.push(sql`(exists(select 1 from a2a_tasks d where d.thread_id=t.id
-    and d.target_principal_id=${actor.id} and d.gate_status='pending') or (t.status='awaiting_ruling' and t.owner_principal_id=${actor.id}))`);
   if (filter.q) conditions.push(sql`(strpos(lower(t.title), lower(${filter.q}))>0 or t.code=${filter.q} or
     exists(select 1 from a2a_messages m where m.thread_id=t.id and strpos(lower(m.content), lower(${filter.q}))>0))`);
   return summaries(db, conditions);
@@ -105,8 +159,8 @@ export async function threadDetail(db: AccessDb, actor: Actor, thread: Thread): 
     m.artifact_title, m.artifact_code, m.citations_json as citations, m.protocol_meta, m.base_snapshot, to_jsonb(m.created_at) as created_at,
     case when d.id is not null then jsonb_build_object('a2a_task_code', d.code, 'target_agent_code', target.code,
       'target_agent_handle', target.handle, 'target_owner_user_code', recipient.code, 'task_kind', d.task_kind, 'gate_status', d.gate_status,
-      'gate_note', d.gate_note, 'gate_decided_at', d.gate_decided_at, 'can_viewer_decide_gate',
-      d.gate_status='pending' and d.target_principal_id=${actor.id} and target.revoked_at is null) end as delegation
+      'gate_note', d.gate_note, 'gate_decided_at', d.gate_decided_at, 'can_viewer_reject_gate', ${pendingGateFor(actor)},
+      'can_viewer_decide_gate', case when ${pendingGateFor(actor)} then ${gateParticipantsEligible(db, thread.project_id)} else false end) end as delegation
     from a2a_messages m left join registered_agents sender on sender.id=m.sender_agent_id left join users u on u.id=m.sender_principal_id
     left join a2a_tasks d on d.id=m.a2a_task_id and d.thread_id=m.thread_id and m.id=(
       select first.id from a2a_messages first where first.a2a_task_id=d.id and first.kind='agent_message' order by first.id limit 1)

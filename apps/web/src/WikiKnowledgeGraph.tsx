@@ -1,11 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent, type WheelEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent, type ReactNode, type WheelEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { t } from './i18n';
 import { useLocale } from './useLocale';
+import { ApiError } from './apiError';
+import { useAuthorizationOnline } from './useAuthorizationOnline';
+import { projectGraphNode } from './wikiGraphLabels';
+import { experienceEvidenceLabel } from './experienceApi';
+import { CopyCode } from './SkillShared';
+import { FULL_LABEL_LIMIT, GraphViewSwitcher, useGraphView } from './MemoryGraphControls';
 import {
   createProjectWikiLink,
   deleteProjectWikiLink,
   getProjectWikiGraph,
+  matchesWikiNodeSource,
   projectWikiGraphKey,
   projectWikiNodeSourceKey,
   readProjectWikiNodeSource,
@@ -121,21 +128,30 @@ function truncateLabel(text: string, maxLen = 18): string {
   return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
 }
 
+export function wikiGraphAccessDenied(error: unknown) {
+  return error instanceof ApiError && [401, 403, 404, 410].includes(error.status);
+}
+
 export function WikiKnowledgeGraph({
   ownerCode,
   projectCode,
   initialNodeKey,
+  returnAction,
   onSelectNodeKey,
   onOpenExperiences,
+  onAccessDenied,
 }: {
   ownerCode: string;
   projectCode: string;
-  initialNodeKey?: string;
+  initialNodeKey?: string | null;
+  returnAction?: ReactNode;
   onSelectNodeKey?: (key: string | undefined) => void;
   onOpenExperiences?: () => void;
+  onAccessDenied?: () => void;
 }) {
-  useLocale();
+  const locale = useLocale();
   const queryClient = useQueryClient();
+  const online = useAuthorizationOnline();
   const graphQuery = useQuery({
     queryKey: projectWikiGraphKey(ownerCode, projectCode),
     queryFn: () => getProjectWikiGraph(projectCode),
@@ -143,11 +159,10 @@ export function WikiKnowledgeGraph({
     retry: false,
   });
 
-  const [viewMode, setViewMode] = useState<'graph' | 'list'>('graph');
   const [showHierarchy, setShowHierarchy] = useState(true);
   const [category, setCategory] = useState<ProjectGraphCategoryFilter>('all');
   const [search, setSearch] = useState('');
-  const [selectedKey, setSelectedKey] = useState<string | undefined>(initialNodeKey);
+  const [requestedKey, setSelectedKey] = useState(initialNodeKey);
   const [hoveredKey, setHoveredKey] = useState<string | undefined>(undefined);
   const [focusMode, setFocusMode] = useState<ProjectGraphFocusMode>('all');
 
@@ -168,10 +183,18 @@ export function WikiKnowledgeGraph({
   const [linkNote, setLinkNote] = useState('');
   const [editingLinkCode, setEditingLinkCode] = useState<string | null>(null);
   const [editLinkNote, setEditLinkNote] = useState('');
-  const [copiedCitation, setCopiedCitation] = useState(false);
   const [showOriginalReadback, setShowOriginalReadback] = useState(false);
 
-  const graph = graphQuery.data?.projectCode === projectCode ? graphQuery.data : undefined;
+  const graph = useMemo(() => {
+    const data = graphQuery.data;
+    if (!data || data.projectCode !== projectCode) return undefined;
+    return locale === 'zh-CN' ? data : { ...data, nodes: data.nodes.map(projectGraphNode) };
+  }, [projectCode, graphQuery.data, locale]);
+  const allNodesByKey = useMemo(() => new Map((graph?.nodes ?? []).map(node => [node.key, node])), [graph?.nodes]);
+  const selectedNode = requestedKey ? allNodesByKey.get(requestedKey) : undefined;
+  const selectedKey = selectedNode?.key;
+  const missingNode = requestedKey !== undefined && !selectedNode;
+  const { viewMode, setViewMode, detail } = useGraphView(graph?.nodes.length ?? 0, selectedKey);
 
   useEffect(() => {
     setDragOverrides({});
@@ -209,8 +232,8 @@ export function WikiKnowledgeGraph({
   }, [graph, showHierarchy, category, search, selectedKey, focusMode]);
 
   const layout = useMemo(
-    () => computeTreeSeededForceLayout(filtered.nodes, filtered.edges),
-    [filtered.nodes, filtered.edges],
+    () => computeTreeSeededForceLayout(viewMode === 'graph' ? filtered.nodes : [], viewMode === 'graph' ? filtered.edges : []),
+    [viewMode, filtered.nodes, filtered.edges],
   );
 
   const nodePositions = useMemo(() => {
@@ -226,18 +249,11 @@ export function WikiKnowledgeGraph({
     return map;
   }, [layout.nodes, dragOverrides]);
 
-  const activeHighlightKey = hoveredKey ?? selectedKey;
+  const activeHighlightKey = hoveredKey && nodePositions.has(hoveredKey) ? hoveredKey : selectedKey && nodePositions.has(selectedKey) ? selectedKey : undefined;
   const highlightSet = useMemo(() => {
     if (!activeHighlightKey) return null;
     return collectNeighborhood(filtered.edges, activeHighlightKey, 1);
   }, [filtered.edges, activeHighlightKey]);
-
-  const allNodesByKey = useMemo(
-    () => new Map((graph?.nodes ?? []).map(node => [node.key, node])),
-    [graph?.nodes],
-  );
-
-  const selectedNode = selectedKey ? allNodesByKey.get(selectedKey) : undefined;
 
   const selectedConnections = useMemo(() => {
     if (!graph || !selectedNode) return { outgoing: [] as ProjectWikiEdge[], incoming: [] as ProjectWikiEdge[] };
@@ -247,13 +263,13 @@ export function WikiKnowledgeGraph({
   }, [graph, selectedNode]);
 
   const linkableTargets = useMemo(() => {
-    if (!graph || !selectedNode) return [];
+    if (!addingLink || !graph || !selectedNode) return [];
     const needle = targetSearch.trim().toLowerCase();
     return graph.nodes
       .filter(node => node.key !== selectedNode.key && isLinkableEndpointKind(node.kind))
       .filter(node => !needle || node.title.toLowerCase().includes(needle) || node.code.toLowerCase().includes(needle))
       .slice(0, 60);
-  }, [graph, selectedNode, targetSearch]);
+  }, [addingLink, graph, selectedNode, targetSearch]);
 
   const invalidateGraph = () => void queryClient.invalidateQueries({ queryKey: projectWikiGraphKey(ownerCode, projectCode) });
 
@@ -307,13 +323,34 @@ export function WikiKnowledgeGraph({
     },
   });
 
+  // The node key survives revisions. Never show the cached body until this selection is verified.
   const readbackQuery = useQuery({
-    queryKey: projectWikiNodeSourceKey(ownerCode, projectCode, selectedKey ?? ''),
+    queryKey: projectWikiNodeSourceKey(ownerCode, projectCode, selectedKey ?? '', selectedNode),
     queryFn: () => readProjectWikiNodeSource(projectCode, selectedKey ?? ''),
-    enabled: Boolean(projectCode && selectedKey && showOriginalReadback),
+    enabled: Boolean(online && graphQuery.isSuccess
+      && selectedNode && !isStructureNodeKind(selectedNode.kind) && showOriginalReadback),
     staleTime: 0,
     retry: false,
   });
+  const denied = wikiGraphAccessDenied(graphQuery.error) || wikiGraphAccessDenied(readbackQuery.error);
+  useEffect(() => {
+    if (denied) onAccessDenied?.();
+  }, [denied, onAccessDenied]);
+  const offline = !online || graphQuery.isPaused || readbackQuery.isPaused;
+  const checking = graphQuery.isFetching || readbackQuery.isFetching || (showOriginalReadback && readbackQuery.isPending);
+  const mismatch = selectedNode && readbackQuery.data && !matchesWikiNodeSource(selectedNode, readbackQuery.data);
+  const unverified = checking || mismatch || readbackQuery.isError;
+
+  async function refreshGraph() {
+    const next = await graphQuery.refetch();
+    if (!next.isSuccess || next.data.projectCode !== projectCode || !selectedKey || (!showOriginalReadback && !denied)) return;
+    const node = next.data.nodes.find(item => item.key === selectedKey);
+    if (!node) return;
+    // Only an explicit refresh retries an unchanged source. A newly selected revision will load on its own.
+    const queryKey = projectWikiNodeSourceKey(ownerCode, projectCode, node.key, node);
+    if (showOriginalReadback) await queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
+    else await queryClient.resetQueries({ queryKey, exact: true });
+  }
 
   const deleteLinkMutation = useMutation({
     mutationFn: (linkCode: string) => deleteProjectWikiLink(projectCode, linkCode),
@@ -382,25 +419,25 @@ export function WikiKnowledgeGraph({
     createLinkMutation.mutate();
   }
 
-  function copyCitation(code: string) {
-    void navigator.clipboard?.writeText(code).then(() => {
-      setCopiedCitation(true);
-      window.setTimeout(() => setCopiedCitation(false), 1800);
-    });
+  if (!offline && !denied && graphQuery.isPending) {
+    return <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
+      {returnAction}
+      <p role="status">{t('正在构建项目资料 Wiki 知识图谱…')}</p>
+    </div>;
   }
-
-  if (graphQuery.isPending) {
-    return <p role="status" className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">{t('正在构建项目资料 Wiki 知识图谱…')}</p>;
-  }
-  if (graphQuery.error || !graph) {
+  if (offline || denied || graphQuery.error || !graph) {
     return (
       <div role="alert" className="rounded-xl border border-rose-200 bg-white p-6 text-sm text-rose-800">
-        <p>{t('项目资料 Wiki 知识图谱暂时无法读取，请核对当前项目权限后重试。')}</p>
-        <button type="button" onClick={() => void graphQuery.refetch()} className="ui-context-action mt-3">{t('重试')}</button>
+        {!denied && returnAction}
+        <p>{t(offline ? '已离线，恢复连接后请重试。' : '项目资料 Wiki 知识图谱暂时无法读取，请核对当前项目权限后重试。')}</p>
+        <button type="button" onClick={() => void refreshGraph()} className="ui-context-action mt-3">{t('重试')}</button>
       </div>
     );
   }
 
+  const rows = viewMode === 'list' && search.trim()
+    ? filtered.nodes.filter(node => filtered.matchedKeys.has(node.key))
+    : filtered.nodes;
   const viewBoxWidth = Math.max(760, layout.bounds.width);
   const viewBoxHeight = Math.max(520, layout.bounds.height);
   const centerX = (layout.bounds.minX + layout.bounds.maxX) / 2;
@@ -408,12 +445,18 @@ export function WikiKnowledgeGraph({
 
   return (
     <section aria-label={t('项目资料 Wiki 知识图谱')} className="space-y-3">
-      {/* Header stats & mode bar */}
+      {missingNode && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+        {returnAction}
+        <p className="min-w-0 flex-1">{t(requestedKey === null ? '图谱链接无效，请重新打开原始来源。' : graph.truncated
+          ? '当前图谱只显示部分资料，链接指向的条目可能不在范围内。请在项目资料中查找原文。'
+          : '未找到链接指向的资料，请确认项目和读取权限。')}</p>
+        <button type="button" className="ui-button ui-button-secondary" onClick={() => selectNode(undefined)}>{t('清除定位')}</button>
+      </div>}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-bold text-slate-900">{t('项目资料 Wiki 知识图谱')}</h2>
-            <span className="rounded-md bg-cyan-50 px-2 py-0.5 text-[11px] font-medium text-cyan-800">PG-First · {t('零向量化开销')}</span>
+            <span title={`PG-First · ${t('零向量化开销')}`} className="rounded-md bg-cyan-50 px-2 py-0.5 text-[11px] font-medium text-cyan-800">{t('仅当前项目')}</span>
             {graph.truncated && <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] text-amber-800">{t('部分条目已截断')}</span>}
           </div>
           <p className="text-xs text-slate-500">
@@ -428,24 +471,11 @@ export function WikiKnowledgeGraph({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div role="group" aria-label={t('图谱展示方式')} className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
-            <button
-              type="button"
-              aria-pressed={viewMode === 'graph'}
-              onClick={() => setViewMode('graph')}
-              className={`rounded-md px-2.5 py-1 font-medium ${viewMode === 'graph' ? 'bg-white text-cyan-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-            >{t('关系图谱')}</button>
-            <button
-              type="button"
-              aria-pressed={viewMode === 'list'}
-              onClick={() => setViewMode('list')}
-              className={`rounded-md px-2.5 py-1 font-medium ${viewMode === 'list' ? 'bg-white text-cyan-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-            >{t('双链列表')}</button>
-          </div>
+          <GraphViewSwitcher value={viewMode} onChange={setViewMode} />
           <button
             type="button"
             disabled={graphQuery.isFetching}
-            onClick={() => void graphQuery.refetch()}
+            onClick={() => void refreshGraph()}
             className="ui-context-action"
           >{t('刷新图谱')}</button>
         </div>
@@ -460,7 +490,7 @@ export function WikiKnowledgeGraph({
             value={search}
             onChange={event => setSearch(event.target.value)}
             placeholder={t('搜索资料标题、编码或摘要…')}
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-cyan-500 focus:ring-2 focus:ring-cyan-100"
+            className="form-control form-control-compact"
           />
         </label>
 
@@ -487,7 +517,7 @@ export function WikiKnowledgeGraph({
             checked={showHierarchy}
             onChange={event => setShowHierarchy(event.target.checked)}
           />
-          <span>{t('显示目录/模块树骨架')}</span>
+          <span>{t('显示目录与模块')}</span>
         </label>
 
         <div role="group" aria-label={t('按类型筛选节点')} className="flex flex-wrap gap-1">
@@ -521,7 +551,7 @@ export function WikiKnowledgeGraph({
       </div>
 
       {/* Main workspace: Graph/List + Right Knowledge Card & Backlinks Drawer */}
-      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+      <div className="grid min-w-0 grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
         {viewMode === 'graph' ? (
           <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-950/[0.02]">
             {/* Zoom controls */}
@@ -555,14 +585,14 @@ export function WikiKnowledgeGraph({
               </div>
             ) : (
               <svg
-                role="img"
+                role="group"
                 aria-label={t('项目资料 Wiki 关联网络图')}
                 viewBox={`${-viewBoxWidth / 2} ${-viewBoxHeight / 2} ${viewBoxWidth} ${viewBoxHeight}`}
                 className="h-[540px] w-full cursor-grab select-none active:cursor-grabbing"
                 onPointerDown={handleCanvasPointerDown}
                 onPointerMove={handleCanvasPointerMove}
                 onPointerUp={handleCanvasPointerUp}
-                onPointerCancel={handleCanvasPointerUp}
+                onPointerCancel={() => { dragState.current = null; }}
                 onWheel={handleCanvasWheel}
               >
                 <defs>
@@ -647,14 +677,18 @@ export function WikiKnowledgeGraph({
                       <g
                         key={node.key}
                         data-wiki-node={node.key}
+                        role="button" tabIndex={0} aria-pressed={isSelected} aria-label={node.title}
+                        onKeyDown={event => {
+                          if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectNode(node.key); }
+                        }}
                         transform={`translate(${pos.x} ${pos.y})`}
                         opacity={isDimmed ? 0.2 : 1}
                         className="cursor-pointer"
                         onPointerDown={event => handleNodePointerDown(event, node.key)}
                         onPointerEnter={() => setHoveredKey(node.key)}
                         onPointerLeave={() => setHoveredKey(current => current === node.key ? undefined : current)}
-                        onClick={() => selectNode(node.key)}
                       >
+                        <title>{node.title}</title>
                         {(isSelected || isMatched) && (
                           <circle
                             r={pos.radius + 6}
@@ -674,7 +708,7 @@ export function WikiKnowledgeGraph({
                           strokeWidth={isSelected ? 2.5 : 1.6}
                           strokeDasharray={isDiscussed ? '3 2' : undefined}
                         />
-                        <text
+                        {(layout.nodes.length <= FULL_LABEL_LIMIT || isSelected || hoveredKey === node.key || (isMatched && filtered.matchedKeys.size < 12) || node.kind === 'project_root') && <text
                           y={pos.radius + 13}
                           textAnchor="middle"
                           fontSize={node.state === 'structure' ? '10.5' : '11'}
@@ -683,7 +717,7 @@ export function WikiKnowledgeGraph({
                           className="pointer-events-none"
                         >
                           {truncateLabel(node.title, node.state === 'structure' ? 14 : 18)}
-                        </text>
+                        </text>}
                       </g>
                     );
                   })}
@@ -711,8 +745,8 @@ export function WikiKnowledgeGraph({
         ) : (
           /* Accessible structured dual-link list view */
           <div className="rounded-xl border border-slate-200 bg-white">
-            <ul aria-label={t('图谱节点与双链列表')} className="divide-y divide-slate-100">
-              {filtered.nodes.map(node => {
+            <ul aria-label={t('图谱节点与双链列表')} className="scroll-region max-h-[min(65vh,44rem)] divide-y divide-slate-100 overflow-y-auto overscroll-contain">
+              {rows.map(node => {
                 const meta = NODE_META[node.kind];
                 const isSelected = selectedKey === node.key;
                 return (
@@ -720,6 +754,7 @@ export function WikiKnowledgeGraph({
                     <button
                       type="button"
                       onClick={() => selectNode(node.key)}
+                      aria-pressed={isSelected}
                       className={`flex w-full items-start justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-50 ${isSelected ? 'bg-cyan-50/70' : ''}`}
                     >
                       <div className="min-w-0">
@@ -730,14 +765,14 @@ export function WikiKnowledgeGraph({
                         <p className="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">{node.summary}</p>
                       </div>
                       <div className="shrink-0 text-right text-[11px] text-slate-500">
-                        {node.revision !== undefined && <div>r{node.revision}</div>}
+                        {node.revision !== undefined && <div>{t('第 {version} 版', { version: node.revision })}</div>}
                         <div>{t('出 {out} · 入 {in}', { out: node.outDegree, in: node.inDegree })}</div>
                       </div>
                     </button>
                   </li>
                 );
               })}
-              {filtered.nodes.length === 0 && (
+              {rows.length === 0 && (
                 <li className="p-6 text-center text-sm text-slate-500">{t('当前筛选条件下暂无节点。')}</li>
               )}
             </ul>
@@ -745,15 +780,17 @@ export function WikiKnowledgeGraph({
         )}
 
         {/* Right-side Wiki Knowledge Card & Backlinks Drawer */}
-        <aside aria-label={t('节点知识卡片与双向链接')} className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+        <aside ref={detail} tabIndex={-1} aria-label={t('节点知识卡片与双向链接')}
+          className={`space-y-3 rounded-xl border border-slate-200 bg-white p-4 ${selectedNode ? 'max-xl:order-first' : 'max-xl:hidden'}`}>
           {!selectedNode ? (
             <div className="space-y-2 py-8 text-center">
-              <p className="text-sm font-semibold text-slate-800">{t('点击图谱节点查看 Wiki 摘要与双向链接')}</p>
-              <p className="text-xs leading-5 text-slate-500">{t('支持查看正向引用、反向链接（Backlinks）、原资料跳转，以及有写权限时在线维护人工关联边。')}</p>
+              <p className="text-sm font-semibold text-slate-800">{t('选择一项资料查看详情')}</p>
+              <p className="text-xs leading-5 text-slate-500">{t('可查看原文、引用了哪些资料，以及谁引用了它。')}</p>
               <p className="pt-2 text-[11px] text-slate-400">{t('资料关联仅表示逻辑引用或证据关系，不代表方案已确认或工作已落实。')}</p>
             </div>
           ) : (
             <>
+              {returnAction}
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -761,7 +798,7 @@ export function WikiKnowledgeGraph({
                       {t(NODE_META[selectedNode.kind].label)}
                     </span>
                     <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-700">{t(STATE_LABELS[selectedNode.state])}</span>
-                    {selectedNode.revision !== undefined && <span className="text-xs font-mono text-slate-500">r{selectedNode.revision}</span>}
+                    {selectedNode.revision !== undefined && <span className="text-xs text-slate-500">{t('第 {version} 版', { version: selectedNode.revision })}</span>}
                   </div>
                   <h3 className="break-words text-base font-bold text-slate-900">{selectedNode.title}</h3>
                 </div>
@@ -769,21 +806,18 @@ export function WikiKnowledgeGraph({
               </div>
 
               {selectedNode.path && <p className="break-all font-mono text-[11px] text-slate-500">{selectedNode.path}</p>}
-              {selectedNode.sourceCitation && (() => {
-                const citation = selectedNode.sourceCitation;
-                return (
-                  <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px]">
-                    <span className="truncate font-mono text-slate-600">{t('引用码')}: {citation}</span>
-                    <button type="button" onClick={() => copyCitation(citation)} className="shrink-0 font-semibold text-cyan-700 hover:text-cyan-900">
-                      {t(copiedCitation ? '已复制' : '复制')}
-                    </button>
-                  </div>
-                );
-              })()}
+              {selectedNode.sourceCitation && !unverified && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-xs">
+                  <span>{t('引用码')}</span>
+                  <CopyCode value={selectedNode.sourceCitation} label={t('复制引用码')} />
+                </div>
+              )}
 
-              <p className="whitespace-pre-wrap break-words rounded-lg bg-slate-50/70 p-3 text-xs leading-5 text-slate-700">
-                {selectedNode.summary}
-              </p>
+              {!mismatch && !readbackQuery.error && (
+                <p className="whitespace-pre-wrap break-words rounded-lg bg-slate-50/70 p-3 text-xs leading-5 text-slate-700">
+                  {selectedNode.summary}
+                </p>
+              )}
 
               {selectedNode.keywords && selectedNode.keywords.length > 0 && (
                 <div className="flex flex-wrap gap-1">
@@ -822,10 +856,15 @@ export function WikiKnowledgeGraph({
 
               {showOriginalReadback && !isStructureNodeKind(selectedNode.kind) && (
                 <section aria-label={t('回读原件内容')} className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs">
-                  {readbackQuery.isPending ? (
+                  {checking ? (
                     <p role="status" className="text-slate-500">{t('正在按当前权限回读原件…')}</p>
-                  ) : readbackQuery.error || !readbackQuery.data ? (
-                    <p role="alert" className="text-rose-700">{t('该原件当前不可读取或已失效，请刷新图谱。')}</p>
+                  ) : mismatch || readbackQuery.error || !readbackQuery.data ? (
+                    <div role="alert" className="space-y-2 text-amber-900">
+                      <p>{t(mismatch && !readbackQuery.error ? '原件与图谱记录不一致，请重新同步后再引用。' : '该原件当前不可读取或已失效，请刷新图谱。')}</p>
+                      <button type="button" onClick={() => void refreshGraph()} className="ui-context-action">
+                        {t('重新同步图谱和原件')}
+                      </button>
+                    </div>
                   ) : (
                     <>
                       <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-sans text-xs leading-5 text-slate-800">
@@ -860,7 +899,7 @@ export function WikiKnowledgeGraph({
                           <ul className="space-y-1">
                             {readbackQuery.data.evidence.map((ev, idx) => (
                               <li key={`${ev.source}-${idx}`} className="rounded bg-white p-2 text-[11px] ring-1 ring-slate-200">
-                                <span className="font-mono text-slate-500">{ev.source}</span> · <span>{ev.outcome}</span>
+                                <span className="font-mono text-slate-500">{ev.source}</span> · <span>{t(experienceEvidenceLabel(ev))}</span>
                                 {ev.quote && <p className="mt-1 text-slate-700">{ev.quote}</p>}
                               </li>
                             ))}
@@ -967,7 +1006,7 @@ export function WikiKnowledgeGraph({
 
               {/* Incoming Backlinks */}
               <EdgeListSection
-                title={t('反向链接 Backlinks ({count})', { count: selectedConnections.incoming.length })}
+                title={t('反向链接 ({count})', { count: selectedConnections.incoming.length })}
                 emptyText={t('暂无其他资料或记忆引用本节点。')}
                 edges={selectedConnections.incoming}
                 direction="in"

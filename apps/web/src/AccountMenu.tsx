@@ -28,7 +28,7 @@ export function AccountMenu({ user, currentView, onLogout }: {
   }
 
   const itemStyle = 'block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-slate-100 focus:bg-slate-100 focus-visible:outline-cyan-600';
-  return <div ref={root} className="relative shrink-0 max-sm:absolute max-sm:right-4 max-sm:top-2.5"
+  return <div ref={root} className="relative shrink-0"
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}>
     <button ref={trigger} type="button" id={id} aria-label={t('账号菜单')} title={t('账号菜单')}
       aria-haspopup="menu" aria-expanded={open} aria-controls={open ? id + '-menu' : undefined}
@@ -39,10 +39,10 @@ export function AccountMenu({ user, currentView, onLogout }: {
           event.preventDefault(); focusLast.current = event.key === 'ArrowUp'; setOpen(true);
         }
       }}
-      className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 hover:border-cyan-500 focus-visible:outline-cyan-400">
-      <span className="grid h-7 w-7 place-items-center rounded-md bg-cyan-600 font-bold text-white" aria-hidden="true">{Array.from(user.display_name.trim() || user.account)[0]?.toUpperCase()}</span>
+      className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-1 sm:pr-2 hover:border-cyan-500 focus-visible:outline-cyan-400">
+      <span className="grid h-6 w-6 place-items-center rounded-md bg-cyan-600 font-bold text-white" aria-hidden="true">{Array.from(user.display_name.trim() || user.account)[0]?.toUpperCase()}</span>
       <span className="hidden max-w-28 truncate text-xs font-semibold text-slate-100 md:block">{user.display_name}</span>
-      <span aria-hidden="true" className="text-slate-400">▾</span>
+      <span aria-hidden="true" className="hidden text-slate-400 sm:inline">▾</span>
     </button>
     {open && <div id={id + '-menu'} ref={popup} role="menu" aria-labelledby={id}
       className="absolute right-0 top-full z-50 mt-2 w-48 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 bg-white p-1.5 text-slate-800 shadow-xl"

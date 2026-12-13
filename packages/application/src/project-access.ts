@@ -1,4 +1,5 @@
-import { and, eq, isNull, isNotNull, ne, or } from 'drizzle-orm';
+import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { accessibleProjects, membershipAccess, teamMembershipRole } from './project-membership.js';
 import { schema, type Db } from '@team-synergy/persistence';
 import { DomainError } from '@team-synergy/domain';
 import type { MemberRole, TeamRole } from '@team-synergy/contracts';
@@ -8,17 +9,24 @@ export type ProjectAccess = { role: MemberRole; source: 'owner' | 'explicit' | '
 
 /** Unscoped discovery shows active projects. A known project code can read authorized history. */
 export async function visibleProjectIds(db: AccessDb, principalId: bigint, projectCode?: string, capability: 'read' | 'write' = 'read') {
-  const write = capability === 'write';
+  const access = accessibleProjects(db, eq(schema.users.id, principalId), capability);
   const rows = await db.select({ id: schema.projects.id }).from(schema.projects)
-    .innerJoin(schema.users, and(eq(schema.users.id, principalId), eq(schema.users.status, 'active'), isNull(schema.users.deleted_at)))
-    .leftJoin(schema.members, and(eq(schema.members.project_id, schema.projects.id), eq(schema.members.principal_id, principalId)))
-    .leftJoin(schema.teamMembers, and(eq(schema.teamMembers.team_id, schema.projects.team_id), eq(schema.teamMembers.principal_id, principalId)))
-    .where(and(projectCode ? eq(schema.projects.code, projectCode) : undefined, write || !projectCode ? eq(schema.projects.status, 'active') : undefined, or(
-      eq(schema.projects.owner_principal_id, principalId), write ? ne(schema.members.role, 'viewer') : isNotNull(schema.members.principal_id),
-      and(isNotNull(schema.teamMembers.principal_id), isNull(schema.members.principal_id),
-        write ? eq(schema.projects.member_policy, 'team_write') : ne(schema.projects.member_policy, 'private')),
-    )));
+    .innerJoin(access, eq(access.projectId, schema.projects.id))
+    .where(projectCode ? eq(schema.projects.code, projectCode) : eq(schema.projects.status, 'active'));
   return rows.map(row => row.id);
+}
+
+/** Resolve both active-project scopes from the same memberships when an inbox needs both. */
+export async function activeProjectScope(db: AccessDb, principalId: bigint) {
+  const access = accessibleProjects(db, eq(schema.users.id, principalId));
+  const active = db.select({ id: schema.projects.id }).from(schema.projects).where(eq(schema.projects.status, 'active'));
+  const rows = await db.select().from(access).where(inArray(access.projectId, active));
+  const visible: bigint[] = [], writable: bigint[] = [];
+  for (const row of rows) {
+    visible.push(row.projectId);
+    if (membershipAccess(row).role !== 'viewer') writable.push(row.projectId);
+  }
+  return { visible, writable };
 }
 
 export function isProjectManager(role: string | undefined): boolean { return role === 'owner' || role === 'admin'; }
@@ -29,32 +37,18 @@ export function projectCapabilities(role: string | undefined) {
 }
 
 export async function resolveTeamRole(db: AccessDb, teamId: bigint, principalId: bigint): Promise<TeamRole | null> {
-  const [user] = await db.select().from(schema.users).where(eq(schema.users.id, principalId)).limit(1);
-  if (!user || user.status !== 'active' || user.deleted_at) return null;
-  const [team] = await db.select().from(schema.teams).where(eq(schema.teams.id, teamId)).limit(1);
-  if (!team) return null;
-  if (team.owner_principal_id === principalId) return 'owner';
-  const [member] = await db.select().from(schema.teamMembers).where(and(eq(schema.teamMembers.team_id, teamId), eq(schema.teamMembers.principal_id, principalId))).limit(1);
-  if (!member) return null;
-  // Legacy multiple-owner records remain manageable until explicitly resolved.
-  return member.role === 'owner' && team.owner_principal_id !== null ? 'admin' : member.role;
+  const { teams, users, teamMembers } = schema;
+  const [row] = await db.select({ ownerId: teams.owner_principal_id, role: teamMembers.role }).from(teams)
+    .innerJoin(users, and(eq(users.id, principalId), eq(users.status, 'active'), isNull(users.deleted_at)))
+    .leftJoin(teamMembers, and(eq(teamMembers.team_id, teams.id), eq(teamMembers.principal_id, users.id)))
+    .where(eq(teams.id, teamId)).limit(1);
+  return row ? teamMembershipRole(row.ownerId, principalId, row.role) : null;
 }
 
 export async function resolveProjectAccess(db: AccessDb, projectId: bigint, principalId: bigint): Promise<ProjectAccess | null> {
-  const [user] = await db.select().from(schema.users).where(eq(schema.users.id, principalId)).limit(1);
-  if (!user || user.status !== 'active' || user.deleted_at) return null;
-  const [project] = await db.select().from(schema.projects).where(eq(schema.projects.id, projectId)).limit(1);
-  if (!project) return null;
-  const [teamMember] = await db.select().from(schema.teamMembers).where(and(eq(schema.teamMembers.team_id, project.team_id), eq(schema.teamMembers.principal_id, principalId))).limit(1);
-  const isExternal = !teamMember;
-  if (project.owner_principal_id === principalId) return { role: 'owner', source: 'owner', isExternal };
-  const [member] = await db.select().from(schema.members).where(and(eq(schema.members.project_id, projectId), eq(schema.members.principal_id, principalId))).limit(1);
-  if (member) {
-    const role = member.role === 'owner' && project.owner_principal_id !== null ? 'admin' : member.role;
-    return { role, source: role === 'owner' ? 'owner' : 'explicit', isExternal };
-  }
-  if (teamMember && project.member_policy !== 'private') return { role: project.member_policy === 'team_write' ? 'member' : 'viewer', source: 'team', isExternal: false };
-  return null;
+  const access = accessibleProjects(db, eq(schema.users.id, principalId));
+  const [row] = await db.select().from(access).where(eq(access.projectId, projectId)).limit(1);
+  return row ? membershipAccess(row) : null;
 }
 
 /** A compatible member shape for existing object rules, including inherited access. */

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createOpenVikingClient, describeReadback, numericTelemetry, openVikingFixtureIds, runOpenVikingBenchmark, splitStoredMemory } from './openviking.mjs';
@@ -61,7 +61,7 @@ test('HTTP client accepts only loopback and strips error bodies from exceptions'
   assert.deepEqual(missing, { status: 503, data: null, telemetry: null });
 });
 
-test('real benchmark orchestration can run against a contract double, validating isolation, raw samples and exact cleanup', async () => {
+test('real benchmark orchestration can run against a contract double, validating isolation, raw samples and exact cleanup', async context => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tsp-ov-perf-unit-'));
   try {
     const deploymentFile = path.join(dir, 'profile.private.json');
@@ -141,10 +141,34 @@ test('real benchmark orchestration can run against a contract double, validating
     assert.ok(!written.includes('unit-root-secret') && !written.includes('unit-user-secret'));
     assert.ok(!written.includes('订单支付接收到重复'));
     hangIndexTasks = true;
+    const blockedDir = path.join(dir, 'blocked');
+    const rename = fs.rename;
+    let lockNextReport = false, lockedDigest, sameSnapshotPublished = false;
+    context.mock.method(fs, 'rename', async (from, to) => {
+      if (lockNextReport && to === path.join(blockedDir, 'openviking.json')) {
+        const digest = createHash('sha256').update(await readFile(from)).digest('hex');
+        if (!lockedDigest) {
+          lockedDigest = digest;
+          throw Object.assign(new Error('Simulated report lock'), { code: 'EPERM' });
+        }
+        await rename(from, to);
+        lockNextReport = false;
+        sameSnapshotPublished = digest === lockedDigest;
+        return;
+      }
+      return rename(from, to);
+    });
     const blocked = await runOpenVikingBenchmark({ runId: 'unit-openviking-blocked', concurrency: [1, 2], samples: 2, rounds: 1,
-      outputDir: path.join(dir, 'blocked'), deploymentFile, fetchImpl: fakeFetch, indexBootstrapTimeoutMs: 1 });
+      outputDir: blockedDir, deploymentFile, fetchImpl: fakeFetch, indexBootstrapTimeoutMs: 1, phaseHook(event) {
+        if (event.state === 'end' && event.concurrency === 2 && event.phase === 'content_write_deferred_members') lockNextReport = true;
+      } });
     assert.equal(blocked.accepted, false);
-    assert.equal(blocked.contentBaselineAccepted, true);
+    assert.equal(blocked.contentBaselineAccepted, true, JSON.stringify({
+      failure: blocked.failure, checks: blocked.checks, finalReadback: blocked.cleanup.finalReadback,
+      phases: blocked.phases.map(({ phase, concurrency, succeeded, failed, notStarted, warmup, errors }) =>
+        ({ phase, concurrency, succeeded, failed, notStarted, warmup, errors })),
+    }));
+    assert.equal(sameSnapshotPublished, true);
     assert.equal(blocked.semanticBaselineAccepted, false);
     assert.equal(blocked.failure.code, 'index_bootstrap_blocked');
     assert.equal(blocked.checks.contentBaselineCompleted, true);

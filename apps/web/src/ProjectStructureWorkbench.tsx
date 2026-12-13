@@ -1,14 +1,15 @@
 import { useProjectAccess } from './useProjectAccess';
+import { EmptyHint, ErrorMessage, Field, WorkbenchError, WorkbenchLoading } from './WorkspaceFeedback';
 import { useLocale } from './useLocale';
 import { t } from './i18n.ts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useId, useMemo, useState, type DragEvent as ReactDragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
-import { DialogLayer } from './DialogLayer';
+import { projectReadErrors, ProjectSyncBoundary, refreshFeaturePlan } from './taskRefresh';
+import { useEffect, useMemo, useState, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { WorkspaceFormDialog } from './WorkspaceDialog';
 import {
   createFeature,
   createProjectModule,
   listFeatures,
-  listProjectModules,
   reorderFeatures,
   reorderProjectModules,
   updateFeature,
@@ -21,10 +22,23 @@ import {
   type UpdateProjectModuleInput,
 } from './api';
 import { useProjectDisplayNames } from './ProjectDisplayNames';
+import { projectModulesQuery } from './projectModulesQuery';
 import { moveItemByCode, moveItemByOffset } from './projectManagement';
+import { requirementWorkspacePath, taskBoardPath } from './workspaceRouting';
 
-type ModuleDialogState = { mode: 'create' } | { mode: 'edit'; module: ProjectModule; activeFeatureCount: number };
+type ModuleDialogState = { mode: 'create' } | { mode: 'edit'; module: ProjectModule };
 type FeatureDialogState = { mode: 'create'; moduleCode?: string | null } | { mode: 'edit'; feature: Feature };
+
+type StructureNotice = Parameters<typeof t> | { feature: Feature } | { module: ProjectModule };
+
+function featureRequirementsPath(projectCode: string, featureCode: string) {
+  return requirementWorkspacePath(projectCode, { tab: 'checklist' }) + '&' + new URLSearchParams({ feature: featureCode });
+}
+
+// Legacy modules derived by listProjectModules use their name as the key.
+function featureModuleKey(feature: Feature) {
+  return feature.module_code ?? feature.module_name ?? '';
+}
 
 const FEATURE_STATUS_OPTIONS = [
   { value: 'active', get label() { return t("进行中"); } },
@@ -36,33 +50,41 @@ export function initializeModuleSelection(selection: string | null | undefined, 
   return modules[0]?.code ?? null;
 }
 
+export function orderedStructureItems<T extends { code: string; order: number }>(previous: T[], codes: string[]): T[] {
+  if (codes.length !== previous.length || new Set(codes).size !== codes.length) return previous;
+  const byCode = new Map(previous.map(item => [item.code, item]));
+  const reordered: T[] = [];
+  for (const code of codes) {
+    const item = byCode.get(code);
+    if (!item) return previous;
+    reordered.push({ ...item, order: reordered.length });
+  }
+  return reordered;
+}
+
 export function ProjectStructureWorkbench({ projectCode }: { projectCode: string }) {
   useLocale();
   const queryClient = useQueryClient();
-  const { canManage } = useProjectAccess(projectCode);
+  const { canManage, canWrite, keepManageDraft } = useProjectAccess(projectCode);
   const { projectName, moduleName } = useProjectDisplayNames();
   const [search, setSearch] = useState('');
   const [selectedModuleCode, setSelectedModuleCode] = useState<string | null | undefined>(undefined);
   const [moduleDialog, setModuleDialog] = useState<ModuleDialogState | null>(null);
   const [featureDialog, setFeatureDialog] = useState<FeatureDialogState | null>(null);
-  const [notice, setNotice] = useState<Parameters<typeof t> | null>(null);
+  const [notice, setNotice] = useState<StructureNotice | null>(null);
   const [draggingModuleCode, setDraggingModuleCode] = useState<string | null>(null);
   const [moduleDropTargetCode, setModuleDropTargetCode] = useState<string | null>(null);
   const [draggingFeatureCode, setDraggingFeatureCode] = useState<string | null>(null);
   const [featureDropTargetCode, setFeatureDropTargetCode] = useState<string | null>(null);
 
-  const modulesQuery = useQuery({
-    queryKey: ['project-modules', projectCode],
-    queryFn: () => listProjectModules(projectCode),
-    enabled: Boolean(projectCode),
-  });
+  const modulesQuery = useQuery(projectModulesQuery(projectCode));
   const featuresQuery = useQuery({
     queryKey: ['features', projectCode],
     queryFn: () => listFeatures(projectCode),
     enabled: Boolean(projectCode),
   });
-  const modules = modulesQuery.data ?? [];
-  const features = featuresQuery.data ?? [];
+  const modules = useMemo(() => modulesQuery.data ?? [], [modulesQuery.data]);
+  const features = useMemo(() => featuresQuery.data ?? [], [featuresQuery.data]);
   const moduleMap = useMemo(() => new Map(modules.map((item) => [item.code, item])), [modules]);
 
   useEffect(() => {
@@ -77,13 +99,13 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
   const filteredFeatures = useMemo(() => {
     const needle = search.trim().toLocaleLowerCase();
     return features.filter((feature) => {
-      const matchesModule = !selectedModuleCode || feature.module_code === selectedModuleCode || feature.module_name === moduleMap.get(selectedModuleCode)?.name;
+      const matchesModule = !selectedModuleCode || featureModuleKey(feature) === selectedModuleCode;
       const matchesSearch = !needle || [
         feature.code,
         feature.title,
         feature.goal ?? '',
         feature.module_code ?? '',
-        feature.module_name ?? '',
+        moduleMap.get(featureModuleKey(feature))?.name ?? feature.module_name ?? '',
       ].join(' ').toLocaleLowerCase().includes(needle);
       return matchesModule && matchesSearch;
     });
@@ -94,7 +116,7 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
     const counts = new Map<string, number>();
     for (const feature of features) {
       if (feature.status === 'archived') continue;
-      const key = feature.module_code ?? feature.module_name ?? '';
+      const key = featureModuleKey(feature);
       if (!key) continue;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
@@ -106,24 +128,21 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
     onSuccess: (module) => {
       setSelectedModuleCode(module.code);
       setModuleDialog(null);
-      setNotice(["模块「{p0}」已保存", { p0: module.name }]);
+      setNotice({ module });
       void queryClient.invalidateQueries({ queryKey: ['project-modules', projectCode] });
     },
   });
   const updateModuleMutation = useMutation({
     mutationFn: ({ moduleCode, input }: { moduleCode: string; input: UpdateProjectModuleInput }) => updateProjectModule(projectCode, moduleCode, input),
-    onSuccess: (module) => {
-      setSelectedModuleCode(module.code);
+    onSuccess: (module, { input }) => {
       setModuleDialog(null);
-      setNotice(["模块「{p0}」已更新", { p0: module.name }]);
-      void queryClient.invalidateQueries({ queryKey: ['project-modules', projectCode] });
-    },
-  });
-  const updateModuleLifecycleMutation = useMutation({
-    mutationFn: ({ module, status }: { module: ProjectModule; status: 'active' | 'archived' }) => updateProjectModule(projectCode, module.code, { status }),
-    onSuccess: (module) => {
-      setModuleDialog(null);
-      setNotice(module.status === 'archived' ? ['模块「{name}」已归档', { name: module.name }] : ['模块「{name}」已恢复', { name: module.name }]);
+      if (input.status) {
+        setNotice(module.status === 'archived' ? ['模块「{name}」已归档', { name: module.name }] : ['模块「{name}」已恢复', { name: module.name }]);
+      } else {
+        setSelectedModuleCode(module.code);
+        setNotice(["模块「{p0}」已更新", { p0: module.name }]);
+      }
+      if (input.name !== undefined) void queryClient.invalidateQueries({ queryKey: ['features', projectCode] });
       void queryClient.invalidateQueries({ queryKey: ['project-modules', projectCode] });
     },
   });
@@ -131,8 +150,13 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
     mutationFn: (input: CreateFeatureInput) => createFeature(input),
     onSuccess: (feature) => {
       setFeatureDialog(null);
-      setNotice(["Feature「{p0}」已保存", { p0: feature.title }]);
-      void queryClient.invalidateQueries({ queryKey: ['features', projectCode] });
+      setSearch('');
+      setSelectedModuleCode(feature.module_code ?? null);
+      setNotice({ feature });
+      queryClient.setQueryData<Feature[]>(['features', projectCode], (previous = []) => [
+        ...previous.filter(item => item.code !== feature.code), feature,
+      ]);
+      void refreshFeaturePlan(queryClient, projectCode);
       void queryClient.invalidateQueries({ queryKey: ['project-modules', projectCode] });
     },
   });
@@ -140,8 +164,8 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
     mutationFn: ({ featureCode, input }: { featureCode: string; input: UpdateFeatureInput }) => updateFeature(featureCode, input, projectCode),
     onSuccess: (feature) => {
       setFeatureDialog(null);
-      setNotice(["Feature「{p0}」已更新", { p0: feature.title }]);
-      void queryClient.invalidateQueries({ queryKey: ['features', projectCode] });
+      setNotice(["功能「{p0}」已更新", { p0: feature.title }]);
+      void refreshFeaturePlan(queryClient, projectCode);
       void queryClient.invalidateQueries({ queryKey: ['project-modules', projectCode] });
     },
   });
@@ -151,8 +175,7 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
       const queryKey = ['project-modules', projectCode] as const;
       await queryClient.cancelQueries({ queryKey });
       const previous = queryClient.getQueryData<ProjectModule[]>(queryKey) ?? [];
-      const byCode = new Map(previous.map((module) => [module.code, module]));
-      queryClient.setQueryData(queryKey, moduleCodes.map((code, order) => ({ ...byCode.get(code)!, order })));
+      queryClient.setQueryData(queryKey, orderedStructureItems(previous, moduleCodes));
       return { previous };
     },
     onError: (_error, _moduleCodes, context) => {
@@ -167,16 +190,17 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
       const queryKey = ['features', projectCode] as const;
       await queryClient.cancelQueries({ queryKey });
       const previous = queryClient.getQueryData<Feature[]>(queryKey) ?? [];
-      const byCode = new Map(previous.map((feature) => [feature.code, feature]));
-      queryClient.setQueryData(queryKey, featureCodes.map((code, order) => ({ ...byCode.get(code)!, order })));
+      queryClient.setQueryData(queryKey, orderedStructureItems(previous, featureCodes));
       return { previous };
     },
     onError: (_error, _featureCodes, context) => {
       if (context?.previous) queryClient.setQueryData(['features', projectCode], context.previous);
     },
-    onSuccess: () => setNotice(["Feature 顺序已保存"]),
+    onSuccess: () => setNotice(["功能顺序已保存"]),
     onSettled: () => void queryClient.invalidateQueries({ queryKey: ['features', projectCode] }),
   });
+  const moduleMutation = moduleDialog?.mode === 'edit' ? updateModuleMutation : createModuleMutation;
+  const featureMutation = featureDialog?.mode === 'edit' ? updateFeatureMutation : createFeatureMutation;
 
   function openCreateModule() {
     if (!canManage) return;
@@ -187,14 +211,14 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
   function openEditModule(module: ProjectModule) {
     if (!canManage) return;
     updateModuleMutation.reset();
-    updateModuleLifecycleMutation.reset();
-    setModuleDialog({ mode: 'edit', module, activeFeatureCount: moduleFeatureCounts.get(module.code) ?? moduleFeatureCounts.get(module.name) ?? 0 });
+    setModuleDialog({ mode: 'edit', module });
   }
 
   function openCreateFeature(moduleCode?: string | null) {
     if (!canManage) return;
     createFeatureMutation.reset();
-    setFeatureDialog({ mode: 'create', moduleCode: moduleCode ?? selectedModuleCode ?? null });
+    const selected = moduleCode ?? selectedModuleCode;
+    setFeatureDialog({ mode: 'create', moduleCode: selected && moduleMap.get(selected)?.status !== 'archived' ? selected : null });
   }
 
   function openEditFeature(feature: Feature) {
@@ -214,7 +238,7 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
     if (reorderFeaturesMutation.isPending || nextVisibleFeatures.every((feature, index) => feature.code === filteredFeatures[index]?.code)) return;
     const visibleCodes = new Set(nextVisibleFeatures.map((feature) => feature.code));
     let visibleIndex = 0;
-    const nextFeatures = features.map((feature) => visibleCodes.has(feature.code) ? nextVisibleFeatures[visibleIndex++]! : feature);
+    const nextFeatures = features.map((feature) => visibleCodes.has(feature.code) ? (nextVisibleFeatures[visibleIndex++] ?? feature) : feature);
     reorderFeaturesMutation.mutate(nextFeatures.map((feature) => feature.code));
   }
 
@@ -246,34 +270,41 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
 
   if (!projectCode) return <WorkbenchError error={t("缺少项目编码")} />;
   if (modulesQuery.isLoading || featuresQuery.isLoading) return <WorkbenchLoading label={t("正在加载功能模块…")} />;
-  if (modulesQuery.error || featuresQuery.error) return <WorkbenchError error={modulesQuery.error ?? featuresQuery.error} />;
+  const { failed, retry } = projectReadErrors([modulesQuery, featuresQuery]);
+  if (failed) return <WorkbenchError error={failed.error} retry={failed.refetch} />;
 
   return (
+    <ProjectSyncBoundary retry={retry}>
     <main className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-5 lg:p-7">
       <section className="mx-auto max-w-[1600px]">
         <header className="mb-5">
-          <div>
-            <p className="text-xs font-bold tracking-[0.18em] text-cyan-700">FUNCTION MODULES</p>
-            <h1 className="mt-1 text-2xl font-bold text-slate-950">{projectName || t("项目")} {t("· 功能模块")}</h1>
-          </div>
+          <h1 className="ui-page-title">{projectName || t("项目")} {t("· 功能模块")}</h1>
+          <p className="ui-page-description">{t("用模块归类项目功能，方便按业务领域查找。")}</p>
         </header>
 
-        {notice && <NoticeBar notice={notice} onClose={() => setNotice(null)} />}
+        {notice && <NoticeBar notice={notice} onClose={() => setNotice(null)}>
+          {canManage && 'module' in notice &&
+            <button type="button" className="ui-button ui-button-primary" onClick={() => openCreateFeature(notice.module.code)}>{t("为此模块添加功能")}</button>}
+          {canWrite && 'feature' in notice && notice.feature.project_code === projectCode && notice.feature.status !== 'archived' && <>
+            <a className="ui-button ui-button-primary" href={featureRequirementsPath(projectCode, notice.feature.code)}>{t("为此功能录入需求")}</a>
+            <a className="ui-next-action" href={taskBoardPath(projectCode, 'all', { create: 'task' })}>{t("另建临时任务")}</a>
+          </>}
+        </NoticeBar>}
 
-        <section className="mb-4 grid gap-px overflow-hidden rounded-2xl border border-slate-200 bg-slate-200 shadow-sm sm:grid-cols-3">
-          <SummaryCell label={t("模块")} value={t("{p0} 个", { p0: modules.length })} />
-          <SummaryCell label="Feature" value={t("{p0} 条", { p0: features.length })} />
-          <SummaryCell label={t("未归属 Feature")} value={t("{p0} 条", { p0: features.filter((feature) => !feature.module_code && !feature.module_name).length })} tone="text-amber-700" />
+        <section className="mb-4 grid grid-cols-3 gap-px overflow-hidden rounded-2xl border border-slate-200 bg-slate-200 shadow-sm">
+          <SummaryCell label={t("模块总数")} value={modules.length} />
+          <SummaryCell label={t("功能总数")} value={features.length} />
+          <SummaryCell label={t("未归属功能")} value={features.filter(feature => !feature.module_code && !feature.module_name).length} tone="text-amber-700" />
         </section>
 
         <section className="grid gap-5 xl:grid-cols-[320px_minmax(0,1fr)]">
           <aside className="space-y-4">
             <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               <div className="border-b border-slate-200 px-4 py-3">
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900">{t("模块列表")}</h2>
-                    <p className="mt-0.5 text-[11px] text-slate-400">{t("点击聚焦对应 Feature")}</p>
+                    <p className="mt-0.5 text-[11px] text-slate-400">{t("选择模块查看所属功能")}</p>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
                     <button type="button" onClick={() => setSelectedModuleCode(null)} aria-pressed={selectedModuleCode === null} className={`ui-context-action ${selectedModuleCode === null ? 'ui-context-action-selected' : ''}`}><StructureModulesIcon />{t("全部")}</button>
@@ -317,7 +348,7 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
                     </div>
                   </article>
                 ))}
-                {modules.length === 0 && <EmptyHint title={t("还没有模块")} description={t("先创建模块，再把 Feature 归入结构树。")} action={(canManage && <button type="button" onClick={openCreateModule} className="ui-button ui-button-primary mt-4">{t("新建模块")}</button>)} />}
+                {modules.length === 0 && <EmptyHint title={t("还没有模块")} description={t(canManage ? "可以先新建功能，稍后再用模块分类。" : "模块由项目负责人或管理员维护。")} />}
               </div>
               {reorderModulesMutation.error && <p role="alert" className="border-t border-red-100 bg-red-50 px-4 py-2 text-xs text-red-700">{t("模块排序保存失败：")}{reorderModulesMutation.error.message}</p>}
             </div>
@@ -326,57 +357,65 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
           <section className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
               <div className="min-w-0">
-                <h2 className="text-sm font-bold text-slate-900">{t("Feature 列表")}</h2>
+                <h2 className="text-sm font-bold text-slate-900">{t("功能列表")}</h2>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <input value={search} onChange={(event) => setSearch(event.target.value)} aria-label={t("搜索 Feature")} placeholder={t("搜索 Feature、模块")} className="h-8 w-64 rounded-lg border border-slate-200 bg-white px-3 !text-[12px] !font-medium !leading-4 text-slate-700 shadow-sm outline-none placeholder:!text-[12px] placeholder:!font-medium placeholder:text-slate-500 placeholder:opacity-100 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100" />
-                {canManage && <button type="button" onClick={() => openCreateFeature(selectedModuleCode)} className="ui-button ui-button-secondary"><StructurePlusIcon />{t("新增 Feature")}</button>}
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                {features.length > 0 && <input value={search} onChange={event => setSearch(event.target.value)} aria-label={t("搜索功能")}
+                  placeholder={t("搜索功能、模块")} className="form-control form-control-compact w-full sm:!w-56" />}
+                {canManage && <button type="button" onClick={() => openCreateFeature(selectedModuleCode)}
+                  className="ui-button ui-button-primary"><StructurePlusIcon />{t("新增功能")}</button>}
               </div>
             </div>
 
             <div className="overflow-x-auto">
-              <table className="min-w-[760px] w-full border-collapse text-left text-sm">
-                <thead className="bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              <table className="block w-full border-collapse text-left text-sm md:table">
+                <thead className="hidden bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500 md:table-header-group">
                   <tr>
                     <th className="w-12 px-3 py-3"><span className="sr-only">{t("排序")}</span></th>
-                    <th className="px-5 py-3">Feature</th>
+                    <th className="px-5 py-3">{t("功能")}</th>
                     <th className="px-4 py-3">{t("模块")}</th>
                     <th className="px-4 py-3">{t("状态")}</th>
                     <th className="px-5 py-3 text-right">{t("操作")}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="block divide-y divide-slate-100 md:table-row-group">
                   {filteredFeatures.map((feature) => {
-                    const moduleLabel = feature.module_name ?? (moduleName(feature.module_code) || feature.module_code || t("未归属模块"));
+                    const moduleLabel = moduleMap.get(featureModuleKey(feature))?.name ?? feature.module_name ?? (moduleName(feature.module_code) || feature.module_code || t("未归属模块"));
                     return (
                       <tr
                         key={feature.code}
                         onDragEnter={() => setFeatureDropTargetCode(feature.code)}
                         onDragOver={(event) => { if (featureSortingEnabled) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; } }}
                         onDrop={(event) => dropFeature(event, feature.code)}
-                        className={`group/feature align-top transition hover:bg-slate-50/70 ${draggingFeatureCode === feature.code ? 'opacity-45' : ''} ${draggingFeatureCode && featureDropTargetCode === feature.code ? 'bg-cyan-50 ring-2 ring-inset ring-cyan-300' : ''}`}
+                        className={`group/feature grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-4 py-3 align-top transition hover:bg-slate-50/70 md:table-row md:p-0 ${draggingFeatureCode === feature.code ? 'opacity-45' : ''} ${draggingFeatureCode && featureDropTargetCode === feature.code ? 'bg-cyan-50 ring-2 ring-inset ring-cyan-300' : ''}`}
                       >
-                        <td className="px-3 py-4 align-middle">
-                          {canManage && <button type="button" draggable={featureSortingEnabled && !reorderFeaturesMutation.isPending} disabled={!featureSortingEnabled || reorderFeaturesMutation.isPending} onDragStart={(event) => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', feature.code); setDraggingFeatureCode(feature.code); }} onDragEnd={() => { setDraggingFeatureCode(null); setFeatureDropTargetCode(null); }} onKeyDown={(event) => moveFeatureWithKeyboard(event, feature.code)} aria-label={t("调整 Feature 顺序：{p0}", { p0: feature.title })} title={search.trim() ? t("清除搜索后可调整顺序") : featureSortingEnabled ? t("拖动排序；聚焦后按上下方向键移动") : t("当前列表不足两项")} className="mx-auto grid h-7 w-7 cursor-grab place-items-center rounded-md text-slate-300 opacity-50 transition hover:bg-white hover:text-slate-600 hover:shadow-sm focus:cursor-grabbing focus:text-cyan-700 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-cyan-400 group-hover/feature:opacity-100 disabled:cursor-default disabled:opacity-20"><StructureDragHandleIcon /></button>}
+                        <td className="col-start-2 row-start-1 justify-self-end align-middle md:px-3 md:py-4">
+                          {canManage && <button type="button" draggable={featureSortingEnabled && !reorderFeaturesMutation.isPending} disabled={!featureSortingEnabled || reorderFeaturesMutation.isPending} onDragStart={(event) => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', feature.code); setDraggingFeatureCode(feature.code); }} onDragEnd={() => { setDraggingFeatureCode(null); setFeatureDropTargetCode(null); }} onKeyDown={(event) => moveFeatureWithKeyboard(event, feature.code)} aria-label={t("调整功能顺序：{p0}", { p0: feature.title })} title={search.trim() ? t("清除搜索后可调整顺序") : featureSortingEnabled ? t("拖动排序；聚焦后按上下方向键移动") : t("当前列表不足两项")} className="mx-auto grid h-7 w-7 cursor-grab place-items-center rounded-md text-slate-300 opacity-50 transition hover:bg-white hover:text-slate-600 hover:shadow-sm focus:cursor-grabbing focus:text-cyan-700 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-cyan-400 group-hover/feature:opacity-100 disabled:cursor-default disabled:opacity-20"><StructureDragHandleIcon /></button>}
                         </td>
-                        <td className="px-5 py-4">
+                        <td className="col-start-1 row-start-1 min-w-0 break-words md:px-5 md:py-4">
                           <div className="font-semibold text-slate-900">{feature.title}</div>
-                          <code className="mt-1 block text-[11px] text-slate-400">{feature.code}</code>
+                          <code className="mt-1 block break-all text-[11px] text-slate-500">{feature.code}</code>
                           {feature.goal && <p className="mt-2 line-clamp-2 max-w-2xl text-xs leading-5 text-slate-500">{feature.goal}</p>}
                         </td>
-                        <td className="px-4 py-4">
+                        <td className="col-start-1 row-start-2 min-w-0 break-words md:px-4 md:py-4">
                           <div className="min-w-0">
                             <div className="text-sm font-semibold text-slate-700">{moduleLabel}</div>
-                            <code className="mt-1 block text-[11px] text-slate-400">{feature.module_code ?? '—'}</code>
+                            <code className="mt-1 hidden break-all text-[11px] text-slate-500 md:block">{feature.module_code ?? '—'}</code>
                           </div>
                         </td>
-                        <td className="px-4 py-4">
+                        <td className="col-start-2 row-start-2 justify-self-end md:px-4 md:py-4">
                           <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${feature.status === 'delivered' ? 'bg-emerald-100 text-emerald-700' : feature.status === 'archived' ? 'bg-slate-100 text-slate-500' : 'bg-cyan-100 text-cyan-700'}`}>
                             {feature.status === 'archived' ? t("已归档") : FEATURE_STATUS_OPTIONS.find((option) => option.value === feature.status)?.label ?? feature.status}
                           </span>
                         </td>
-                        <td className="px-5 py-4 text-right">
-                          {canManage && <button type="button" onClick={() => openEditFeature(feature)} aria-label={t("编辑 Feature：{p0}", { p0: feature.title })} title={t("编辑 Feature")} className="ui-context-action ml-auto"><StructureEditIcon />{t("编辑")}</button>}
+                        <td className="col-span-2 text-right md:px-5 md:py-4">
+                          <div className="flex flex-wrap items-center justify-start gap-3 md:justify-end">
+                            {canWrite && feature.project_code === projectCode && feature.status !== 'archived' &&
+                              <a className="ui-next-action" href={featureRequirementsPath(projectCode, feature.code)}
+                                aria-label={t("为「{title}」录入需求", { title: feature.title })}>{t("录入需求")}</a>}
+                            {canManage && <button type="button" onClick={() => openEditFeature(feature)} aria-label={t("编辑功能：{p0}", { p0: feature.title })}
+                              title={t("编辑功能")} className="ui-context-action"><StructureEditIcon />{t("编辑")}</button>}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -385,208 +424,193 @@ export function ProjectStructureWorkbench({ projectCode }: { projectCode: string
               </table>
             </div>
 
-            {reorderFeaturesMutation.error && <p role="alert" className="border-t border-red-100 bg-red-50 px-5 py-2 text-xs text-red-700">{t("Feature 排序保存失败：")}{reorderFeaturesMutation.error.message}</p>}
+            {reorderFeaturesMutation.error && <p role="alert" className="border-t border-red-100 bg-red-50 px-5 py-2 text-xs text-red-700">{t("功能排序保存失败：")}{reorderFeaturesMutation.error.message}</p>}
 
             {filteredFeatures.length === 0 && (
               <div className="px-6 py-20 text-center text-sm text-slate-400">
-                {features.length === 0 ? t("当前项目还没有 Feature。") : t("没有匹配的 Feature。")}
+                <p className="font-medium text-slate-700">{features.length === 0 ? t("当前项目还没有功能。") : t("没有匹配的功能。")}</p>
+                {features.length === 0 && <p className="ui-help mt-2">{t(canManage
+                  ? "添加功能后，就能关联需求或创建任务。"
+                  : "功能由项目负责人或管理员创建。")}</p>}
               </div>
             )}
           </section>
         </section>
       </section>
 
-      {canManage && moduleDialog && (
+      {keepManageDraft && moduleDialog && (
         <ModuleDialog
           key={moduleDialog.mode === 'edit' ? moduleDialog.module.code : 'module-create'}
           state={moduleDialog}
-          pending={createModuleMutation.isPending || updateModuleMutation.isPending || updateModuleLifecycleMutation.isPending}
-          error={createModuleMutation.error ?? updateModuleMutation.error ?? updateModuleLifecycleMutation.error}
+          activeFeatureCount={moduleDialog.mode === 'edit' ? moduleFeatureCounts.get(moduleDialog.module.code) ?? 0 : 0}
+          pending={moduleMutation.isPending}
+          error={moduleMutation.error}
           onClose={() => setModuleDialog(null)}
           onLifecycleChange={() => {
-            if (moduleDialog.mode === 'edit') updateModuleLifecycleMutation.mutate({ module: moduleDialog.module, status: moduleDialog.module.status === 'archived' ? 'active' : 'archived' });
+            if (moduleDialog.mode === 'edit') updateModuleMutation.mutate({ moduleCode: moduleDialog.module.code, input: { status: moduleDialog.module.status === 'archived' ? 'active' : 'archived' } });
           }}
-          onSubmit={(input) => {
-            if (moduleDialog.mode === 'create') createModuleMutation.mutate(input as CreateProjectModuleInput);
-            else updateModuleMutation.mutate({ moduleCode: moduleDialog.module.code, input: input as UpdateProjectModuleInput });
-          }}
+          onCreate={createModuleMutation.mutate}
+          onUpdate={updateModuleMutation.mutate}
         />
       )}
 
-      {canManage && featureDialog && (
+      {keepManageDraft && featureDialog && (
         <FeatureDialog
           key={featureDialog.mode === 'edit' ? featureDialog.feature.code : `feature-create-${featureDialog.moduleCode ?? 'all'}`}
           state={featureDialog}
           projectCode={projectCode}
           modules={modules}
-          pending={createFeatureMutation.isPending || updateFeatureMutation.isPending}
-          error={createFeatureMutation.error ?? updateFeatureMutation.error}
+          pending={featureMutation.isPending}
+          error={featureMutation.error}
           onClose={() => setFeatureDialog(null)}
           onLifecycleChange={() => {
             if (featureDialog.mode === 'edit') updateFeatureMutation.mutate({ featureCode: featureDialog.feature.code, input: { status: featureDialog.feature.status === 'archived' ? 'active' : 'archived' } });
           }}
-          onSubmit={(input) => {
-            if (featureDialog.mode === 'create') createFeatureMutation.mutate(input as CreateFeatureInput);
-            else updateFeatureMutation.mutate({ featureCode: featureDialog.feature.code, input: input as UpdateFeatureInput });
-          }}
+          onCreate={createFeatureMutation.mutate}
+          onUpdate={updateFeatureMutation.mutate}
         />
       )}
     </main>
+    </ProjectSyncBoundary>
   );
 }
 
-function ModuleDialog({ state, pending, error, onClose, onSubmit, onLifecycleChange }: {
+function ModuleDialog({ state, activeFeatureCount, pending, error, onClose, onCreate, onUpdate, onLifecycleChange }: {
   state: ModuleDialogState;
+  activeFeatureCount: number;
   pending: boolean;
   error: Error | null;
   onClose: () => void;
-  onSubmit: (input: CreateProjectModuleInput | UpdateProjectModuleInput) => void;
+  onCreate: (input: CreateProjectModuleInput) => void;
+  onUpdate: (update: { moduleCode: string; input: UpdateProjectModuleInput }) => void;
   onLifecycleChange: () => void;
 }) {
   useLocale();
   const initial = state.mode === 'edit' ? state.module : null;
-  const [name, setName] = useState(initial?.name ?? '');
-  const [summary, setSummary] = useState(initial?.summary ?? '');
+  const [base] = useState(() => ({ name: initial?.name.trim() ?? '', summary: initial?.summary?.trim() ?? '' }));
+  const [name, setName] = useState(base.name);
+  const [summary, setSummary] = useState(base.summary);
+  const changes: UpdateProjectModuleInput = {};
+  if (name.trim() !== base.name) changes.name = name.trim();
+  if (summary.trim() !== base.summary) changes.summary = summary.trim();
+  const dirty = Object.keys(changes).length > 0;
+  const submitDisabled = !name.trim() || !dirty;
 
-  useEffect(() => {
-    setName(initial?.name ?? '');
-    setSummary(initial?.summary ?? '');
-  }, [initial?.code]);
-
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    onSubmit({ name: name.trim(), summary: summary.trim() || undefined });
+  function submit() {
+    if (submitDisabled) return;
+    if (initial) onUpdate({ moduleCode: initial.code, input: changes });
+    else onCreate({ name: name.trim(), summary: summary.trim() || undefined });
   }
 
   return (
-    <ModalShell title={state.mode === 'create' ? t("新建模块") : t("编辑模块")} eyebrow="MODULE" description={t("模块在结构树中位于 Feature 之上。名称优先，编码作为辅助。")} pending={pending} onClose={onClose}>
-      <form onSubmit={submit}>
-        <div className="space-y-5 p-6">
-          <Field label={t("模块名称")}><input autoFocus required value={name} onChange={(event) => setName(event.target.value)} className="form-control" /></Field>
-          <Field label={t("模块摘要")}><textarea rows={4} value={summary} onChange={(event) => setSummary(event.target.value)} className="form-control resize-y leading-6" /></Field>
-          {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
+    <WorkspaceFormDialog
+      title={state.mode === 'create' ? t("新建模块") : t("编辑模块")} size="wide"
+      description={t("用模块归类项目功能，方便按业务领域查找。")}
+      dirty={dirty} pending={pending} onClose={onClose} onSubmit={submit}
+      submitLabel={state.mode === 'create' ? t("创建模块") : t("保存模块")} submitDisabled={submitDisabled}
+      leading={state.mode === 'edit' ? (
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={onLifecycleChange}
+            disabled={pending || dirty || (state.module.status !== 'archived' && activeFeatureCount > 0)}
+            className={`ui-button ${state.module.status === 'archived' ? 'ui-button-secondary' : 'ui-button-danger'}`}
+          >
+            {state.module.status === 'archived' ? <StructureRestoreIcon /> : <StructureArchiveIcon />}
+            {state.module.status === 'archived' ? t("恢复模块") : t("归档模块")}
+          </button>
+          {state.module.status !== 'archived' && activeFeatureCount > 0 && <span className="truncate text-xs text-slate-500">{t("仍有 {count} 个未归档功能", { count: activeFeatureCount })}</span>}
         </div>
-        <ModalFooter
-          onClose={onClose}
-          pending={pending}
-          submitLabel={state.mode === 'create' ? t("创建模块") : t("保存模块")}
-          disabled={!name.trim()}
-          leading={state.mode === 'edit' ? (
-            <div className="flex min-w-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={onLifecycleChange}
-                disabled={pending || (state.module.status !== 'archived' && state.activeFeatureCount > 0)}
-                className={`ui-button ${state.module.status === 'archived' ? 'ui-button-secondary' : 'ui-button-danger'}`}
-              >
-                {state.module.status === 'archived' ? <StructureRestoreIcon /> : <StructureArchiveIcon />}
-                {state.module.status === 'archived' ? t("恢复模块") : t("归档模块")}
-              </button>
-              {state.module.status !== 'archived' && state.activeFeatureCount > 0 && <span className="truncate text-xs text-slate-500">{t("仍有 {count} 个未归档 Feature", { count: state.activeFeatureCount })}</span>}
-            </div>
-          ) : undefined}
-        />
-      </form>
-    </ModalShell>
+      ) : undefined}
+    >
+      <div className="space-y-5">
+        <Field label={t("模块名称")}><input autoFocus required value={name} onChange={(event) => setName(event.target.value)} className="form-control" /></Field>
+        <Field label={t("模块摘要")}><textarea rows={4} value={summary} onChange={(event) => setSummary(event.target.value)} className="form-control resize-y leading-6" /></Field>
+        {state.mode === 'edit' && dirty && <p className="ui-help">{t("请先保存或放弃修改，再归档或恢复。")}</p>}
+        {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
+      </div>
+    </WorkspaceFormDialog>
   );
 }
 
-function FeatureDialog({ state, projectCode, modules, pending, error, onClose, onSubmit, onLifecycleChange }: {
+function FeatureDialog({ state, projectCode, modules, pending, error, onClose, onCreate, onUpdate, onLifecycleChange }: {
   state: FeatureDialogState;
   projectCode: string;
   modules: ProjectModule[];
   pending: boolean;
   error: Error | null;
   onClose: () => void;
-  onSubmit: (input: CreateFeatureInput | UpdateFeatureInput) => void;
+  onCreate: (input: CreateFeatureInput) => void;
+  onUpdate: (update: { featureCode: string; input: UpdateFeatureInput }) => void;
   onLifecycleChange: () => void;
 }) {
   useLocale();
   const moduleLookup = useMemo(() => new Map(modules.map((item) => [item.code, item])), [modules]);
   const initial = state.mode === 'edit' ? state.feature : null;
-  const [title, setTitle] = useState(initial?.title ?? '');
-  const [goal, setGoal] = useState(initial?.goal ?? '');
-  const [status, setStatus] = useState(initial?.status ?? 'active');
-  const [moduleCode, setModuleCode] = useState(initial?.module_code ?? (state.mode === 'create' ? state.moduleCode ?? '' : ''));
+  const [base] = useState(() => ({
+    title: initial?.title.trim() ?? '',
+    goal: initial?.goal?.trim() ?? '',
+    status: initial?.status ?? 'active',
+    moduleCode: state.mode === 'edit' ? featureModuleKey(state.feature) : state.moduleCode ?? '',
+  }));
+  const [title, setTitle] = useState(base.title);
+  const [goal, setGoal] = useState(base.goal);
+  const [status, setStatus] = useState(base.status);
+  const [moduleCode, setModuleCode] = useState(base.moduleCode);
+  const selectedModule = moduleLookup.get(moduleCode) ?? null;
+  const changes: UpdateFeatureInput = {};
+  if (title.trim() !== base.title) changes.title = title.trim();
+  if (goal.trim() !== base.goal) changes.goal = goal.trim() || null;
+  if (status !== base.status) changes.status = status;
+  if (moduleCode !== base.moduleCode) changes.module_code = moduleCode || null;
+  const dirty = Object.keys(changes).length > 0;
+  const unavailable = Boolean(moduleCode) && (!initial || moduleCode !== base.moduleCode)
+    && (!selectedModule || selectedModule.status === 'archived');
+  const submitDisabled = !title.trim() || !dirty || unavailable;
 
-  useEffect(() => {
-    setTitle(initial?.title ?? '');
-    setGoal(initial?.goal ?? '');
-    setStatus(initial?.status ?? 'active');
-    setModuleCode(initial?.module_code ?? (state.mode === 'create' ? state.moduleCode ?? '' : ''));
-  }, [initial?.code, state.mode, state.mode === 'create' ? state.moduleCode : null]);
-
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    const module = moduleLookup.get(moduleCode) ?? null;
-    onSubmit({
+  function submit() {
+    if (submitDisabled) return;
+    if (initial) onUpdate({ featureCode: initial.code, input: changes });
+    else onCreate({
       project_code: projectCode,
       title: title.trim(),
       goal: goal.trim() || undefined,
       status,
-      module_code: module?.code ?? null,
-      module_name: module?.name ?? null,
-    } as CreateFeatureInput & UpdateFeatureInput);
+      module_code: selectedModule?.code ?? null,
+      module_name: selectedModule?.name ?? null,
+    });
   }
 
-  const selectedModule = moduleLookup.get(moduleCode) ?? null;
-
   return (
-    <ModalShell title={state.mode === 'create' ? t("新建 Feature") : t("编辑 Feature")} eyebrow="FEATURE" description={t("维护 Feature 的名称、目标、所属模块和状态。")} pending={pending} onClose={onClose}>
-      <form onSubmit={submit}>
-        <div className="space-y-5 p-6">
-          <Field label={t("Feature 名称")}><input autoFocus required value={title} onChange={(event) => setTitle(event.target.value)} className="form-control" /></Field>
-          <Field label={t("目标 / 说明")}><textarea rows={4} value={goal} onChange={(event) => setGoal(event.target.value)} className="form-control resize-y leading-6" /></Field>
-          <Field label={t("所属模块")}><select value={moduleCode} onChange={(event) => setModuleCode(event.target.value)} className="form-control bg-white"><option value="">{t("暂不归属")}</option>{modules.map((module) => <option key={module.code} value={module.code}>{module.name} · {module.code}</option>)}</select></Field>
-          {selectedModule && <p className="rounded-lg bg-cyan-50 px-3 py-2 text-xs text-cyan-800">{t("当前模块：")}<strong>{selectedModule.name}</strong> · {selectedModule.code}</p>}
-          {status !== 'archived' && <Field label={t("交付状态")}><select value={status} onChange={(event) => setStatus(event.target.value)} className="form-control bg-white">{FEATURE_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>}
-          {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
-        </div>
-        <ModalFooter
-          onClose={onClose}
-          pending={pending}
-          submitLabel={state.mode === 'create' ? t("创建 Feature") : t("保存 Feature")}
-          disabled={!title.trim()}
-          leading={state.mode === 'edit' ? (
-            <button type="button" onClick={onLifecycleChange} disabled={pending} className={`ui-button ${state.feature.status === 'archived' ? 'ui-button-secondary' : 'ui-button-danger'}`}>
-              {state.feature.status === 'archived' ? <StructureRestoreIcon /> : <StructureArchiveIcon />}
-              {state.feature.status === 'archived' ? t("恢复 Feature") : t("归档 Feature")}
-            </button>
-          ) : undefined}
-        />
-      </form>
-    </ModalShell>
+    <WorkspaceFormDialog
+      title={state.mode === 'create' ? t("新建功能") : t("编辑功能")} size="wide"
+      description={t("功能用于关联需求和任务。模块可以稍后再选。")}
+      dirty={dirty} pending={pending} onClose={onClose} onSubmit={submit}
+      submitLabel={state.mode === 'create' ? t("创建功能") : t("保存功能")} submitDisabled={submitDisabled}
+      leading={state.mode === 'edit' ? (
+        <button type="button" onClick={onLifecycleChange} disabled={pending || dirty} className={`ui-button ${state.feature.status === 'archived' ? 'ui-button-secondary' : 'ui-button-danger'}`}>
+          {state.feature.status === 'archived' ? <StructureRestoreIcon /> : <StructureArchiveIcon />}
+          {state.feature.status === 'archived' ? t("恢复功能") : t("归档功能")}
+        </button>
+      ) : undefined}
+    >
+      <div className="space-y-5">
+        <Field label={t("功能名称")}><input autoFocus required value={title} onChange={(event) => setTitle(event.target.value)} className="form-control" /></Field>
+        <Field label={t("目标 / 说明")}><textarea rows={4} value={goal} onChange={(event) => setGoal(event.target.value)} className="form-control resize-y leading-6" /></Field>
+        <Field label={t("所属模块")}><select value={moduleCode} onChange={(event) => setModuleCode(event.target.value)} className="form-control">
+          <option value="">{t("暂不归属")}</option>
+          {moduleCode && !selectedModule && <option value={moduleCode} disabled>{moduleCode}</option>}
+          {modules.map(module => <option key={module.code} value={module.code} disabled={module.status === 'archived' && module.code !== initial?.module_code}>
+            {module.name} · {module.code}{module.status === 'archived' && ' · ' + t('已归档')}
+          </option>)}
+        </select></Field>
+        {selectedModule && <p className="rounded-lg bg-cyan-50 px-3 py-2 text-xs text-cyan-800">{t("当前模块：")}<strong>{selectedModule.name}</strong> · {selectedModule.code}</p>}
+        {status !== 'archived' && <Field label={t("交付状态")}><select value={status} onChange={(event) => setStatus(event.target.value)} className="form-control">{FEATURE_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>}
+        {state.mode === 'edit' && dirty && <p className="ui-help">{t("请先保存或放弃修改，再归档或恢复。")}</p>}
+        {error && <ErrorMessage prefix={t("保存失败")} error={error} />}
+      </div>
+    </WorkspaceFormDialog>
   );
-}
-
-function ModalShell({ title, eyebrow, description, children, pending, onClose }: { title: string; eyebrow: string; description: string; children: ReactNode; pending: boolean; onClose: () => void }) {
-  useLocale();
-  const titleId = useId();
-  return (
-    <DialogLayer className="grid place-items-center bg-slate-950/55 p-4" onDismiss={onClose} dismissDisabled={pending}>
-      <section role="dialog" aria-modal="true" aria-labelledby={titleId} aria-busy={pending} className="max-h-[94vh] w-full max-w-5xl overflow-y-auto rounded-2xl bg-white shadow-2xl">
-        <header className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-slate-200 bg-white px-6 py-5">
-          <div>
-            <p className="text-xs font-bold tracking-[0.16em] text-cyan-700">{eyebrow}</p>
-            <h2 id={titleId} className="mt-1 text-xl font-bold text-slate-950">{title}</h2>
-            <p className="mt-1 text-xs text-slate-500">{description}</p>
-          </div>
-          <button type="button" disabled={pending} onClick={onClose} aria-label={t("关闭弹窗")} className="ui-button ui-button-secondary">{t("关闭")}</button>
-        </header>
-        {children}
-      </section>
-    </DialogLayer>
-  );
-}
-
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  useLocale();
-  return <label className="block text-sm font-semibold text-slate-700">{label}<div className="mt-1.5">{children}</div></label>;
-}
-
-function ModalFooter({ onClose, pending, submitLabel, disabled, leading }: { onClose: () => void; pending: boolean; submitLabel: string; disabled: boolean; leading?: ReactNode }) {
-  useLocale();
-  return <footer className="sticky bottom-0 flex items-center gap-2 border-t border-slate-200 bg-white px-6 py-4">{leading}<div className="ml-auto flex items-center gap-2"><button type="button" disabled={pending} onClick={onClose} className="ui-button ui-button-secondary">{t("取消")}</button><button disabled={pending || disabled} className="ui-button ui-button-primary">{pending ? t("保存中…") : submitLabel}</button></div></footer>;
 }
 
 function StructurePlusIcon() {
@@ -613,32 +637,20 @@ function StructureRestoreIcon() {
   return <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M5.2 7.2A6 6 0 1 1 4 11" /><path d="M5.2 3.8v3.4H1.8" /></svg>;
 }
 
-function SummaryCell({ label, value, tone = 'text-slate-900' }: { label: string; value: string; tone?: string }) {
-  useLocale();
-  return <div className="bg-white px-5 py-4"><div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">{label}</div><div className={`mt-1 text-lg font-bold ${tone}`}>{value}</div></div>;
+function SummaryCell({ label, value, tone = 'text-slate-900' }: { label: string; value: number; tone?: string }) {
+  const locale = useLocale();
+  return <div className="flex flex-col justify-between bg-white px-3 py-3 sm:px-5 sm:py-4">
+    <div className="text-[11px] font-bold text-slate-500 sm:uppercase sm:tracking-wider">{label}</div>
+    <div className={`mt-1 text-lg font-bold ${tone}`}>{value.toLocaleString(locale)}</div>
+  </div>;
 }
 
-function NoticeBar({ notice, onClose }: { notice: Parameters<typeof t>; onClose: () => void }) {
-  useLocale();
-  return <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700"><span>{t(...notice)}</span><button type="button" onClick={onClose} className="text-xs font-bold">{t("关闭")}</button></div>;
-}
-
-function EmptyHint({ title, description, action }: { title: string; description: string; action?: ReactNode }) {
-  useLocale();
-  return <div className="rounded-xl border border-dashed border-slate-300 px-5 py-8 text-center"><h3 className="text-sm font-bold text-slate-800">{title}</h3><p className="mt-2 text-xs leading-5 text-slate-500">{description}</p>{action}</div>;
-}
-
-function ErrorMessage({ prefix, error }: { prefix: string; error: Error }) {
-  useLocale();
-  return <p role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{prefix}：{error.message}</p>;
-}
-
-function WorkbenchLoading({ label }: { label: string }) {
-  useLocale();
-  return <div className="flex min-h-56 flex-1 items-center justify-center bg-slate-50 text-sm text-slate-500">{label}</div>;
-}
-
-function WorkbenchError({ error }: { error: unknown }) {
-  useLocale();
-  return <div className="m-7 rounded-xl border border-red-200 bg-red-50 p-5 text-sm text-red-700">{t("无法连接 core-api：")}{error instanceof Error ? error.message : String(error)}</div>;
+function NoticeBar({ notice, onClose, children }: { notice: StructureNotice; onClose: () => void; children: ReactNode }) {
+  const message = 'feature' in notice ? t("功能「{p0}」已保存", { p0: notice.feature.title })
+    : 'module' in notice ? t("模块「{p0}」已保存", { p0: notice.module.name }) : t(...notice);
+  return <div role="status" className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+    <span className="min-w-0 basis-full break-words sm:flex-1">{message}</span>
+    {children}
+    <button type="button" onClick={onClose} className="ui-button ui-button-secondary ui-button-compact">{t("关闭")}</button>
+  </div>;
 }

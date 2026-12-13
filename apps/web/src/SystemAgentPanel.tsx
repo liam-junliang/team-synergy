@@ -4,6 +4,8 @@ import { getHandoffDocument, listHandoffLibrary } from './api';
 import { formatDateTime, t } from './i18n';
 import { useLocale } from './useLocale';
 import { useProjectAccess } from './useProjectAccess';
+import { projectWorkspacePath } from './workspaceRouting';
+import { DialogLayer } from './DialogLayer';
 import { MarkdownDocument } from './MarkdownDocument';
 import { applySystemAgentJob, cancelSystemAgentJob, createSystemAgentJob, exactSystemAgentQuote, getSystemAgentJob, getSystemAgentStatus, listSystemAgentJobs, newSystemAgentDraft, readSystemAgentDraft, rejectSystemAgentJob, SYSTEM_AGENT_OPEN_EVENT, systemAgentCanApply, systemAgentDocumentEligible, systemAgentJobActive, systemAgentLineDiff, type SystemAgentDraft, type SystemAgentJob, type SystemAgentTarget } from './systemAgentApi';
 import './systemAgent.css';
@@ -11,6 +13,26 @@ import './systemAgent.css';
 const statusLabels: Record<SystemAgentJob['status'], string> = { queued: '排队中', running: '正在生成草稿', awaiting_review: '等待你确认', applied: '已保存新版本', rejected: '已拒绝草稿', failed: '执行失败', cancelled: '已取消' };
 const storageForDraft = () => { try { return window.sessionStorage; } catch { return undefined; } };
 const freshKey = () => crypto.randomUUID();
+
+export function SystemAgentSetupHelp({ projectCode, configured, canWrite, empty, onRetry }: {
+  projectCode: string;
+  configured?: boolean;
+  canWrite: boolean;
+  empty: boolean;
+  onRetry: () => void;
+}) {
+  const needsDocument = canWrite && empty;
+  if (configured !== false && !needsDocument) return null;
+  return <div className="system-agent-notice" role="status">
+    {configured === false && <>
+      <strong>{t('执行引擎尚未就绪')}</strong>
+      <p>{t('请联系平台管理员检查系统 Agent 配置。你仍可手动编辑有权修改的文档。')}</p>
+      <button type="button" className="system-agent-link" onClick={onRetry}>{t('重新检查')}</button>
+    </>}
+    {needsDocument && <p>{t('尚无可编辑的文档。请先在项目文档中新建一份文档。')}</p>}
+    <a className="system-agent-link" href={projectWorkspacePath(projectCode, 'documents')}>{t('打开项目文档')}</a>
+  </div>;
+}
 
 export function SystemAgentPanel({ projectCode, projectName, userCode }: { projectCode: string; projectName: string; userCode: string }) {
   useLocale();
@@ -21,8 +43,6 @@ export function SystemAgentPanel({ projectCode, projectName, userCode }: { proje
   const [localError, setLocalError] = useState('');
   const [selecting, setSelecting] = useState(false);
   const [compareMode, setCompareMode] = useState<'diff' | 'preview'>('diff');
-  const panelRef = useRef<HTMLElement>(null);
-  const launcherRef = useRef<HTMLButtonElement>(null);
   const selectionSequence = useRef(0);
   const { canWrite } = useProjectAccess(projectCode);
   const client = useQueryClient();
@@ -46,23 +66,6 @@ export function SystemAgentPanel({ projectCode, projectName, userCode }: { proje
     window.addEventListener(SYSTEM_AGENT_OPEN_EVENT, show);
     return () => window.removeEventListener(SYSTEM_AGENT_OPEN_EVENT, show);
   }, [projectCode]);
-  useEffect(() => {
-    if (!open) return;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const launcher = launcherRef.current;
-    panelRef.current?.focus();
-    const keydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.preventDefault(); setOpen(false); }
-      if (event.key !== 'Tab' || !panelRef.current) return;
-      const elements = Array.from(panelRef.current.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], select:not(:disabled), textarea:not(:disabled), input:not(:disabled), [tabindex="0"]')).filter(element => element.getClientRects().length > 0);
-      const first = elements[0]; const last = elements.at(-1);
-      if (!first) { event.preventDefault(); return; }
-      if (event.shiftKey && (document.activeElement === first || document.activeElement === panelRef.current)) { event.preventDefault(); last?.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
-    };
-    document.addEventListener('keydown', keydown);
-    return () => { document.removeEventListener('keydown', keydown); if (previous?.isConnected) previous.focus(); else launcher?.focus(); };
-  }, [open]);
 
   const saveJob = async (saved: SystemAgentJob) => {
     client.setQueryData(['system-agent-job', saved.job_code, userCode], saved);
@@ -96,7 +99,7 @@ export function SystemAgentPanel({ projectCode, projectName, userCode }: { proje
     if (!code) { setSelecting(false); return; }
     setSelecting(true);
     try {
-      const document = await getHandoffDocument(code);
+      const document = await getHandoffDocument(code, 'metadata');
       if (selectionSequence.current !== sequence) return;
       if (document.project_code !== projectCode || !systemAgentDocumentEligible(document)) throw new Error(t('请选择一份可编辑的项目文档。'));
       setDraft(current => ({ ...current, target: { project_code: projectCode, document_code: code, title: document.title, base_revision: document.current_revision } }));
@@ -113,12 +116,12 @@ export function SystemAgentPanel({ projectCode, projectName, userCode }: { proje
   const pendingReview = visibleJobs?.filter(value => value.status === 'awaiting_review').length ?? 0;
 
   return <>
-    <button ref={launcherRef} type="button" className="system-agent-launcher" aria-label={t('打开系统 Agent')} aria-expanded={open} aria-controls="system-agent-panel" onClick={() => setOpen(value => !value)}>
-      <span aria-hidden="true" className="system-agent-spark">✦</span><span>{t('系统 Agent')}</span>{pendingReview > 0 && <span className="system-agent-count">{pendingReview}</span>}
+    <button type="button" className="system-agent-launcher" aria-haspopup="dialog" title={t('文档助手')} aria-label={t('打开系统 Agent 文档助手')} aria-expanded={open} aria-controls="system-agent-panel" onClick={() => setOpen(value => !value)}>
+      <span aria-hidden="true" className="system-agent-spark">✦</span><span className="system-agent-label">{t('文档助手')}</span>{pendingReview > 0 && <span className="system-agent-count">{pendingReview}</span>}
     </button>
-    {open && <div className="system-agent-overlay" onMouseDown={event => { if (event.target === event.currentTarget) setOpen(false); }}>
-      <aside id="system-agent-panel" ref={panelRef} role="dialog" aria-modal="true" aria-labelledby="system-agent-title" tabIndex={-1} className={`system-agent-panel ${wide ? 'system-agent-panel-wide' : ''}`}>
-        <header className="system-agent-header"><div className="system-agent-heading"><span aria-hidden="true" className="system-agent-spark">✦</span><div><h2 id="system-agent-title">{t('系统 Agent')}</h2><p title={projectName}>{projectName} · {t('文档协作 · 第一版')}</p></div></div><div className="system-agent-header-actions"><button type="button" className="system-agent-icon-button" aria-label={t(wide ? '收窄窗口' : '展开窗口')} title={t(wide ? '收窄窗口' : '展开窗口')} onClick={() => setWide(value => !value)}>{wide ? '↙' : '↗'}</button><button type="button" className="system-agent-icon-button" aria-label={t('最小化系统 Agent')} title={t('最小化；任务会继续执行')} onClick={() => setOpen(false)}>−</button></div></header>
+    {open && <DialogLayer className="system-agent-overlay" onDismiss={() => setOpen(false)}>
+      <aside id="system-agent-panel" role="dialog" aria-modal="true" aria-labelledby="system-agent-title" tabIndex={-1} className={`system-agent-panel ${wide ? 'system-agent-panel-wide' : ''}`}>
+        <header className="system-agent-header"><div className="system-agent-heading"><span aria-hidden="true" className="system-agent-spark">✦</span><div><h2 id="system-agent-title">{t('系统 Agent')}</h2><p title={projectName}>{projectName} · {t('文档助手')}</p></div></div><div className="system-agent-header-actions"><button type="button" className="system-agent-icon-button" aria-label={t(wide ? '收窄窗口' : '展开窗口')} title={t(wide ? '收窄窗口' : '展开窗口')} onClick={() => setWide(value => !value)}>{wide ? '↙' : '↗'}</button><button type="button" className="system-agent-icon-button" aria-label={t('最小化系统 Agent')} title={t('收起窗口，任务会继续执行')} onClick={() => setOpen(false)}>−</button></div></header>
         <div className="system-agent-scope">{t('草稿自动生成 · 正式文档由你确认后保存')}</div>
         <div className="system-agent-body">
           <section className="system-agent-history" aria-label={t('我的 Agent 任务')}><div className="system-agent-section-heading"><h3>{t('我的 Agent 任务')}</h3><button type="button" className="system-agent-link" disabled={create.isPending || selecting} onClick={() => void chooseDocument(currentJob?.document_code ?? draft.target?.document_code ?? '', currentJob?.instruction ?? draft.instruction)}>{t('新建任务')}</button></div>
@@ -145,20 +148,21 @@ export function SystemAgentPanel({ projectCode, projectName, userCode }: { proje
             <div><h3>{t('你希望怎样完善这份文档？')}</h3><p className="system-agent-muted">{t('Agent 根据所选文档和你的批注形成修改建议，保留依据与待确认项。')}</p></div>
             {status.isLoading && <p role="status" className="system-agent-notice">{t('正在检查执行引擎…')}</p>}
             {status.error && <p role="alert" className="system-agent-error">{t('无法确认执行引擎状态')} · {status.error.message}<button type="button" className="system-agent-link" onClick={() => void status.refetch()}>{t('重试')}</button></p>}
-            {status.data && !status.data.configured && <div className="system-agent-notice" role="status"><strong>{t('执行引擎尚未就绪')}</strong><p>{status.data.message}</p><button type="button" className="system-agent-link" onClick={() => void status.refetch()}>{t('重新检查')}</button></div>}
+            <SystemAgentSetupHelp projectCode={projectCode} configured={status.isSuccess ? status.data.configured : undefined}
+              canWrite={canWrite} empty={library.isSuccess && !draft.target && eligibleDocuments.length === 0} onRetry={() => void status.refetch()} />
             {!canWrite && <p className="system-agent-notice">{t('你当前没有项目写入权限，可以查看自己的任务记录。')}</p>}
             <label className="system-agent-field">{t('工作文档')}<select value={draft.target?.document_code ?? ''} disabled={create.isPending || selecting || !canWrite} onChange={event => void chooseDocument(event.target.value)}><option value="">{t(selecting ? '正在读取文档…' : '选择一份项目文档')}</option>{draft.target && !eligibleDocuments.some(value => value.document_code === draft.target?.document_code) && <option value={draft.target.document_code}>{draft.target.title}</option>}{eligibleDocuments.map(document => <option key={document.document_code} value={document.document_code}>{document.title} · r{document.current_revision}</option>)}</select></label>
-            {library.error && <p role="alert" className="system-agent-error">{library.error.message}</p>}
-            <p className="system-agent-muted">{t('第一版支持文档库中可直接编辑的项目文档。需求、架构与测试来源文档后续接入。')}</p>
+            {library.error && <p role="alert" className="system-agent-error">{t('无法读取文档列表。')} <button type="button" className="system-agent-link" onClick={() => void library.refetch()}>{t('重试')}</button></p>}
+            <p className="system-agent-muted">{t('选择可编辑的项目文档，写下修改要求。生成后先对照原文，再决定是否保存。')}</p>
             {draft.target && <div className="system-agent-target"><strong>{draft.target.title}</strong><span>r{draft.target.base_revision} · {draft.target.quote ? t('选区批注') : t('整篇文档')}</span>{draft.target.quote && <blockquote>{draft.target.quote}</blockquote>}</div>}
             <label className="system-agent-field">{t('给 Agent 的批注')}<textarea required rows={5} maxLength={8000} value={draft.instruction} disabled={create.isPending} placeholder={t('例如：补充这段流程的失败分支、权限边界和可验证的验收条件；没有依据的内容列为待确认。')} onChange={event => { resetErrors(); setDraft(current => ({ ...current, instruction: event.target.value, request_key: freshKey() })); }} /></label>
             {error && <p role="alert" className="system-agent-error">{error}<br />{t('提交结果不确定时可再次提交相同内容，平台会复用同一任务。')}</p>}
             <div className="system-agent-composer-footer"><span className="system-agent-muted">{t('仅生成草稿，不自动保存正式文档。')}</span><button type="submit" className="ui-button ui-button-primary" disabled={create.isPending || selecting || !draft.target || !draft.instruction.trim() || !status.isSuccess || !status.data?.configured || !canWrite}>{t(create.isPending ? '正在提交…' : '交给 Agent 生成草稿')}</button></div>
           </form>}
         </div>
-        <footer className="system-agent-footer">{t('系统 Agent 的建议需要核验；规则检查不等于人工批准。')}</footer>
+        <footer className="system-agent-footer">{t('保存前请核对事实、引用和权限。')}</footer>
       </aside>
-    </div>}
+    </DialogLayer>}
   </>;
 }
 

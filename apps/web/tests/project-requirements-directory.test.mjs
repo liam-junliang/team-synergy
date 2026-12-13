@@ -1,15 +1,14 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
 });
 after(async () => { await vite?.close(); });
 
@@ -56,7 +55,7 @@ test('固定需求目录直接读取同一需求文档，保留共享渲染与�
   assert.match(html, /需求独有正文 <strong>保留直接阅读<\/strong>/);
   assert.match(html, /aria-controls="document-version-history"/);
   assert.match(html, /href="\/projects\/PROJECT-REQ\/requirements\?tab=documents&amp;document=RD-A"[^>]*>在需求页编辑/);
-  assert.doesNotMatch(html, /通用说明|>编辑文档<|提炼需求项|Revision 2 评审/);
+  assert.doesNotMatch(html, /通用说明|>编辑文档<|提炼需求项|第 2 版评审/);
 });
 
 test('英文文档库按角色翻译固定目录和阅读操作，用户目录与正文保持原样', async () => {
@@ -131,7 +130,13 @@ test('需求投影历史记录保留实际版本映射、标题和摘要，历�
     createElement(MarkdownDocument, { content: historical.content })));
   assert.match(html, /初始需求/);
   assert.match(html, /最初摘要/);
-  assert.match(html, /Revision 1/);
+  assert.match(html, /第 1 版/);
+  const legacy = renderToStaticMarkup(createElement(ProjectDocumentHeader, {
+    document: projectedDocument, historical: { ...historical, title: projectedDocument.title, historical_title_unknown: true },
+    authorName: '作者', historyOpen: true, onToggleHistory() {}, onReturnCurrent() {}, onEdit() {},
+  }));
+  assert.ok(legacy.includes('当前文档名：' + projectedDocument.title));
+  assert.match(legacy, /<h2[^>]*>历史版本<\/h2>/);
   assert.match(html, /历史版本专属内容/);
   assert.doesNotMatch(html, /需求独有正文|在需求页编辑|>编辑文档</);
 });
@@ -143,19 +148,19 @@ test('需求页直接阅读并保留本地编辑、评审及需求提炼入口�
   client.setQueryData(['project', projectCode], { code: projectCode, role: 'owner', status: 'active' });
   for (const key of ['features', 'project-modules', 'requirements']) client.setQueryData([key, projectCode], []);
   client.setQueryData(['requirement-documents', projectCode], [domainDocument]);
-  client.setQueryData(['requirement-document', 'RD-A'], domainDocument);
+  client.setQueryData(['requirement-document', 'RD-A', projectCode], domainDocument);
   client.setQueryData(['requirement-document-reviews', 'RD-A'], []);
   const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ProjectDisplayNamesProvider, { projectCode }, createElement(RequirementsWorkbench, { projectCode, documentCode: 'RD-A', initialTab: 'documents' }))));
   const html = render();
   assert.match(html, /文档统一归集在文档库「需求文档」目录，可在此直接阅读与编辑/);
   assert.match(html, /需求独有正文 <strong>保留直接阅读<\/strong>/);
   assert.match(html, /<button[^>]*>[\s\S]*?编辑文档<\/button>/);
-  assert.match(html, /Revision 2 评审/);
+  assert.match(html, /第 2 版评审/);
   assert.match(html, /提炼需求项/);
   assert.doesNotMatch(html, /href="[^\"]*\/documents(?:\?|"|\/)/);
-  client.setQueryData(['requirement-document', 'RD-A'], { ...domainDocument, can_edit: false });
+  client.setQueryData(['requirement-document', 'RD-A', projectCode], { ...domainDocument, can_edit: false });
   assert.doesNotMatch(render(), /编辑文档<\/button>/);
-  client.setQueryData(['requirement-document', 'RD-A'], { ...domainDocument, can_edit: true });
+  client.setQueryData(['requirement-document', 'RD-A', projectCode], { ...domainDocument, can_edit: true });
   client.setQueryData(['project', projectCode], { code: projectCode, role: 'viewer', status: 'active' });
   const viewer = render();
   assert.doesNotMatch(viewer, />编辑文档<|>提炼需求项<|>发起评审<|>上传 \/ 新建文档</);
@@ -177,7 +182,7 @@ test('需求正文沿用不透明吸顶阅读头部，保留完整标题、操�
   client.setQueryData(['project', projectCode], { code: projectCode, role: 'owner', status: 'active' });
   for (const key of ['features', 'project-modules', 'requirements']) client.setQueryData([key, projectCode], []);
   client.setQueryData(['requirement-documents', projectCode], [document]);
-  client.setQueryData(['requirement-document', 'RD-A'], document);
+  client.setQueryData(['requirement-document', 'RD-A', projectCode], document);
   client.setQueryData(['requirement-document-reviews', 'RD-A'], []);
   try {
     const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ProjectDisplayNamesProvider, { projectCode }, createElement(RequirementsWorkbench, { projectCode, documentCode: 'RD-A', initialTab: 'documents' }))));
@@ -185,7 +190,7 @@ test('需求正文沿用不透明吸顶阅读头部，保留完整标题、操�
     const header = reader.match(/^<article[^>]*>(<header[\s\S]*?<\/header>)/)?.[1];
     assert.ok(header, '正文的第一个内容区是共享阅读头部');
     assert.match(header, /class="sticky top-0 z-10 border-b border-slate-200 bg-white /);
-    for (const value of [document.title, document.summary, document.module_key, document.code, 'Revision 2', '#账户', '复制分享链接', '编辑文档', '提炼需求项']) assert.ok(header.includes(value), `头部保留 ${value}`);
+    for (const value of [document.title, document.summary, document.module_key, document.code, '当前为第 2 版', '#账户', '复制分享链接', '编辑文档', '提炼需求项']) assert.ok(header.includes(value), `头部保留 ${value}`);
     assert.match(header, /role="group" aria-label="文档操作"/);
     assert.match(header, />doc<\/span>/);
     assert.doesNotMatch(header, />DOC<\/span>/);
@@ -195,7 +200,7 @@ test('需求正文沿用不透明吸顶阅读头部，保留完整标题、操�
     assert.match(reader, /sticky top-\[calc\(var\(--document-reader-header-height,0px\)\+1rem\)\]/);
     assert.match(reader, /href="#reading-target"/);
     assert.match(reader, /<h1 id="reading-target"/);
-    assert.match(reader, /Revision 2 评审|修改记录|架构图片/);
+    assert.match(reader, /第 2 版评审|修改记录|架构图片/);
     const source = readFileSync(new URL('../src/RequirementsWorkbench.tsx', import.meta.url), 'utf8');
     assert.match(source, /<article className="min-w-0" onClick=\{handleMarkdownAnchorClick\}>/, '外置目录与 Markdown 共用焦点和历史记录处理');
   } finally { client.clear(); }

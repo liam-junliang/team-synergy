@@ -4,6 +4,7 @@ import { archiveSkill, getProjectSkills, getSkill, getPlatformSkill, listPlatfor
   type ProjectSummary, type TeamSummary, type SkillDetail, type SkillScope, type SkillSummary, type ProjectSkills, type ProjectSkillInstallation } from './api';
 import { t, formatDateTime } from './i18n';
 import { CopyCommand, SkillError } from './SkillShared';
+import { safeCode } from './AgentStarter';
 import { MarkdownDocument } from './MarkdownDocument';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { SkillEditor, SkillInstallEditor, SkillShareEditor } from './SkillDialogs';
@@ -13,6 +14,17 @@ import { pluginWorkspacePath } from './workspaceRouting';
 export type SkillLibraryTab = 'platform' | 'owned' | 'shared' | 'project';
 type Tab = SkillLibraryTab;
 type Entry = Pick<SkillSummary, 'code' | 'name' | 'description' | 'scope_type' | 'scope_code'> & { installation?: ProjectSkillInstallation; skill?: SkillSummary };
+
+export function SkillSyncCommands({ projectCode }: { projectCode: string }) {
+  if (!safeCode(projectCode)) return null;
+  const sync = 'tsp skill sync --project ' + projectCode;
+  return <div className="mt-3 space-y-3">
+    <p className="ui-help">{t('先进入目标工作区根目录，核对当前账号。若在其他目录运行，两步都要指定相同的 --workspace 路径。')}</p>
+    <CopyCommand command={`tsp skill list --project ${projectCode}\n${sync} --check`} copyLabel={t('复制检查命令')} />
+    <p className="ui-help">{t('核对技能列表和本机目录后，再单独执行同步。')} {t('确认 project_code、directory 和增删内容符合预期。目录绑定不符时，请先切换到正确的工作区。')}</p>
+    <CopyCommand command={sync} copyLabel={t('复制同步命令')} />
+  </div>;
+}
 
 export function skillEntryStatus(entry: Entry) {
   if (entry.skill?.archived) return '已归档';
@@ -133,6 +145,10 @@ export function SkillsWorkbench({ project, team, projects = [], teams = [], proj
     </select></label>}
     {tab === 'platform' && !project && !targetOpen && <button type="button" className="ui-button ui-button-secondary mb-4" onClick={() => setTargetOpen(true)}>{t('选择项目以采用')}</button>}
     {projectIssue && <p role="status" className="mb-4 rounded-lg bg-amber-50 p-3 text-xs text-amber-800">{projectIssue}</p>}
+    {tab === 'project' && project?.status === 'active' && safeCode(project.code) && <details className="mb-4 rounded-xl border border-slate-200 bg-white p-4">
+      <summary className="cursor-pointer text-sm font-semibold">{t('本机同步命令')}</summary>
+      <SkillSyncCommands projectCode={project.code} />
+    </details>}
     <p className="mb-4 text-xs leading-6 text-slate-500">{t(tab === 'platform' ? '平台维护的已发布技能可直接阅读和下载，无需项目绑定。项目采用会另行固定版本。' : tab === 'project' ? '仅展示所选项目采用的固定版本；升级和停用需要项目管理权限。' : tab === 'owned' ? '归属范围决定维护权限；采用到其他项目不会改变技能归属。' : '共享授权授予所选团队或项目读取指定版本，不授予来源维护权。')}</p>
     <SkillError error={action.error || disable.error} />
     {tab !== 'platform' && !scopeCode ? <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">{t('选择一个有权限的项目或团队后管理技能。')}</div> : <div className="grid items-start gap-5 xl:grid-cols-[280px_minmax(0,1fr)]">
@@ -141,7 +157,6 @@ export function SkillsWorkbench({ project, team, projects = [], teams = [], proj
         {current && !filtered.includes(current) && <p className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">{t('当前查看历史技能，列表已隐藏停用或归档项。')}</p>}
         {current?.installation && <section className="rounded-xl border border-slate-200 bg-white p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div className="min-w-0"><h3 className="break-words text-sm font-semibold">{t('项目采用')} · {current.installation.alias} · r{current.installation.revision}</h3><p className={`mt-1 text-xs ${current.installation.blocked ? 'text-amber-700' : 'text-slate-500'}`}>{t(current.installation.blocked ? '来源授权已失效或范围不再满足要求，无法下载或用于新执行。' : current.installation.enabled ? '已启用；通过 tsp 同步到本机。' : '已停用；不会包含在下一次同步清单中。')}</p></div>{installed.data?.can_manage && current.installation.enabled && <button type="button" className="ui-button ui-button-secondary" disabled={disable.isPending} onClick={() => { if (current.installation) disable.mutate(current.installation); }}>{t('停用')}</button>}</div></section>}
         {current?.installation?.blocked ? <div className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm leading-6 text-amber-900">{t('此引用保留版本和摘要供追溯，内容不再交付。请联系源管理员恢复授权，或由项目管理员停用。')}</div> : detail.error ? <div className="rounded-xl border border-slate-200 bg-white p-5"><SkillError error={detail.error} /><button type="button" className="ui-button ui-button-secondary mt-3" onClick={() => void detail.refetch()}>{t('重试')}</button></div> : current && detail.isPending ? <p role="status" className="rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-500">{t('正在加载…')}</p> : displayed ? <SkillContentReader key={`${displayed.code}:${displayed.current_revision}:${projectContext ?? ''}`} skill={displayed} initialRevision={current?.installation?.revision} projectSkills={installed.data} installation={currentInstallation} busy={action.isPending} onEdit={() => setEditor('revise')} onInstall={() => setEditor('install')} onAction={(kind, value) => { if (kind === 'share') setEditor('share'); else if (kind === 'publish') action.mutate({ action: kind, code: displayed.code, value }); else setConfirmation({ action: kind, value: typeof value === 'string' ? value : undefined }); }} /> : <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">{t('从列表选择技能，或创建第一个技能包。')}</div>}
-        {tab === 'project' && project && <details className="rounded-xl border border-slate-200 bg-white p-4"><summary className="cursor-pointer text-sm font-semibold">{t('本机同步命令')}</summary><div className="mt-3"><CopyCommand command={`tsp skill sync --project ${project.code} --check\ntsp skill sync --project ${project.code}`} /></div></details>}
       </div>
     </div>}
     {editor === 'create' && canCreate && scopeCode && <SkillEditor scope={scope} scopeCode={scopeCode} onClose={() => setEditor(null)} onSaved={saved} />}

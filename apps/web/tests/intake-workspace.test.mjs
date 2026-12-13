@@ -1,17 +1,16 @@
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite, ui, api, routing, switching, navigation, i18n, errors, quality, coverage, materials;
 const originalFetch = globalThis.fetch;
 const originalWindow = globalThis.window;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   [ui, api, routing, switching, navigation, i18n, errors, quality, coverage, materials] = await Promise.all(['IntakeWorkbench.tsx', 'intakeApi.ts', 'workspaceRouting.ts', 'projectSwitching.ts', 'ProjectWorkspace.tsx', 'i18n.ts', 'apiError.ts', 'IntakeQualityReport.tsx', 'IntakeCoverage.tsx', 'IntakeMaterialSetup.tsx'].map(file => vite.ssrLoadModule(`/src/${file}`)));
 });
 after(async () => vite?.close());
@@ -445,12 +444,19 @@ test('candidate quality report binds rule and candidate revision without treatin
 
 test('line navigation scopes candidate Markdown and focuses its nearest source block', () => {
   const calls = [];
-  const node = line => ({ dataset: { sourceLine: String(line) }, setAttribute: (...args) => calls.push(['attr', line, ...args]), scrollIntoView: options => calls.push(['scroll', line, options]), focus: options => calls.push(['focus', line, options]) });
+  const node = line => ({ dataset: { sourceLine: String(line) }, hasAttribute: () => false, setAttribute: (...args) => calls.push(['attr', line, ...args]), scrollIntoView: options => calls.push(['scroll', line, options]), focus: options => calls.push(['focus', line, options]) });
   const first = node(1), third = node(3), fifth = node(5);
   const markdown = { ...node(0), querySelectorAll: selector => { assert.equal(selector, '[data-source-line]'); return [first, third, fifth]; } };
   const container = { querySelector: selector => { assert.equal(selector, '[data-intake-candidate-content]'); return markdown; } };
   assert.equal(quality.locateIntakeQualityLine(container, 4), true);
-  assert.equal(calls[1][0], 'scroll'); assert.equal(calls[1][1], 3); assert.equal(calls[2][1], 3);
+  assert.deepEqual(calls.filter(([kind]) => kind !== 'attr').map(call => call.slice(0, 2)), [['scroll', 3], ['focus', 3]]);
+  calls.length = 0;
+  markdown.querySelectorAll = () => [{ ...third, hasAttribute: key => key === 'tabindex' }, fifth, first];
+  assert.equal(quality.locateIntakeQualityLine(container, 4), true);
+  assert.deepEqual(calls.map(call => call.slice(0, 2)), [['scroll', 3], ['focus', 3]]);
+  calls.length = 0;
+  assert.equal(quality.locateIntakeQualityLine(container), true);
+  assert.deepEqual(calls.at(-1).slice(0, 2), ['focus', 0]);
   assert.equal(quality.locateIntakeQualityLine(null, 4), false);
   assert.equal(quality.locateIntakeQualityLine({ querySelector: () => null }, 4), false);
 });

@@ -46,7 +46,7 @@ test('团队与项目排序：拖到目标位置或键盘上下移动，不修�
 });
 
 test('项目代码仓库：成员可查看和复制 CLI，Owner 可配置并切换归档状态', async () => {
-  const workspaceSource = await readFile(new URL('../src/TeamsWorkspace.tsx', import.meta.url), 'utf8');
+  const workspaceSource = await readFile(new URL('../src/ProjectRepositoriesDialog.tsx', import.meta.url), 'utf8');
   const apiSource = await readFile(new URL('../src/api.ts', import.meta.url), 'utf8');
 
   assert.match(workspaceSource, /项目代码仓库/);

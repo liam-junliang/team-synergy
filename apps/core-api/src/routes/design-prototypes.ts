@@ -88,6 +88,7 @@ export function registerDesignPrototypeRoutes(app: FastifyInstance, db: Db): voi
       const body = request.body ?? {};
       return await uc.revisePrototype({
         prototypeCode: request.params.prototype_code,
+        baseRevision: body.base_revision === undefined || typeof body.base_revision === 'number' ? body.base_revision : NaN,
         title: String(body.title ?? ''),
         summary: String(body.summary ?? ''),
         ...contentOf(body),

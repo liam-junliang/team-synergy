@@ -1,10 +1,9 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 import { codeUnderstandingPath, parseWorkspacePath, isWorkspacePath } from '../src/workspaceRouting.ts';
 import { uaReaderDocument, uaReaderNodeMessage, uaDomainGraph, uaStructuralGraph } from '../src/uaReaderBridge.ts';
 import { projectSwitchPath } from '../src/projectSwitching.ts';
@@ -13,7 +12,7 @@ import { codeReaderStateForScope, codeRepositoryPath, codeRunMatchesRepository, 
 
 let vite, components, api, i18n;
 before(async () => {
-  vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false } });
+  vite = await createSsrServer();
   components = await vite.ssrLoadModule('/src/CodeUnderstandingWorkbench.tsx');
   api = await vite.ssrLoadModule('/src/codeUnderstandingApi.ts');
   i18n = await vite.ssrLoadModule('/src/i18n.ts');

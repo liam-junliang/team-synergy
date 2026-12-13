@@ -42,7 +42,8 @@ export function registerRequirementCollaborationRoutes(app: FastifyInstance, db:
     const body = request.body ?? {};
     return await uc.createTopic({ projectCode: request.params.project_code, principalCode: principalOf(request, body as PrincipalBody), title: String(body.title ?? ''), problemStatement: typeof body.problem_statement === 'string' ? body.problem_statement : undefined, goal: typeof body.goal === 'string' ? body.goal : undefined, ideaCodes: stringsOf(body.idea_codes) });
   });
-  app.get<{ Params: { topic_code: string } }>('/requirement-topics/:topic_code', async (request) => await uc.getTopic(request.params.topic_code, principalOf(request)));
+  app.get<{ Params: { topic_code: string }; Querystring: { project?: string } }>('/requirement-topics/:topic_code', async request =>
+    uc.getTopic(request.params.topic_code, principalOf(request), request.query.project));
   app.patch<{ Params: { topic_code: string }; Body: Record<string, unknown> }>('/requirement-topics/:topic_code', async (request) => {
     const body = request.body ?? {};
     return await uc.updateTopic({ topicCode: request.params.topic_code, principalCode: principalOf(request, body as PrincipalBody), title: typeof body.title === 'string' ? body.title : undefined, problemStatement: typeof body.problem_statement === 'string' ? body.problem_statement : undefined, goal: typeof body.goal === 'string' ? body.goal : undefined, status: typeof body.status === 'string' ? body.status as RequirementTopicStatus : undefined });

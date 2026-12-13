@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { Pool } from 'pg';
 import { eq, getTableColumns, is, sql, Table } from 'drizzle-orm';
+import { bigint, integer, pgTable, text } from 'drizzle-orm/pg-core';
 import { openDb, closeDb, traverseSubgraph, schema } from '../dist/index.js';
 import { assertDisposableTestDatabase, assertOwnedTestDatabase, requireTestContext } from '../../../scripts/test-database-guard.mjs';
 
@@ -325,6 +326,83 @@ test('迁移可重复执行：空库顺序迁移到最新版本后表数量稳�
   }
 });
 
+test('0081 indexes defect references without rewriting missing, repeated or unbounded legacy values', async () => {
+  const previous = await freshDbThrough(80);
+  let original;
+  try {
+    const { project, user } = await seedIdentityBase(previous);
+    const [run] = await previous.insert(schema.testExecutions).values({ project_id: project.id, title: 'Upgrade',
+      environment: 'Test', tested_version: 'v1', commit_sha: '', source: 'ci', notes_markdown: '', assets_json: '[]',
+      executor_principal_id: user.id, created_at: 't0' }).returning();
+    original = (await previous.$client.query(`insert into test_execution_results
+      (execution_id,case_code,case_revision,result,actual_result,notes,report_urls_json,snapshot_json,defect_code)
+      select $1, n::text, 1, 'fail', 'original', '', '[]', '{}', case
+        when n in (1,2) then repeat('A',20)
+        when n=3 then (select string_agg(md5(i::text),'') from generate_series(1,500) i) end
+      from generate_series(1,4) n returning *`, [run.id])).rows;
+  } finally { await closeDb(previous); }
+  await withDb(async db => {
+    assert.deepEqual((await db.$client.query('select * from test_execution_results order by id')).rows, original);
+    const { rows } = await db.$client.query(`select indexdef from pg_indexes where schemaname='public'
+      and tablename='test_execution_results' and indexname='idx_test_execution_results_defect'`);
+    assert.match(rows[0]?.indexdef ?? '', /\(defect_code\) WHERE \(defect_code IS NOT NULL\)/i);
+  });
+});
+
+// Upgrade fixtures must send the shape supported before 0080. The current Drizzle
+// table would send the new title column even when the caller omits its value.
+const preTitleRevisions = pgTable('requirement_document_revisions', {
+  id: bigint('id', { mode: 'bigint' }), code: text('code'), document_id: bigint('document_id', { mode: 'bigint' }),
+  revision: integer('revision'), summary: text('summary'), content: text('content'), keywords: text('keywords'),
+  change_summary: text('change_summary'), created_by: bigint('created_by', { mode: 'bigint' }), created_at: text('created_at'),
+});
+const upgradedRevisionFields = { ...getTableColumns(preTitleRevisions), title: sql`null::text` };
+
+test('0080 adds nullable requirement revision titles without rewriting existing history', async () => {
+  const previous = await freshDbThrough(79);
+  let documentId, original;
+  try {
+    const { user, project } = await seedIdentityBase(previous);
+    const [document] = await previous.insert(schema.requirementDocuments).values({ project_id: project.id, current_revision: 2,
+      module_key: 'CLOCK', title: 'Store time', owner_principal_id: user.id, created_at: 't0', updated_at: 't1' }).returning();
+    documentId = document.id;
+    original = (await previous.$client.query(`insert into requirement_document_revisions
+      (document_id,revision,summary,content,change_summary,created_by,created_at) values
+      ($1,1,'First','Warehouse','Start',$2,'t0'),($1,2,'Second','Store','Switch',$2,'t1') returning *`, [document.id, user.id])).rows;
+  } finally { await closeDb(previous); }
+  await withDb(async db => {
+    const { rows } = await db.$client.query('select * from requirement_document_revisions where document_id=$1 order by revision', [documentId]);
+    assert.deepEqual(rows, original.map(row => ({ ...row, title: null })));
+  });
+});
+
+test('0079 keeps legacy task document pins without inventing a source for secondary requirements', async () => {
+  const previous = await freshDbThrough(78);
+  let taskId, oldRevision;
+  try {
+    const { user, project, feature, requirement, task } = await seedTaskBase(previous);
+    taskId = task.id;
+    const [document] = await previous.insert(schema.requirementDocuments).values({ project_id: project.id,
+      module_key: 'LOGIN', title: 'Login', owner_principal_id: user.id, created_at: 't0', updated_at: 't0' }).returning();
+    const [revision] = await previous.insert(preTitleRevisions).values({ document_id: document.id, revision: 1,
+      summary: 'R1', content: 'Login v1', change_summary: 'First', created_by: user.id, created_at: 't0' }).returning();
+    oldRevision = String(revision.id);
+    const [second] = await previous.insert(schema.requirements).values({ feature_id: feature.id, title: 'Codes',
+      document_id: document.id, state: 'confirmed', owner_principal_id: user.id }).returning();
+    await previous.$client.query('update requirements set document_id=$1 where id=$2', [document.id, requirement.id]);
+    await previous.$client.query('update tasks set source_document_revision_id=$1 where id=$2', [revision.id, task.id]);
+    await previous.$client.query('insert into task_requirements(task_id, requirement_id, sort_order) values ($1,$2,0),($1,$3,1)',
+      [task.id, requirement.id, second.id]);
+  } finally { await closeDb(previous); }
+  await withDb(async db => {
+    const { rows } = await db.$client.query(`select t.source_document_revision_id as legacy, l.source_document_revision_id as pin
+      from tasks t join task_requirements l on t.id=l.task_id where t.id=$1 order by l.sort_order`, [taskId]);
+    assert.deepEqual(rows, [{ legacy: oldRevision, pin: null }, { legacy: oldRevision, pin: null }]);
+    await assert.rejects(db.$client.query('update task_requirements set source_document_revision_id=-1 where task_id=$1', [taskId]),
+      { code: '23503', constraint: 'fk_task_requirements_source_document_revision' });
+  });
+});
+
 test('0078 upgrades legacy grants in place and enforces agent ownership for credentials and sessions', async () => {
   const previous = await freshDbThrough(77);
   let ownerId, grantCode;
@@ -577,8 +655,8 @@ test('0032 升级到 0033：架构关联目录与类型升级保留所有正文�
       change_summary: `修订${revision}`, created_by: user.id, created_at: `a${revision}`,
     }))).returning();
     const [requirement] = await previous.insert(schema.requirementDocuments).values({ project_id: project.id, module_key: '模块', title: '需求', owner_principal_id: user.id, created_at: 'r0', updated_at: 'r0' }).returning();
-    const requirementRevisions = await previous.insert(schema.requirementDocumentRevisions).values({ document_id: requirement.id, revision: 1,
-      summary: '摘要', content: '# 需求正文', change_summary: '初始', created_by: user.id, created_at: 'r0' }).returning();
+    const requirementRevisions = await previous.insert(preTitleRevisions).values({ document_id: requirement.id, revision: 1,
+      summary: '摘要', content: '# 需求正文', change_summary: '初始', created_by: user.id, created_at: 'r0' }).returning(upgradedRevisionFields);
     seeded = { project, user, emptyProject, standards, child, ordinary, document, docRevisions, architecture, architectureRevisions, requirement, requirementRevisions };
   } finally { await closeDb(previous); }
   let rootCode;
@@ -634,14 +712,14 @@ test('0030 升级到 0031：需求系统目录保留原需求正文、历史、�
     const [child] = await previous.insert(schema.projectDocumentFolders).values({ project_id: project.id, parent_id: legacyFolder.id, name: '保留子目录', created_by: user.id, created_at: 'f0', updated_at: 'f0' }).returning();
     const [ordinary] = await previous.insert(schema.projectDocuments).values({ project_id: project.id, folder_id: legacyFolder.id, title: '原目录普通文档', content: '保持原样', created_by: user.id, updated_by: user.id, created_at: 'd0', updated_at: 'd0' }).returning();
     const [document] = await previous.insert(schema.requirementDocuments).values({ project_id: project.id, module_key: '模块A', title: '版本化需求', current_revision: 2, owner_principal_id: user.id, created_at: 'd0', updated_at: 'd1' }).returning();
-    const revisions = await previous.insert(schema.requirementDocumentRevisions).values([1, 2].map(revision => ({ document_id: document.id, revision,
+    const revisions = await previous.insert(preTitleRevisions).values([1, 2].map(revision => ({ document_id: document.id, revision,
       summary: `摘要${revision}`, content: `# 版本${revision}\n\n正文无需复制`, keywords: '["关键字"]', change_summary: `变更${revision}`, created_by: user.id, created_at: `r${revision}` }))).returning();
     const [review] = await previous.insert(schema.requirementDocumentReviews).values({ document_revision_id: revisions[0].id, requested_by: user.id, opened_at: 'review0' }).returning();
     const [archived] = await previous.insert(schema.requirementDocuments).values({ project_id: project.id, module_key: '归档', title: '已归档需求', state: 'archived', owner_principal_id: user.id, created_at: 'a0', updated_at: 'a0' }).returning();
-    await previous.insert(schema.requirementDocumentRevisions).values({ document_id: archived.id, revision: 1, summary: '归档摘要', content: '归档正文', change_summary: '创建', created_by: user.id, created_at: 'a0' });
+    await previous.insert(preTitleRevisions).values({ document_id: archived.id, revision: 1, summary: '归档摘要', content: '归档正文', change_summary: '创建', created_by: user.id, created_at: 'a0' });
     seeded = { project, emptyProject, user, legacyFolder, child, ordinary, document, review,
       documents: await previous.select().from(schema.requirementDocuments).orderBy(schema.requirementDocuments.id),
-      revisions: await previous.select().from(schema.requirementDocumentRevisions).orderBy(schema.requirementDocumentRevisions.id) };
+      revisions: await previous.select(upgradedRevisionFields).from(preTitleRevisions).orderBy(preTitleRevisions.id) };
   } finally { await closeDb(previous); }
   let folderCode;
   const upgraded = await upgradeDbAfterCoreTimeExpand();

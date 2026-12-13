@@ -37,7 +37,6 @@ export default {
   '上传所有所选宿主的安装包后即可提交或发布。': 'Upload an installer for every selected host before submitting or publishing.',
   '替换草稿安装包': 'Replace draft installer',
   '上传安装包': 'Upload installer',
-  '正在上传…': 'Uploading…',
   '下载安装包': 'Download installer',
   '打开安装链接': 'Open installation link',
   '选择 {host} 安装包（{extension}）': 'Choose a {host} installer ({extension})',

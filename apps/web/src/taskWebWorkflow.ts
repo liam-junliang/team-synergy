@@ -1,11 +1,18 @@
 import { fetchEnvelope } from './api';
-import type { TaskWebWorkflowCommand as ApiTaskWorkflowCommand } from '../../../packages/contracts/src/task-web-workflow';
+import { TASK_BOARD_REFRESH_INTERVAL_MS } from './queryPolicy';
+import type { DeliveryResponsibility, TaskWebWorkflowCommand as ApiTaskWorkflowCommand } from '../../../packages/contracts/src/task-web-workflow';
 
 export type TaskWebWorkflowCommand = Exclude<ApiTaskWorkflowCommand, { action: 'cancel_execution' }>;
 
 export type TaskExecutionHealth = 'active' | 'expired' | 'unknown' | 'none';
 export type TaskReviewStatus = 'waiting' | 'in_progress' | 'needs_evidence' | 'passed' | 'returned' | null;
 export type TaskReviewResult = Extract<TaskWebWorkflowCommand, { action: 'finish_review' }>['result'];
+
+export const EVIDENCE_RESULT_LABEL: Record<string, string> = {
+  pass: '通过',
+  fail: '失败',
+  inconclusive: '待定',
+};
 
 export interface TaskWebWorkflow {
   execution: {
@@ -28,24 +35,33 @@ export interface TaskWebWorkflow {
     can_assign_review: boolean;
     can_start_review: boolean;
     can_finish_review: boolean;
+    can_return_review?: boolean;
     review_status: TaskReviewStatus;
     reviewer_code: string | null;
+    assignee_unavailable?: boolean;
+    reviewer_unavailable?: boolean;
     submission_code: string | null;
     submission_uri?: string | null;
     submission_content_hash?: string | null;
     submission_author_code?: string | null;
     submission_registrar_code?: string | null;
     review_reason?: string | null;
+    review_evidence_code?: string | null;
+    review_report_uri?: string | null;
+    review_acceptance_refs?: string[];
     review_requires_confirmation?: boolean;
     reason?: string;
   };
 }
 
 export interface TaskWebWorkflowSummary {
+  my_responsibility: DeliveryResponsibility | null;
   task_code: string;
   execution_health: TaskExecutionHealth;
   last_heartbeat_at: string | null;
   reviewer_code: string | null;
+  assignee_unavailable?: boolean;
+  reviewer_unavailable?: boolean;
   review_status: TaskReviewStatus;
   submitted_at?: string | null;
   review_updated_at?: string | null;
@@ -57,6 +73,19 @@ function taskWorkflowPath(taskCode: string) {
 
 export function getTaskWebWorkflow(taskCode: string) {
   return fetchEnvelope<TaskWebWorkflow>(taskWorkflowPath(taskCode));
+}
+
+export function taskWorkflowQuery(taskCode: string) {
+  return {
+    queryKey: ['task-web-workflow', taskCode],
+    queryFn: () => getTaskWebWorkflow(taskCode),
+    refetchInterval: TASK_BOARD_REFRESH_INTERVAL_MS,
+    retry: false,
+  };
+}
+
+export function matchesTaskSnapshot(view: TaskWebWorkflow, snapshot: number) {
+  return view.execution.base_snapshot === snapshot && view.delivery.base_snapshot === snapshot;
 }
 
 export function getProjectTaskWorkflow(projectCode: string) {

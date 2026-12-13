@@ -1,19 +1,14 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import { createElement } from 'react';
+import { createElement, useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createServer } from 'vite';
+import { createSsrServer } from './ssr-server.mjs';
 
 let vite;
 
 before(async () => {
-  vite = await createServer({
-    root: fileURLToPath(new URL('..', import.meta.url)),
-    appType: 'custom',
-    server: { middlewareMode: true },
-  });
+  vite = await createSsrServer();
 });
 
 after(async () => {
@@ -294,25 +289,27 @@ test('计划页：首屏收敛为单一开源甘特工作区，待规划项进�
     ),
   ));
 
-  assert.match(html, /协作平台 · 计划/);
+  assert.match(html, /<h1 class="ui-page-title">协作平台 · 计划/);
+  assert.match(html, /ui-page-description/);
+  assert.doesNotMatch(html, /PROJECT ROADMAP|>Feature<|或 Feature/);
   assert.match(html, /交付路线图/);
   assert.match(html, /aria-label="项目路线图"/);
   assert.match(html, /data-scale="week"/);
   assert.match(html, /计划结构/);
   assert.match(html, /时间尺度/);
   assert.match(html, /待规划/);
-  assert.match(html, /双击阶段、里程碑或 Feature 行可编辑/);
-  assert.match(html, />Feature</);
+  assert.match(html, /双击阶段、里程碑或功能行可编辑/);
+  assert.match(html, />功能</);
   assert.doesNotMatch(html, /里程碑窗口内独立排期/);
   assert.match(html, /下一阶段/, '默认应展示全部阶段而不是自动聚焦第一阶段');
   assert.doesNotMatch(html, /已选择阶段|已选择里程碑|已选择Feature/, '选择提示栏不应继续占用甘特图上方空间');
-  assert.doesNotMatch(html, /阶段聚焦|排期范围|待规划 Feature<\/h2>/, '主页面不再堆叠阶段卡片和待规划大区');
+  assert.doesNotMatch(html, /阶段聚焦|排期范围|待规划功能<\/h2>/, '主页面不再堆叠阶段卡片和待规划大区');
   assert.doesNotMatch(html, /项目计划/);
   for (const role of ['member', 'viewer', 'admin']) {
     client.setQueryData(['project', projectCode], { code: projectCode, role, status: 'active' });
     const rendered = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ProjectDisplayNamesProvider, { projectCode }, createElement(ProjectPlanWorkbench, { projectCode }))));
     if (role === 'admin') assert.match(rendered, /新建阶段/);
-    else assert.doesNotMatch(rendered, /新建阶段|新建里程碑|双击阶段、里程碑或 Feature 行可编辑/);
+    else assert.doesNotMatch(rendered, /新建阶段|新建里程碑|双击阶段、里程碑或功能行可编辑/);
     assert.match(rendered, /交付路线图/);
   }
   client.clear();
@@ -441,4 +438,385 @@ test('任务详情：资料引用明确标注项目文档', async () => {
 
   assert.match(html, /项目文档/);
   assert.doesNotMatch(html, /交接文档/);
+});
+
+test('待规划列表打开功能排期，保留功能编码和里程碑日期窗口', async () => {
+  const { ProjectPlanWorkbench } = await vite.ssrLoadModule('/src/ProjectPlanWorkbench.tsx');
+  const projectCode = 'PROJECT-P';
+  const client = new QueryClient();
+  const milestone = { code: 'M-93', project_code: projectCode, name: 'Pilot', status: 'active', start_at: '2026-10-01', target_at: '2026-10-31' };
+  const feature = { code: 'F-913', title: 'Pilot billing', project_code: projectCode, status: 'active', milestone_code: milestone.code };
+  client.setQueryData(['project', projectCode], { code: projectCode, role: 'admin', status: 'active' });
+  client.setQueryData(['project-phases', projectCode], []);
+  client.setQueryData(['project-milestones', projectCode], [milestone]);
+  client.setQueryData(['features', projectCode], [feature]);
+  function elements(node) {
+    if (Array.isArray(node)) return node.flatMap(elements);
+    return node?.props ? [node, ...elements(node.props.children)] : [];
+  }
+  let scheduleEditor;
+  function open(assign) {
+    let step = 0;
+    function OpenPlanner() {
+      const tree = ProjectPlanWorkbench({ projectCode });
+      const nodes = elements(tree);
+      if (step === 0) {
+        step++;
+        nodes.find(node => node.type === 'button' && Array.isArray(node.props.children) && node.props.children.some(text => typeof text === 'string' && /待规划|Unplanned|Unscheduled/.test(text))).props.onClick();
+      } else if (assign && step === 1) {
+        step++;
+        const drawer = nodes.find(node => node.props.onAssign);
+        drawer.props.onAssign(drawer.props.features[0]);
+      } else if (assign) {
+        scheduleEditor = nodes.find(node => node.props.onSubmit && node.props.feature?.code === feature.code);
+      }
+      return tree;
+    }
+    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(OpenPlanner))).split('role="dialog"').at(-1);
+  }
+  try {
+    const backlog = open(false);
+    assert.match(backlog, /待规划功能/);
+    assert.doesNotMatch(backlog, /PLAN INBOX|Feature/);
+    assert.match(backlog, /Pilot billing/);
+    const schedule = open(true);
+    assert.match(schedule, /Pilot billing/);
+    assert.match(schedule, /F-913/);
+    assert.match(schedule, /<option value="M-93" selected="">Pilot · M-93/);
+    assert.equal(schedule.match(/min="2026-10-01" max="2026-10-31"/g)?.length, 2);
+    assert.match(schedule, /保存排期/);
+    assert.match(schedule, /<form id="[^"]+"/);
+    assert.doesNotMatch(schedule, /Feature/);
+
+    const states = [];
+    let submitted;
+    function SetDates() {
+      const dialog = scheduleEditor.type({ ...scheduleEditor.props, onSubmit: input => { submitted = input; } });
+      const [start, end] = elements(dialog).filter(node => node.type === 'input' && node.props.type === 'date');
+      states.push([dialog.props.dirty, dialog.props.submitDisabled]);
+      if (states.length === 1) start.props.onChange({ target: { value: '2026-10-10' } });
+      if (states.length === 2) end.props.onChange({ target: { value: '2026-10-15' } });
+      if (states.length === 3) dialog.props.onSubmit();
+      return null;
+    }
+    renderToStaticMarkup(createElement(SetDates));
+    assert.deepEqual(states, [[false, false], [true, true], [true, false]], '预选里程碑不算修改，单侧日期禁止保存');
+    assert.deepEqual(submitted, {
+      milestone_code: 'M-93', milestone_name: 'Pilot', start_date: '2026-10-10', end_date: '2026-10-15',
+    });
+
+    const { setLocale } = await vite.ssrLoadModule('/src/i18n.ts');
+    try {
+      await setLocale('en-US', false);
+      assert.doesNotMatch(open(false), /[\u4e00-\u9fff]/);
+      assert.doesNotMatch(open(true), /[\u4e00-\u9fff]/);
+    } finally { await setLocale('zh-CN', false); }
+  } finally {
+    client.clear();
+  }
+});
+
+const planNodes = node => Array.isArray(node) ? node.flatMap(planNodes) : node?.props ? [node, ...planNodes(node.props.children)] : [];
+
+async function planFixture({ role = 'owner', phases = [], milestones = [], features = [], steps = [] } = {}) {
+  const { ProjectPlanWorkbench } = await vite.ssrLoadModule('/src/ProjectPlanWorkbench.tsx');
+  const projectCode = 'P';
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  client.setQueryData(['project', projectCode], { code: projectCode, role, status: 'active' });
+  client.setQueryData(['project-phases', projectCode], phases);
+  client.setQueryData(['project-milestones', projectCode], milestones);
+  client.setQueryData(['features', projectCode], features);
+  let index = 0;
+  function Probe() {
+    const tree = ProjectPlanWorkbench({ projectCode });
+    if (steps[index]) steps[index++](planNodes(tree));
+    return tree;
+  }
+  try {
+    const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe)));
+    assert.equal(index, steps.length);
+    return html;
+  } finally { client.clear(); }
+}
+
+const buildable = { code: 'FX', project_code: 'P', title: 'Warehouse', status: 'active' };
+const planningPhase = { code: 'PH', project_code: 'P', name: 'Launch', status: 'active', start_at: null, end_at: null };
+const pilot = { code: 'M', project_code: 'P', phase_code: 'PH', name: 'Trial', status: 'planned', start_at: '2026-12-11', target_at: '2026-12-25' };
+
+test('空计划从阶段开始，按角色显示待排工作，无空筛选、虚构日期或未指定阶段的保存入口', async () => {
+  const { setLocale, t } = await vite.ssrLoadModule('/src/i18n.ts');
+  try {
+    for (const locale of ['zh-CN', 'en-US']) {
+      setLocale(locale, false);
+      for (const role of ['admin', 'owner', 'viewer', 'member']) {
+        const html = await planFixture({ role, features: [buildable, { ...buildable, code: 'Old', title: 'Archived item', status: 'archived' }] });
+        assert.ok(html.includes(t('还没有交付计划')));
+        assert.match(html, /Warehouse/);
+        assert.doesNotMatch(html, /Archived item|data-scale=|<select|<input/);
+        assert.ok(!html.includes(t('没有匹配的计划项')));
+        const manage = role === 'admin' || role === 'owner';
+        assert.ok(!html.includes(t('新建里程碑')));
+        assert.equal(html.split(t('新建阶段')).length, manage ? 2 : 1);
+        if (!manage) assert.match(html, /href="\/projects\/P\/board"/);
+        if (locale === 'en-US') assert.doesNotMatch(html, /[\u4e00-\u9fff]/);
+      }
+    }
+  } finally { setLocale('zh-CN', false); }
+});
+
+test('已有阶段、里程碑或功能均可接着做；筛选未命中后原位恢复', async () => {
+  const phases = [planningPhase];
+  const features = [buildable];
+  const milestones = [pilot];
+  const phaseOnly = await planFixture({ phases, features });
+  assert.match(phaseOnly, /为阶段添加里程碑/);
+  const dateless = await planFixture({ phases, features, milestones: [{ ...pilot, start_at: null, target_at: null }] });
+  assert.match(dateless, /设置里程碑日期/);
+  assert.doesNotMatch(dateless, /使用里程碑日期/);
+  const noFeatures = await planFixture({ phases, milestones });
+  assert.match(noFeatures, /前往功能模块/);
+  const search = nodes => nodes.find(item => item.props['aria-label'] === '搜索计划项').props.onChange({ target: { value: 'Nothing' } });
+  const filtered = await planFixture({ phases, milestones, features, steps: [search] });
+  assert.match(filtered, /没有匹配的计划项/);
+  const restored = await planFixture({ phases, milestones, features, steps: [search,
+    nodes => nodes.find(node => node.type === 'button' && node.props.children === '清除筛选').props.onClick(),
+  ] });
+  assert.doesNotMatch(restored, /没有匹配的计划项/);
+  assert.match(restored, /Launch/);
+});
+
+test('计划的列表视图支持键盘打开编辑，成员只读，窄屏优先列表', async () => {
+  const current = { ...buildable, milestone_code: pilot.code, start_at: pilot.start_at, end_at: pilot.target_at };
+  const data = { phases: [planningPhase], milestones: [pilot], features: [current] };
+  const choose = nodes => nodes.find(node => node.type === 'button' && node.props.children === '列表').props.onClick();
+  const html = await planFixture({ ...data, steps: [choose] });
+  assert.doesNotMatch(html, /data-scale=|双击阶段/);
+  for (const name of ['Launch','Trial','Warehouse']) assert.ok(html.includes(name));
+  assert.match(html, /aria-label="编辑里程碑：Trial"/);
+  assert.match(html, /href="\/projects\/P\/board\?feature=FX"/);
+  assert.match(html, /按里程碑推算/);
+  const filtered = await planFixture({ ...data, milestones: [...data.milestones, { ...pilot, code: 'M2', name: 'Later', target_at: '2026-12-31' }],
+    steps: [choose, nodes => nodes.find(item => item.props['aria-label'] === '搜索计划项').props.onChange({ target: { value: 'Trial' } })],
+  });
+  assert.match(filtered, /12\/11 - 12\/31/, '筛选时父阶段日期仍应按完整里程碑集合推算');
+  const readonly = await planFixture({ ...data, role: 'viewer', steps: [choose] });
+  assert.doesNotMatch(readonly, /编辑里程碑|编辑阶段|安排功能排期|双击/);
+  const original = globalThis.window;
+  try {
+    globalThis.window = { matchMedia: () => ({ matches: true }) };
+    const compact = await planFixture(data);
+    assert.match(compact, /aria-label="编辑阶段：Launch"/);
+    assert.doesNotMatch(compact, /data-scale=|双击阶段/);
+  } finally {
+    if (original) globalThis.window = original;
+    else delete globalThis.window;
+  }
+});
+
+test('待排功能只选中唯一可用的里程碑，可按里程碑日期排期，拒绝越界和反向日期', async () => {
+  const open = nodes => nodes.find(item => item.type === 'button' && Array.isArray(item.props.children) && item.props.children.includes('待规划')).props.onClick();
+  const assign = nodes => nodes.find(item => item.props.onAssign).props.onAssign(buildable);
+  let editor;
+  await planFixture({ features: [buildable], milestones: [pilot], steps: [open, assign,
+    nodes => { editor = nodes.find(item => item.props.feature && item.props.onSubmit); },
+  ] });
+  const states = [];
+  const changes = [];
+  function FillDates() {
+    const form = editor.type({ ...editor.props, onSubmit: input => changes.push(input) });
+    const elements = planNodes(form);
+    const [start, end] = elements.filter(item => item.type === 'input' && item.props.type === 'date');
+    const select = elements.find(item => item.type === 'select');
+    assert.equal(select.props.value, pilot.code);
+    states.push([start.props.value, end.props.value, form.props.submitDisabled]);
+    if (states.length > 1) form.props.onSubmit();
+    if (states.length === 1) elements.find(item => item.props.children === '使用里程碑日期').props.onClick();
+    if (states.length === 2) end.props.onChange({ target: { value: '2027-01-01' } });
+    if (states.length === 3) end.props.onChange({ target: { value: '2026-12-01' } });
+    return null;
+  }
+  renderToStaticMarkup(createElement(FillDates));
+  assert.deepEqual(states, [
+    ['', '', false],
+    [pilot.start_at, pilot.target_at, false],
+    [pilot.start_at, '2027-01-01', true],
+    [pilot.start_at, '2026-12-01', true],
+  ]);
+  assert.deepEqual(changes, [{ milestone_code: pilot.code, milestone_name: pilot.name, start_date: pilot.start_at, end_date: pilot.target_at }]);
+  const multiple = await planFixture({ features: [buildable], milestones: [pilot, { ...pilot, code: 'M2' }], steps: [open, assign] });
+  assert.match(multiple, /<option value="" selected="">选择里程碑/);
+  assert.doesNotMatch(multiple, /取消规划/);
+});
+
+test('新增阶段可直接继续；创建里程碑须选择真实阶段，不能提交空编码', async () => {
+  const create = (text) => (nodes) => nodes.find(node => node.type === 'button' && node.props.children?.includes?.(text)).props.onClick();
+  const first = await planFixture({ steps: [nodes => nodes.find(node => node.props.onPhase).props.onPhase()] });
+  assert.match(first, /创建阶段并继续/);
+  assert.match(first, /接着为这个阶段添加里程碑/);
+  const selected = await planFixture({ phases: [planningPhase], steps: [create('新建里程碑')] });
+  assert.match(selected, /<option value="PH" selected="">Launch/);
+  assert.doesNotMatch(selected, /暂不归属|阶段可选/);
+  assert.doesNotMatch(selected.split('role="dialog"').at(-1), /value="completed"/);
+  let dialog;
+  await planFixture({ phases: [planningPhase, { ...planningPhase, code: 'P2', name: 'Next' }], steps: [
+    create('新建里程碑'), nodes => { dialog = nodes.find(node => node.props.phases && node.props.onSubmit); },
+  ] });
+  const saved = [];
+  const cases = [];
+  function Fill() {
+    const form = dialog.type({ ...dialog.props, onSubmit: input => saved.push(input) });
+    const elements = planNodes(form);
+    const phase = elements.find(node => node.type === 'select' && node.props.required);
+    assert.ok(phase);
+    const name = elements.find(node => node.type === 'input' && node.props.required);
+    cases.push([phase.props.value, form.props.submitDisabled]);
+    if (cases.length === 1) name.props.onChange({ target: { value: 'Trial' } });
+    if (cases.length > 1) form.props.onSubmit();
+    if (cases.length === 2) phase.props.onChange({ target: { value: 'P2' } });
+    return null;
+  }
+  renderToStaticMarkup(createElement(Fill));
+  assert.deepEqual(cases, [['', true], ['', true], ['P2', false]]);
+  assert.deepEqual(saved.map(row => [row.phase_code, row.phase_name]), [['P2', 'Next']]);
+});
+
+async function submitPlanEdit(id, edits) {
+  const phases = [
+    { ...planningPhase, order: 8, summary: 'Launch summary', start_at: '2026-12-01', end_at: '2026-12-31' },
+    { ...planningPhase, code: 'P2', name: 'Next' },
+  ];
+  const milestones = [{ ...pilot, phase_name: 'Previous label', order: 3, summary: null }];
+  let dialog;
+  await planFixture({ phases, milestones, steps: [
+    nodes => nodes.find(node => node.props.children === '列表').props.onClick(),
+    nodes => nodes.find(node => node.props.onEdit).props.onEdit(id),
+    nodes => { dialog = nodes.find(node => node.props.state?.mode === 'edit'); },
+  ] });
+  const calls = [];
+  const disabled = [];
+  let step = 0;
+  function Edit() {
+    const form = dialog.type(dialog.props);
+    disabled.push(form.props.submitDisabled);
+    const change = edits[step++];
+    if (change) {
+      for (const [label, value] of Object.entries(change)) {
+        const field = planNodes(form).find(node => node.props.label === label);
+        field.props.children.props.onChange({ target: { value } });
+      }
+    } else if (!form.props.submitDisabled) {
+      form.props.onSubmit();
+    }
+    return null;
+  }
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, String(url), JSON.parse(init.body)]);
+    return { ok: true, status: 200, json: async () => ({ ok: true, data: { code: id, name: 'Saved' } }) };
+  };
+  try {
+    renderToStaticMarkup(createElement(Edit));
+    await new Promise(resolve => setImmediate(resolve));
+    return { calls, disabled };
+  } finally { globalThis.fetch = originalFetch; }
+}
+
+test('编辑阶段只提交用户改过的字段，显式清空摘要和日期并将排序重置为 0', async () => {
+  const rename = await submitPlanEdit('phase:PH', [{ 阶段名称: '  Release  ' }]);
+  assert.deepEqual(rename.calls, [['PATCH', '/api/phases/PH', { name: 'Release' }]]);
+  assert.deepEqual(rename.disabled, [true, false]);
+  const clear = await submitPlanEdit('phase:PH', [{ 阶段摘要: '  ', 排序: '0', 开始日期: '', 结束日期: '' }]);
+  assert.deepEqual(clear.calls, [['PATCH', '/api/phases/PH', { goal: '', sort_order: 0, start_date: null, end_date: null }]]);
+  const reverted = await submitPlanEdit('phase:PH', [{ 阶段名称: 'Later' }, { 阶段名称: ' Launch ' }]);
+  assert.deepEqual(reverted, { calls: [], disabled: [true, false, true] });
+});
+
+test('编辑里程碑按原始编码判断阶段归属，不回写旧阶段名称、状态、日期或空摘要', async () => {
+  const summary = await submitPlanEdit('milestone:M', [{ 里程碑摘要: '  Pilot  ' }]);
+  assert.deepEqual(summary.calls, [['PATCH', '/api/milestones/M', { goal: 'Pilot' }]]);
+  assert.deepEqual(summary.disabled, [true, false]);
+  const move = await submitPlanEdit('milestone:M', [{ 所属阶段: 'P2', 排序: '', 目标日期: '', 状态: 'at_risk' }]);
+  assert.deepEqual(move.calls, [['PATCH', '/api/milestones/M', { phase_code: 'P2', sort_order: 0, target_date: null, status: 'at_risk' }]]);
+  const reverted = await submitPlanEdit('milestone:M', [{ 所属阶段: 'P2' }, { 所属阶段: 'PH' }]);
+  assert.deepEqual(reverted, { calls: [], disabled: [true, false, true] });
+});
+
+test('计划保存失败、后台刷新再重试时，基准仍是打开表单时的内容', async () => {
+  let dialog;
+  const undated = { ...pilot, start_at: '', target_at: '' };
+  await planFixture({ phases: [planningPhase], milestones: [undated], steps: [
+    nodes => nodes.find(node => node.props.children === '列表').props.onClick(),
+    nodes => nodes.find(node => node.props.onEdit).props.onEdit('milestone:M'),
+    nodes => { dialog = nodes.find(node => node.props.state?.mode === 'edit'); },
+  ] });
+  const calls = [];
+  const latest = { ...pilot, status: 'active', target_at: '2026-12-28', order: 6 };
+  function Retry() {
+    const [failed, setFailed] = useState(false);
+    const form = dialog.type({
+      ...dialog.props,
+      ...(failed && { state: { mode: 'edit', milestone: latest }, error: new Error('暂时无法保存') }),
+      onUpdate: change => calls.push(change),
+    });
+    const field = planNodes(form).find(node => node.props.label === '里程碑名称').props.children;
+    if (!failed && field.props.value === pilot.name) {
+      assert.equal(form.props.dirty, false, '旧数据中的空日期不构成修改');
+      field.props.onChange({ target: { value: 'New trial' } });
+    } else {
+      assert.equal(form.props.submitDisabled, false);
+      assert.equal(field.props.value, 'New trial');
+      form.props.onSubmit();
+      if (!failed) setFailed(true);
+    }
+    return form;
+  }
+  const html = renderToStaticMarkup(createElement(Retry));
+  assert.match(html, /暂时无法保存/);
+  const update = { milestoneCode: 'M', input: { name: 'New trial' } };
+  assert.deepEqual(calls, [update, update]);
+});
+
+test('跨年排期在中英文都包含两个年份，同年保留简短日期', async () => {
+  const { formatTimelineSpan } = await vite.ssrLoadModule('/src/projectPlanTimeline.ts');
+  for (const locale of ['zh-CN', 'en-US']) {
+    assert.match(formatTimelineSpan('2026-12-22', '2027-01-03', locale), /2026.*2027/);
+    assert.equal(formatTimelineSpan('2026-12-01', '2026-12-28', locale), '12/1 - 12/28');
+  }
+});
+
+test('从里程碑回执继续排期，只接续本项目未归属或同里程碑的待排功能', async () => {
+  const { milestoneBacklog } = await vite.ssrLoadModule('/src/ProjectPlanWorkbench.tsx');
+  const assigned = { ...buildable, code: 'FY', milestone_code: pilot.code };
+  const other = { ...buildable, code: 'FZ', milestone_code: 'M2' };
+  const features = [buildable, assigned, other, { ...buildable, project_code: 'OTHER' }];
+  assert.deepEqual(milestoneBacklog(pilot, features), [buildable, assigned]);
+  for (const unavailable of [undefined, { ...pilot, status: 'completed' }, { ...pilot, status: 'cancelled' },
+    { ...pilot, target_at: null }, { ...pilot, start_at: null }, { ...pilot, start_at: '2027-01-11' }]) {
+    assert.deepEqual(milestoneBacklog(unavailable, features), []);
+  }
+  let dialog;
+  await planFixture({ features, phases: [planningPhase], milestones: [pilot, { ...pilot, code: 'M2' }], steps: [
+    nodes => nodes.find(item => item.type === 'button' && Array.isArray(item.props.children) && item.props.children.includes('待规划')).props.onClick(),
+    nodes => nodes.find(item => item.props.onAssign).props.onAssign(buildable),
+    nodes => { dialog = nodes.find(item => item.props.feature && item.props.onSubmit); },
+  ] });
+  const render = feature => renderToStaticMarkup(createElement(dialog.type, { ...dialog.props, feature, suggestedMilestone: 'M' }));
+  assert.match(render(buildable), /<option value="M" selected=""/);
+  assert.match(render(other), /<option value="M2" selected=""/);
+});
+
+test('英文计划摘要按类别展示数字，单条记录使用单数', async () => {
+  const { setLocale } = await vite.ssrLoadModule('/src/i18n.ts');
+  try {
+    await setLocale('en-US', false);
+    const html = await planFixture({ phases: [planningPhase], milestones: [pilot], features: [buildable] });
+    assert.match(html, /Phases<strong[^>]*>1<\/strong>/);
+    assert.match(html, /Milestones<strong[^>]*>1<\/strong>/);
+    assert.doesNotMatch(html, /<\/strong>(?:Phases|Milestones)/);
+    const list = await planFixture({ phases: [planningPhase], milestones: [pilot], steps: [
+      nodes => nodes.find(item => item.type === 'button' && item.props.children === 'List').props.onClick(),
+    ] });
+    assert.match(list, />Phase<\/span>/);
+    assert.match(list, />Milestone<\/span>/);
+  } finally { await setLocale('zh-CN', false); }
 });

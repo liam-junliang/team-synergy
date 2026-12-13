@@ -75,3 +75,18 @@ test('筛选弹层和工具栏显式复用控件字号，不再强制覆盖所�
   assert.doesNotMatch(app, /\[&_(?:button|input|legend|h2|h3)\]:!text-/);
   assert.match(app, /className="ui-button ui-button-strong ui-button-block">\{t\("完成"\)\}<\/button>/);
 });
+
+test('工作区复用响应式标题，中文正文不混用装饰性英文标题', async () => {
+  const css = await source('../src/index.css');
+  assert.match(css, /\.ui-page-title\s*\{[^}]*text-xl[^}]*sm:text-2xl/);
+  assert.match(css, /\.ui-page-description\s*\{[^}]*text-sm/);
+  for (const page of ['AccountWorkbench', 'AccountClosurePanel', 'AdminWorkspace', 'AgentFleetWorkbench',
+    'AgentWorkspace', 'App', 'ArchitectureWorkbench', 'DefectsWorkbench', 'DesignWorkbench', 'IntakeWorkbench',
+    'MemoryCenterWorkbench', 'ProjectDocumentsWorkbench', 'ProjectHandoversWorkbench', 'ProjectOverviewWorkbench',
+    'RequirementsWorkbench', 'TeamsWorkspace', 'TestingWorkbench']) {
+    const file = await source('../src/' + page + '.tsx');
+    assert.match(file, /<h1[^>]*ui-page-title/, page);
+    assert.doesNotMatch(file, />(?:SYSTEM ADMINISTRATION|AGENT WORKSPACE|ARCHITECTURE|PRODUCT DESIGN|VISUAL & INTERACTION DESIGN|REQUIREMENTS|REQUIREMENT ITEMS|INITIAL PASSWORD|TESTING)</, page);
+  }
+  assert.doesNotMatch(await source('../src/RequirementDiscoveryWorkbench.tsx'), />DISCOVERY</);
+});
