@@ -5,20 +5,22 @@ import type {
   CollabMessageItem, CollabThreadDetail, CollabThreadSummary, ResolveDelegationGateInput,
 } from '../../../packages/contracts/src/agent-network';
 import { isPublicCode } from '../../../packages/contracts/src/public-code';
+import { ownPortrait } from './agentPortrait';
 import { CollabDirectoryAction } from './CollabAgentDirectory';
 import {
   agentCollabKey, agentFleetKey, createThreadRuling, getCollabThread, listCollabThreads,
-  listRegisteredAgents, resolveDelegationGate, updateRegisteredAgent,
+  listRegisteredAgents, pendingThreadQuery, resolveDelegationGate, updateRegisteredAgent,
 } from './agentNetworkApi';
 import { AgentCollabContext, collabFieldClass, collabQuietButton, type RefreshCollab } from './AgentCollabContext';
 import { agentHarnessLabels, agentInboundPolicyLabels, agentProfileLabels, AgentInboundPolicyOptions } from './AgentRegistrationFields';
 import type { AuthUser, ProjectSummary } from './api';
-import { formatDateTime, t } from './i18n';
+import { formatDate, formatDateTime, t } from './i18n';
 import { CopyCommand, SkillError } from './SkillShared';
 import { useLocale } from './useLocale';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { navigateWorkspace } from './workspaceNavigation';
 import { agentCollabWorkspacePath, agentFleetWorkspacePath, taskWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import './agentCollab.css';
 
 const scopes = [
   { value: 'all', label: '全部记录' },
@@ -93,7 +95,7 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
     gcTime: 0,
     refetchInterval: 30_000,
   });
-  const thread = selectedCode && detail.data && !detail.isError && matchesContext(detail.data, scope, user.code, projectCode, taskCode)
+  const thread = selectedCode && detail.data?.thread_code === selectedCode && !detail.isError && matchesContext(detail.data, scope, user.code, projectCode, taskCode)
     && (scope !== 'pending' || needsDecision(detail.data, user.code)) ? detail.data : undefined;
   const firstThreadPath = firstThread && agentCollabWorkspacePath(route, { scope, taskCode, q, threadCode: firstThread });
 
@@ -134,90 +136,141 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
     return queryClient.invalidateQueries({ queryKey: agentCollabKey(user.code) });
   };
 
-  return <main ref={main} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-slate-50 text-slate-900 [scroll-padding-top:4rem] lg:overflow-hidden">
-    {selectedCode && <a ref={backLink} href={listPath} className="ui-context-action ui-context-action-accent my-2 ml-2 self-start lg:hidden">← {t('返回会话列表')}</a>}
-    {boundaryVisible && <div className={`${selectedCode ? 'hidden lg:flex' : 'flex'} shrink-0 items-center justify-between gap-3 border-b border-cyan-200 bg-cyan-50 px-4 py-2 text-xs leading-5 text-cyan-950 sm:px-5`}>
-      <p>{t('在这里查看、审批或裁决。查看会话不会领取消息，收发请使用已连接的 Agent。')}</p>
-      <button type="button" className="ui-context-action ui-context-action-accent" onClick={() => setBoundaryVisible(false)} aria-label={t('关闭协作提示')}>×</button>
-    </div>}
-    <div className="flex flex-none flex-col lg:min-h-0 lg:flex-1 lg:flex-row">
-      <aside aria-label={t('协作会话')} className={`${selectedCode ? 'hidden lg:flex' : 'flex'} min-w-0 shrink-0 flex-col border-b border-slate-200 bg-white lg:w-64 lg:border-r lg:border-b-0 xl:w-72`}>
-        <div className="shrink-0 space-y-3 border-b border-slate-200 p-4">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h1 className="text-base font-bold">{t('协作记录')}</h1>
-            <span className="max-w-full truncate text-xs text-slate-500">{project?.name ?? (projectCode || t('个人空间'))}</span>
-          </div>
-          {list.isSuccess && canBrowse && <CollabDirectoryAction key={JSON.stringify([user.code, scope, listProject])}
-            userCode={user.code} context={privateDirectory ? {} : route} />}
-          <form key={q ?? ''} role="search" onSubmit={search} className="flex gap-2">
-            <input className={`${collabFieldClass} !mt-0 !py-1.5`} name="q" type="search" defaultValue={q} maxLength={200}
-              placeholder={t('搜索会话标题或内容')} aria-label={t('搜索协作会话')} />
-            <button type="submit" className={`${collabQuietButton} shrink-0 whitespace-nowrap`}>{t('搜索')}</button>
-          </form>
-          <nav aria-label={t('协作范围筛选')} className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
-            {scopes.map(option => {
-              const label = t(option.label);
-              const className = 'rounded-md px-2 py-1.5 text-center text-xs font-semibold';
-              if (option.value === 'public' && !projectCode) return <span key={option.value} className={`${className} text-slate-400`} aria-disabled="true" title={t('请先选择项目')}>{label}</span>;
-              return <a key={option.value} href={agentCollabWorkspacePath(route, { scope: option.value, taskCode: option.value === 'private' ? undefined : taskCode, q })}
-                aria-current={scope === option.value ? 'page' : undefined}
-                className={`${className} ${scope === option.value ? 'bg-white text-cyan-800 shadow-sm' : 'text-slate-600 hover:bg-white/65'}`}>{label}</a>;
-            })}
-          </nav>
-          {taskCode && <div className="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-cyan-50 px-2.5 py-1.5 text-xs text-cyan-900">
-            <span>{t('任务筛选')} <code className="break-all">{taskCode}</code></span>
-            <a href={agentCollabWorkspacePath(route, { scope, q })} className="font-semibold underline-offset-2 hover:underline">{t('清除')}</a>
-          </div>}
-          {resolved?.list === listPath && !threads.some(item => item.thread_code === resolved.code) &&
-            <p role="status" className="text-xs text-emerald-800">{t('已处理。')}
-              <a href={agentCollabWorkspacePath(route, { scope: 'all', threadCode: resolved.code })} className="font-semibold underline underline-offset-2">
-                {t('查看处理记录')}
-              </a>
-            </p>}
+  const filtered = Boolean(q || taskCode);
+  const empty = (list.isSuccess && !threads.length) || (scope === 'public' && !projectCode);
+  const firstContact = empty && !filtered && scope !== 'pending' && canBrowse;
+  const directory = list.isSuccess && canBrowse && <CollabDirectoryAction key={JSON.stringify([user.code, scope, listProject])}
+    userCode={user.code} context={privateDirectory ? {} : route} />;
+  // The app shell polls this owner-scoped count only after project access is established.
+  const pending = useQuery({ ...pendingThreadQuery(user.code, projectCode), enabled: false });
+  const pendingCount = !filtered && canBrowse && (!projectCode || scope !== 'private') && pending.isSuccess
+    ? pending.data.thread_count : 0;
+  const currentSpace = scope === 'private' ? t('个人空间') : project?.name ?? (projectCode || t('个人空间'));
+
+  return <main ref={main} className="collab-workbench" data-selected={!!selectedCode}>
+    <div className="collab-page">
+      {selectedCode && <a ref={backLink} href={listPath} className="collab-back lg:hidden">← {t('返回会话列表')}</a>}
+      <header className="collab-head">
+        <div className="collab-heading">
+          <h1>{t('协作记录')}</h1>
+          <span title={currentSpace}>{currentSpace}</span>
         </div>
-        <div className="min-h-0 px-2.5 py-2 empty:hidden lg:flex-1 lg:overflow-y-auto">
-          {list.isLoading && <p role="status" className="p-2 text-sm text-slate-500">{t('正在读取协作会话…')}</p>}
-          {list.isError && <div className="space-y-2 p-2"><SkillError error={list.error} /><button type="button" className={collabQuietButton} onClick={() => void list.refetch()}>{t('重试')}</button></div>}
-          {threads.length > 0 && <ul className="space-y-1">
+        <div className="collab-header-actions">
+          <form key={q ?? ''} role="search" onSubmit={search} className="collab-search">
+            <button type="submit" aria-label={t('搜索')} title={t('搜索')}><CollabIcon name="search" /></button>
+            <input name="q" type="search" defaultValue={q} maxLength={200}
+              placeholder={t('搜索会话标题或内容')} aria-label={t('搜索协作会话')} />
+            {q && <a href={agentCollabWorkspacePath(route, { scope, taskCode })} aria-label={t('清除搜索')} title={t('清除搜索')}>×</a>}
+          </form>
+          {!firstContact && directory}
+        </div>
+        {boundaryVisible && <div className="collab-hint">
+          <p>{t('在这里查看、审批或裁决。查看会话不会领取消息，收发请使用已连接的 Agent。')}</p>
+          <button type="button" onClick={() => setBoundaryVisible(false)} aria-label={t('关闭协作提示')}>×</button>
+        </div>}
+      </header>
+      <nav className="collab-tabs" aria-label={t('协作范围筛选')}>
+        {scopes.map(option => {
+          const label = t(option.label);
+          if (option.value === 'public' && !projectCode) return <span key={option.value}
+            aria-disabled="true" title={t('请先选择项目')}><CollabIcon name="public" />{label}</span>;
+          return <a key={option.value} href={agentCollabWorkspacePath(route, { scope: option.value, taskCode: option.value === 'private' ? undefined : taskCode, q })}
+            aria-current={scope === option.value ? 'page' : undefined}>
+            <CollabIcon name={option.value} />{label}
+            {option.value === 'pending' && pendingCount > 0 && <b>{pendingCount}</b>}
+          </a>;
+        })}
+      </nav>
+      {taskCode && <div className="collab-task">
+        <span>{t('任务筛选')} <code>{taskCode}</code></span>
+        <a href={agentCollabWorkspacePath(route, { scope, q })}>{t('清除')} ×</a>
+      </div>}
+      {resolved?.list === listPath && !threads.some(item => item.thread_code === resolved.code) &&
+        <p role="status" className="collab-receipt">{t('已处理。')}
+          <a href={agentCollabWorkspacePath(route, { scope: 'all', threadCode: resolved.code })}>
+            {t('查看处理记录')} ↗
+          </a>
+        </p>}
+      <div className="collab-board flex flex-col lg:flex-row">
+        {list.isLoading && <p role="status" className="collab-placeholder">{t('正在读取协作会话…')}</p>}
+        {list.isError && <div className="collab-placeholder"><SkillError error={list.error} /><button type="button" className={collabQuietButton} onClick={() => void list.refetch()}>{t('重试')}</button></div>}
+        {threads.length > 0 && <aside aria-label={t('协作会话')} className="collab-list">
+          <div className="collab-list-heading">
+            <h2>{t('协作会话')} <span>{threads.length}</span></h2>
+            <button type="button" title={t('刷新会话')} aria-label={t('刷新会话')} disabled={list.isFetching}
+              onClick={() => void list.refetch()}><CollabIcon name="refresh" /></button>
+          </div>
+          <ul>
             {threads.map(item => <li key={item.thread_code}>
               <ThreadListItem thread={item} selected={item.thread_code === selectedCode}
                 href={agentCollabWorkspacePath(route, { scope, taskCode, q, threadCode: item.thread_code })} />
             </li>)}
-          </ul>}
-        </div>
-      </aside>
-      {thread ? <Timeline key={JSON.stringify([projectCode, thread.thread_code])} thread={thread} user={user} project={project} refresh={refresh}
-        contextOpen={contextOpen} toggleContext={() => setContextOpen(open => !open)} />
-        : selectedCode ? <section className="grid min-h-64 flex-1 place-items-center p-4 text-center text-sm text-slate-500">
-          {detail.isError ? <div className="max-w-sm space-y-2"><SkillError error={detail.error} /><button type="button" className={collabQuietButton} onClick={() => void detail.refetch()}>{t('重试')}</button></div>
-            : <p role="status">{t(detail.data ? '此会话不在当前协作范围内。' : '正在读取时间线…')}</p>}
-        </section> : !threads.length && !list.isLoading && !list.isError &&
-          <EmptyThreads route={route} scope={scope} projectCode={listProject} filtered={!!(q || taskCode)} />}
+          </ul>
+        </aside>}
+        {thread ? <Timeline key={JSON.stringify([projectCode, thread.thread_code])} thread={thread} user={user} project={project} refresh={refresh}
+          contextOpen={contextOpen} toggleContext={() => setContextOpen(open => !open)} />
+          : selectedCode ? <section className="collab-placeholder">
+            {detail.isError ? <><SkillError error={detail.error} /><button type="button" className={collabQuietButton} onClick={() => void detail.refetch()}>{t('重试')}</button></>
+              : <p role="status">{t(detail.data ? '此会话不在当前协作范围内。' : '正在读取时间线…')}</p>}
+          </section> : empty && <EmptyThreads route={route} scope={scope} projectCode={listProject} filtered={filtered}
+            directory={firstContact && directory} />}
+      </div>
     </div>
   </main>;
 }
 
-function EmptyThreads({ route, scope, filtered, projectCode }: {
-  route: WorkspaceRoute; scope: A2ACollabScope; filtered: boolean; projectCode?: string;
+const iconPaths = {
+  all: 'M4 4h16v12H9l-5 4V4Zm4 5h8m-8 3h5',
+  pending: 'M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0ZM12 7.5V12l3 2',
+  public: 'M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18',
+  private: 'M7 10V8a5 5 0 1 1 10 0v2M6 10h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1ZM12 14v2',
+  search: 'M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM15 15l5 5',
+  refresh: 'M20 10a8 8 0 1 0-1.5 7M20 4v6h-6',
+  down: 'M12 4v14m-6-6 6 6 6-6',
+  detail: 'M4 5h16v14H4zM14 5v14',
+  note: 'M6 4h13v10l-5 5H5V4h1ZM14 19v-5h5M9 8h6m-6 3h3',
+  check: 'M5 12l5 5 9-10',
+};
+
+function CollabIcon({ name }: { name: keyof typeof iconPaths }) {
+  return <svg className="collab-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none"
+    stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d={iconPaths[name]} /></svg>;
+}
+
+function EmptyThreads({ route, scope, filtered, projectCode, directory }: {
+  route: WorkspaceRoute; scope: A2ACollabScope; filtered: boolean; projectCode?: string; directory: React.ReactNode;
 }) {
   const pending = scope === 'pending';
   const needsProject = scope === 'public' && !projectCode;
   const title = needsProject ? '请先选择项目' : filtered ? '没有匹配的协作会话。' : pending ? '没有需要你处理的协作' : '开始第一次协作';
-  return <section className="grid min-h-56 min-w-0 flex-1 place-items-center overflow-y-auto p-4 pb-20 sm:p-6">
-    <div className="w-full max-w-md space-y-3">
-      <h2 role="status" className="text-lg font-bold text-slate-900">{t(title)}</h2>
-      {needsProject || filtered || pending
-        ? <a className="ui-button ui-button-secondary" href={agentCollabWorkspacePath(route, { scope: filtered && !needsProject ? scope : 'all' })}>
-            {t(filtered && !needsProject ? '清除筛选' : '查看全部记录')}
-          </a>
-        : <>
-          <p className="text-sm leading-6 text-slate-600">{t(projectCode
-            ? '在会话列表中查找项目分身。选择对象后，先在宿主中核对双方身份和共享范围。'
-            : '私下咨询只能选择你账号下的另一个分身。')}</p>
-          <p className="ui-help">{t('尚未接入分身？请先创建或绑定。')}{' '}
-            <a className="ui-next-action" href={agentFleetWorkspacePath(projectCode ? route : {})}>{t('我的 Agent')}</a>
-          </p>
-        </>}
+  const reset = needsProject || filtered || pending;
+  const hint = needsProject ? '选择项目后，就能查看成员之间的公开协作。'
+    : filtered ? '换个关键词，或清除筛选以查看当前范围的会话。'
+      : pending ? '新的委派审批和裁决请求会出现在这里。'
+        : projectCode ? '查找项目中已共享的 Agent，在客户端确认身份后发起咨询。'
+          : '让自己的两个 Agent 在客户端发起一次私下咨询，对话仅你可见。';
+  return <section className="collab-empty">
+    <div className="collab-pair" aria-hidden="true">
+      <svg viewBox="0 0 420 228" fill="none">
+        <ellipse cx="211" cy="146" rx="191" ry="62" stroke="#c0d3fa" strokeDasharray="3 5" transform="rotate(-9 211 146)" />
+        <path d="M24 111q9 0 9-10 0 10 9 10-9 0-9 10 0-10-9-10ZM347 51q10 0 10-12 0 12 10 12-10 0-10 12 0-12-10-12Z" fill="#93b0fa" />
+        <circle cx="75" cy="48" r="4" fill="#ffc5a2" /><circle cx="388" cy="150" r="3" fill="#91b1ff" />
+      </svg>
+      <img className="collab-blue" alt="" src="/agent/companion-0.webp" width="172" height="172" draggable={false} />
+      <img className="collab-orange" alt="" src="/agent/companion-1.webp" width="154" height="154" draggable={false} />
+      <div className="collab-bubble">
+        {reset ? <CollabIcon name={needsProject ? 'public' : filtered ? 'search' : 'check'} /> : <i />}
+      </div>
+    </div>
+    <h2 role="status">{t(title)}</h2>
+    <p>{t(hint)}</p>
+    <div className="collab-empty-actions">
+      {reset ? <a className="collab-cta" href={agentCollabWorkspacePath(route, { scope: filtered && !needsProject ? scope : 'all' })}>
+        {t(filtered && !needsProject ? '清除筛选' : '查看全部记录')}
+      </a> : <>
+        {directory}
+        <a className="collab-fleet-link" href={agentFleetWorkspacePath(projectCode ? route : {})}>{t('我的 Agent')} <span aria-hidden="true">↗</span></a>
+      </>}
     </div>
   </section>;
 }
@@ -244,27 +297,26 @@ function needsDecision(thread: CollabThreadDetail, userCode: string) {
 }
 
 function ThreadListItem({ thread, selected, href }: { thread: CollabThreadSummary; selected: boolean; href: string }) {
-  const pending = thread.status === 'awaiting_gate' || thread.status === 'awaiting_ruling';
-  return <a href={href} aria-current={selected ? 'true' : undefined}
-    className={`block rounded-xl border px-3 py-2.5 ${selected ? 'border-cyan-200 bg-cyan-50/70' : 'border-transparent hover:border-slate-200 hover:bg-slate-50'}`}>
-    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
-      <VisibilityBadge visibility={thread.visibility} />
-      <span className={`rounded-full px-2 py-0.5 ${pending ? 'bg-amber-100 text-amber-900' : 'bg-slate-100 text-slate-600'}`}>{t(threadStatus[thread.status])}</span>
+  return <a href={href} aria-current={selected ? 'true' : undefined} className="collab-list-item">
+    <div>
+      <span className="collab-status" data-state={thread.status}>{t(threadStatus[thread.status])}</span>
+      <time dateTime={thread.updated_at} title={formatDateTime(thread.updated_at)}>
+        {formatDateTime(thread.updated_at, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+      </time>
     </div>
-    <h2 className="mt-1.5 line-clamp-2 break-words text-sm font-bold text-slate-900">{thread.title}</h2>
-    {thread.last_message_preview && <p className="mt-1 line-clamp-2 break-words text-xs leading-5 text-slate-600">{thread.last_message_preview}</p>}
-    <div className="mt-1.5 flex flex-wrap justify-between gap-x-2 text-[11px] text-slate-500">
-      {thread.task_code && <code className="break-all">{thread.task_code}</code>}
-      <time dateTime={thread.updated_at}>{formatDateTime(thread.updated_at)}</time>
+    <h3 className="line-clamp-2">{thread.title}</h3>
+    {thread.last_message_preview && <p className="line-clamp-2">{thread.last_message_preview}</p>}
+    <div>
+      <VisibilityBadge visibility={thread.visibility} />
+      {thread.pending_gate_count > 0 ? <b>{t('{count} 项待审批', { count: thread.pending_gate_count })}</b>
+        : thread.message_count > 0 && <span>{t('{count} 条消息', { count: thread.message_count })}</span>}
     </div>
   </a>;
 }
 
-function VisibilityBadge({ visibility, detailed = false }: { visibility: CollabThreadSummary['visibility']; detailed?: boolean }) {
-  const label = detailed ? (visibility === 'private' ? '🔒 个人协同域 · 仅本人可见' : '🌐 项目公开协作')
-    : visibility === 'private' ? '仅本人可见' : '项目公开';
-  return <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${visibility === 'private' ? 'bg-indigo-100 text-indigo-800' : 'bg-cyan-100 text-cyan-900'}`}>
-    {t(label)}
+function VisibilityBadge({ visibility }: { visibility: CollabThreadSummary['visibility'] }) {
+  return <span className="collab-visibility">
+    <CollabIcon name={visibility} />{t(visibility === 'private' ? '仅本人可见' : '项目公开')}
   </span>;
 }
 
@@ -285,7 +337,9 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
   const pendingId = useId();
   const rulingId = `${pendingId}-ruling`;
   const refreshPolicy = () => Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: agentFleetKey(user.code) })]);
-  const senders = new Map(thread.topology.nodes.map(node => [node.agent_code, node.owner_display_name]));
+  const senders = new Map(thread.topology.nodes.map(node => [node.agent_code, node]));
+  const latest = thread.messages.at(-1);
+  const dates = thread.messages.map(message => formatDate(message.created_at, { year: 'numeric', month: 'long', day: 'numeric' }));
   const fleet = useQuery({
     queryKey: [...agentFleetKey(user.code), 'gate-policy'],
     queryFn: ({ signal }) => listRegisteredAgents(undefined, signal),
@@ -313,20 +367,32 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
     onSaved={() => setRulingReceipt(rulingMessage ?? '')} /> : rulingReceipt !== undefined && <RulingReceipt id={rulingId} />;
 
   return <>
-    <section aria-label={t('协作时间线')} className="flex min-w-0 flex-col bg-white lg:min-h-0 lg:flex-1">
-      <header className="shrink-0 border-b border-slate-200 px-4 py-3 sm:px-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 flex-1 basis-56">
-            <VisibilityBadge visibility={thread.visibility} detailed />
-            <h2 className="mt-1 break-words text-lg font-bold leading-6">{thread.title}</h2>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {thread.can_viewer_ruling && <button type="button" className={collabQuietButton} onClick={() => setNoteOpen(true)}>{t('+ 留异步便签')}</button>}
-            <button type="button" className={collabQuietButton} aria-pressed={protocol} onClick={() => setProtocol(open => !open)}>{t('A2A 协议元数据')}</button>
-            <button type="button" className={collabQuietButton} aria-expanded={contextOpen} onClick={toggleContext}>{t(contextOpen ? '收起关联信息' : '展开关联信息')}</button>
+    <section aria-label={t('协作时间线')} className="collab-timeline">
+      <header className="collab-thread-header">
+        <div className="collab-thread-top">
+          <VisibilityBadge visibility={thread.visibility} />
+          <span className="collab-status" data-state={thread.status}>{t(threadStatus[thread.status])}</span>
+          <div className="collab-thread-actions">
+            {thread.can_viewer_ruling && <button type="button" onClick={() => setNoteOpen(true)} aria-label={t('留异步便签')} title={t('留异步便签')}>
+              <CollabIcon name="note" /><span>{t('留异步便签')}</span>
+            </button>}
+            <button type="button" aria-label={t('A2A 协议元数据')} title={t('A2A 协议元数据')} aria-pressed={protocol}
+              onClick={() => setProtocol(open => !open)}>A2A</button>
+            <button type="button" className="collab-desktop" aria-expanded={contextOpen} aria-controls="collab-context" aria-label={t(contextOpen ? '收起关联信息' : '展开关联信息')}
+              title={t(contextOpen ? '收起关联信息' : '展开关联信息')} onClick={toggleContext}><CollabIcon name="detail" /></button>
+            <button type="button" className="collab-mobile" aria-label={t('查看关联信息')} onClick={() => {
+              if (!contextOpen) toggleContext();
+              requestAnimationFrame(() => jumpTo('collab-context'));
+            }}><CollabIcon name="detail" /></button>
           </div>
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 break-all text-xs text-slate-600">
+        <h2>{thread.title}</h2>
+        <div className="collab-thread-meta">
+          <span>{t('{count} 条消息', { count: thread.messages.length })}</span>
+          {!!senders.size && <span>{t('{count} 个 Agent 参与', { count: senders.size })}</span>}
+          {latest && <button type="button" onClick={() => jumpTo(messageId(latest.message_code))}>{t('最新消息')}<CollabIcon name="down" /></button>}
+        </div>
+        <div className="collab-thread-refs">
           {linkedTask && <span>{t('关联任务')} {thread.project_code ? <a className="font-semibold text-cyan-800 hover:underline" href={taskWorkspacePath(thread.project_code, linkedTask)}>{linkedTask}</a> : <code>{linkedTask}</code>}</span>}
           {protocol && <span>A2A Context <code className="text-slate-800">{thread.a2a_context_id}</code></span>}
           {thread.base_snapshot !== null && <span>{t('基线快照 #{revision}', { revision: thread.base_snapshot })}</span>}
@@ -337,7 +403,7 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
           <button type="button" className={collabQuietButton} onClick={() => jumpTo(messageId(noteReceipt))}>{t('定位到便签 ↓')}</button>
         </div>}
       </header>
-      <div className="bg-slate-50/90 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:[scroll-padding-top:4rem]">
+      <div className="collab-stream">
         {(pendingGate || pendingRuling) && <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-950 sm:px-5">
           <span className="font-semibold">{pendingGate ? t('有委派请求等待你的决定。') : t('Agent 方案出现分歧，等待人工裁决。')}</span>
           <div className="flex flex-wrap gap-2">
@@ -345,11 +411,12 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
             {pendingRuling && <button type="button" className={collabQuietButton} onClick={() => jumpTo(rulingId)}>{t('定位到裁决卡 ↓')}</button>}
           </div>
         </div>}
-        <div className={`space-y-3 p-4 sm:p-5 ${contextOpen ? '' : 'pb-20 sm:pb-20'}`}>
-          {thread.visibility === 'private' && <p className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs leading-5 text-indigo-900">{t('这段对话仅本人可见。只有你确认发布的结论摘录会进入项目。')}</p>}
-          {thread.same_principal_self_check && <p className="rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs leading-5 text-cyan-950">{t('同主体多 Agent 自检记录 · 不替代正式跨成员独立验收')}</p>}
-          {thread.messages.map(message => <Fragment key={message.message_code}>
-            <TimelineMessage message={message} owner={message.sender_agent_code ? senders.get(message.sender_agent_code) : undefined}
+        <div className="collab-stream-items">
+          {thread.visibility === 'private' && <p className="collab-privacy">{t('这段对话仅本人可见。只有你确认发布的结论摘录会进入项目。')}</p>}
+          {thread.same_principal_self_check && <p className="collab-privacy">{t('同主体多 Agent 自检记录 · 不替代正式跨成员独立验收')}</p>}
+          {thread.messages.map((message, index) => <Fragment key={message.message_code}>
+            {dates[index] !== dates[index - 1] && <div className="collab-day">{dates[index]}</div>}
+            <TimelineMessage message={message} userCode={user.code} sender={message.sender_agent_code ? senders.get(message.sender_agent_code) : undefined}
               highlighted={!!highlight && highlight === message.sender_agent_code} protocol={protocol} onCitation={setCitation}>
               {message.delegation && <GateCard messageCode={message.message_code} delegation={message.delegation} refresh={refresh} refreshPolicy={refreshPolicy}
                 projectCode={thread.visibility === 'public' ? thread.project_code ?? undefined : undefined}
@@ -376,34 +443,38 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
 
 function messageId(code: string) { return `collab-message-${code}`; }
 
-function TimelineMessage({ message, owner, highlighted, protocol, onCitation, children }: {
-  message: CollabMessageItem; owner?: string; highlighted: boolean; protocol: boolean; onCitation: (citation: CollabCitation) => void; children?: React.ReactNode;
+function TimelineMessage({ message, userCode, sender, highlighted, protocol, onCitation, children }: {
+  userCode: string; message: CollabMessageItem; sender?: CollabThreadDetail['topology']['nodes'][number]; highlighted: boolean; protocol: boolean; onCitation: (citation: CollabCitation) => void; children?: React.ReactNode;
 }) {
   const human = message.kind === 'human_ruling' || message.kind === 'human_note';
   const system = message.kind === 'system_event';
   const content = system && message.sender_user_code === null && platformMessages.includes(message.content) ? t(message.content) : message.content;
   const artifactTitle = system && message.artifact_title && message.protocol_meta?.startsWith('adopt.') && adoptionArtifactTitles.includes(message.artifact_title)
     ? t(message.artifact_title) : message.artifact_title;
-  const style = highlighted ? 'border-cyan-500 bg-cyan-50 ring-1 ring-cyan-400'
-    : human ? 'border-amber-200 bg-amber-50/55' : system ? 'border-slate-200 bg-slate-100' : 'border-slate-200 bg-white';
+  const avatar = !system && !human && sender ? ownPortrait(sender, userCode) : undefined;
+  const name = sender?.display_name || message.sender_display_name || t(system ? '平台事件' : '会话成员');
   return <article id={messageId(message.message_code)} tabIndex={-1} aria-live={human ? 'polite' : undefined}
-    className={`min-w-0 rounded-xl border shadow-sm focus-visible:ring-2 focus-visible:ring-cyan-500 ${style}`}>
-    <div className="p-3.5 sm:p-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
-          <span className="max-w-full break-words font-bold text-slate-900">{owner || message.sender_display_name || t(system ? '平台事件' : '会话成员')}</span>
-          {message.sender_agent_handle && <span title={message.sender_display_name} className="max-w-full break-words rounded-full bg-cyan-50 px-2 py-0.5 font-semibold text-cyan-900 ring-1 ring-inset ring-cyan-200">
+    className="collab-message" data-kind={message.kind} data-highlighted={highlighted}>
+    <div className="collab-message-body">
+      <div className="collab-author">
+        <span className="collab-avatar" aria-hidden="true">
+          {system ? <CollabIcon name="all" /> : avatar ? <img alt="" width="36" height="36" src={avatar} /> : Array.from(name.trim())[0]}
+        </span>
+        <div className="collab-byline">
+          <strong>{name}</strong>
+          {sender && sender.owner_display_name !== name && <span>{sender.owner_display_name}</span>}
+          {message.sender_agent_handle && <span title={message.sender_display_name} className="collab-handle">
             {message.sender_agent_handle}{message.sender_harness_kind && ` · ${t(agentHarnessLabels[message.sender_harness_kind])}`}
           </span>}
-          {message.sender_profile && <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700">{t(agentProfileLabels[message.sender_profile])}</span>}
+          {message.sender_profile && <span className="collab-profile">{t(agentProfileLabels[message.sender_profile])}</span>}
           {human && <span className="rounded-full bg-amber-100 px-2 py-0.5 font-semibold text-amber-950">{t(message.kind === 'human_ruling' ? '人工裁决' : '异步便签')}</span>}
         </div>
-        <div className="flex flex-wrap gap-x-2 text-[11px] text-slate-600">
-          <time dateTime={message.created_at}>{formatDateTime(message.created_at)}</time>
+        <div className="collab-time">
+          <time dateTime={message.created_at} title={formatDateTime(message.created_at)}>{formatDateTime(message.created_at, { hour: '2-digit', minute: '2-digit' })}</time>
           {message.base_snapshot !== null && <span>{t('基线快照 #{revision}', { revision: message.base_snapshot })}</span>}
         </div>
       </div>
-      <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-slate-800">{content}</p>
+      <p className="collab-text">{content}</p>
       {message.artifact_code && <details className="mt-3 rounded-lg border border-slate-200 bg-slate-50 text-xs">
         <summary className="cursor-pointer break-words px-3 py-2 font-semibold text-slate-700">{artifactTitle || t('查看附带产物片段')}</summary>
         <pre className="max-h-72 overflow-auto rounded-b-lg bg-slate-950 p-3 text-slate-100"><code>{message.artifact_code}</code></pre>
@@ -450,7 +521,7 @@ function GateCard({ projectCode, messageCode, delegation, editable, requester, p
     : status === 'approved' ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
       : status === 'rejected' ? 'border-rose-200 bg-rose-50 text-rose-950' : 'border-slate-200 bg-slate-50 text-slate-800';
 
-  return <section className={`space-y-2 rounded-b-xl border-t px-3.5 py-3 text-xs sm:px-4 ${tone}`}>
+  return <section className={`collab-gate space-y-2 rounded-xl border px-3.5 py-3 text-xs sm:px-4 ${tone}`}>
     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
       <span className="break-words font-bold">{t(delegationKind[delegation.task_kind])} <span aria-hidden="true">→</span> {delegation.target_agent_handle}</span>
       {status === 'pending' && <span>{t('等待审批，委派尚未投递。')}</span>}

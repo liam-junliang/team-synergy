@@ -14,6 +14,8 @@ import { enqueueMemoryCapture, readMemoryCapture, retryMemoryCapture } from '../
 import { ensurePersonalMemoryResource } from '../memory-personal-runtime.js';
 import { MemoryCenterQuery } from '@team-synergy/contracts';
 import { memoryModelStatus } from '../memory-observability.js';
+import { agentSleepIdleMinutes } from '../agent-work-sleep.js';
+import { currentMemoryModel } from '../memory-model-config.js';
 import { readMemorySources, runMemoryReadTurn } from '../memory-read-turn.js';
 import { runExperienceWrite } from '../memory-experience-turn.js';
 
@@ -32,7 +34,9 @@ export function registerMemoryCenterRoutes(app: FastifyInstance, db: Db, engines
       if (!query.success) throw new DomainError('invalid_request', '记忆中心筛选条件无效。');
       const { canViewServiceObservations, ...data } = await center.read({ ...query.data, principalCode: request.principal },
         projectCode => ({ serviceConfigured: Boolean(engines), legacyConfigured: Boolean(engines?.projects[projectCode]) }));
-      return { ok: true, data: { ...data, model: memoryModelStatus(canViewServiceObservations), serviceEnabled: process.env.TSP_MEMORY_ENABLED === '1' } };
+      const { settings } = await currentMemoryModel(db);
+      return { ok: true, data: { ...data, sleepIdleMinutes: agentSleepIdleMinutes(),
+        model: memoryModelStatus(canViewServiceObservations, settings), serviceEnabled: process.env.TSP_MEMORY_ENABLED === '1' } };
     } catch (error) {
       if (error instanceof DomainError) return reply.code(httpStatusForError(error.code)).send({ ok: false, error: error.toJSON() });
       request.log.error('Memory center request failed');
@@ -223,7 +227,7 @@ export function registerMemoryRoutes(app: FastifyInstance, db: Db, { engines, ca
     if (command.topicCode && (binding.expectedRevision !== command.expectedRevision || binding.expectedHead !== command.expectedHead)) {
       throw new DomainError('memory_source_changed', '议题或需求版本已变化，请核对影响后更新绑定。');
     }
-    const parts = await extractMemoryParts(command.sourceText);
+    const parts = await extractMemoryParts(command.sourceText, db);
     return memory.capture({ ...command, parts });
   }));
 }

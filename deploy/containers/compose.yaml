@@ -57,7 +57,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 90s
     env_file: ['${TSP_CONFIG_DIR:?Set an absolute private config directory}/api.env']
-    environment: *api-environment
+    environment:
+      <<: *api-environment
+      TSP_MEMORY_SECRET_KEY_FILE: /var/lib/team-synergy/private/memory-model.key
     secrets: [db-password]
     volumes:
       - runtime-data:/var/lib/team-synergy

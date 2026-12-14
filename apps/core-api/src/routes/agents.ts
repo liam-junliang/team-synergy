@@ -5,7 +5,9 @@ import { generateToken } from '@team-synergy/application';
 import { CreateRegisteredAgentInputSchema, DeriveAgentSessionInputSchema, PublicCodeSchema, UpdateRegisteredAgentInputSchema } from '@team-synergy/contracts';
 import { collaborationTools, DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
-import { agentOwner, agentProjectAccess, deriveAgentSession, heartbeatAgent, insertAgent, listOwnedAgents, listProjectAgents, ownedAgentSummary } from '../agent-identity.js';
+import { agentOwner, agentProjectAccess, deriveAgentSession, heartbeatAgent, insertAgent, listOwnedAgents, listProjectAgents, ownedAgentSummary, readAgentRuntime } from '../agent-identity.js';
+import { clearIdentityHistory, prepareIdentityUpdate, readIdentityHistory } from '../agent-identity-history.js';
+import { resolveEquippedSkills } from '../agent-skills.js';
 import { resolveRemoteMcpGrant } from '../remote-mcp-authorization.js';
 
 const directoryQuery = collaborationTools.list_project_agents.schema.omit({ projectCode: true }).extend({
@@ -24,7 +26,8 @@ async function response<T>(reply: FastifyReply, action: () => Promise<T>, succes
   catch (error) {
     if (error instanceof z.ZodError) return reply.code(400).send({ ok: false, error: { code: 'invalid_request', message: '请求参数无效' } });
     if (!(error instanceof DomainError)) throw error;
-    const status = error.code === 'validation_failed' ? 400 : error.code === 'unauthorized' ? 401 : error.code === 'agent_not_found' ? 404 : error.code === 'agent_handle_conflict' ? 409 : 403;
+    const status = error.code === 'validation_failed' ? 400 : error.code === 'unauthorized' ? 401 : error.code === 'agent_not_found' ? 404 :
+      ['agent_handle_conflict', 'agent_revision_conflict'].includes(error.code) ? 409 : 403;
     return reply.code(status).send({ ok: false, error: { code: error.code, message: error.message } });
   }
 }
@@ -38,29 +41,49 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, resourceUrl?: 
     const { project } = z.strictObject({ project: PublicCodeSchema.optional() }).parse(request.query);
     return listOwnedAgents(db, principal, project);
   }));
-  app.post('/agents', { bodyLimit: 8192, logLevel: 'silent' }, (request, reply) => response(reply, async () => {
+  app.get<{ Params: AgentParams }>('/agents/:agent_code/runtime', { logLevel: 'silent' }, (request, reply) => response(reply, async () => {
+    const principal = human(request);
+    const { project } = z.strictObject({ project: PublicCodeSchema.optional() }).parse(request.query);
+    const code = PublicCodeSchema.parse(request.params.agent_code);
+    return db.transaction(async tx => ({
+      ...await readAgentRuntime(tx, principal, code, project),
+      equipped_skills: await resolveEquippedSkills(tx, principal, code, project),
+    }), { isolationLevel: 'repeatable read', accessMode: 'read only' });
+  }));
+  app.get<{ Params: AgentParams }>('/agents/:agent_code/history', { logLevel: 'silent' }, (request, reply) => response(reply, async () => {
+    return readIdentityHistory(db, human(request), PublicCodeSchema.parse(request.params.agent_code));
+  }));
+  app.delete<{ Params: AgentParams }>('/agents/:agent_code/history', { logLevel: 'silent' }, (request, reply) => response(reply, async () => {
+    return clearIdentityHistory(db, human(request), PublicCodeSchema.parse(request.params.agent_code));
+  }));
+  app.post('/agents', { bodyLimit: 32 * 1024, logLevel: 'silent' }, (request, reply) => response(reply, async () => {
     const principal = human(request);
     const input = CreateRegisteredAgentInputSchema.parse(request.body);
     // The OAuth setup screen only needs the card. Older API callers expect a one-time A2A credential.
     const { issue_inbound_token } = z.object({ issue_inbound_token: z.enum(['true', 'false']).optional() }).parse(request.query);
     return db.transaction(async tx => {
       const owner = await agentOwner(tx, principal);
-      const token = issue_inbound_token === 'false' ? undefined : 'tsp_agent_' + generateToken();
+      const issueToken = issue_inbound_token === 'true' || (issue_inbound_token === undefined && input.handle !== undefined);
+      const token = issueToken ? 'tsp_agent_' + generateToken() : undefined;
       const row = await insertAgent(tx, owner.id, input, token);
       if (!row) throw new DomainError('agent_handle_conflict', '此分身标识已使用，请换一个标识。');
       return { agent: await ownedAgentSummary(tx, principal, row.code), inbound_token: token };
     });
   }, 201));
-  app.patch<{ Params: AgentParams }>('/agents/:agent_code', { bodyLimit: 8192 }, (request, reply) => response(reply, async () => {
+  app.patch<{ Params: AgentParams }>('/agents/:agent_code', { bodyLimit: 32 * 1024, logLevel: 'silent' }, (request, reply) => response(reply, async () => {
     const principal = human(request);
     const code = PublicCodeSchema.parse(request.params.agent_code);
-    const { revoked, skills, ...fields } = UpdateRegisteredAgentInputSchema.parse(request.body);
+    const input = UpdateRegisteredAgentInputSchema.parse(request.body);
+    const { revoked, skills, agreements, base_revision, ...fields } = input;
     return db.transaction(async tx => {
       const owner = await agentOwner(tx, principal);
-      const [saved] = await tx.update(agents).set({ ...fields, skills_json: skills, updated_at: new Date(),
+      const owned = and(eq(agents.code, code), eq(agents.principal_id, owner.id));
+      const revised = await prepareIdentityUpdate(tx, owner.id, code, { ...fields, skills, agreements, base_revision });
+      const [saved] = await tx.update(agents).set({ ...fields, skills_json: skills, agreements_json: agreements, updated_at: new Date(),
+        ...(revised ? { identity_revision: sql`${agents.identity_revision} + 1` } : {}),
         ...(revoked === undefined ? {} : { revoked_at: revoked ? sql`coalesce(${agents.revoked_at}, now())` : null }),
         ...(revoked ? { inbound_token_hash: null, webhook_secret_hash: null } : {}) })
-        .where(and(eq(agents.code, code), eq(agents.principal_id, owner.id))).returning({ id: agents.id });
+        .where(owned).returning({ id: agents.id });
       if (!saved) throw new DomainError('agent_not_found', '未找到此分身');
       if (revoked) {
         const now = new Date();

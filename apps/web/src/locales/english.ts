@@ -16,7 +16,8 @@ import memory from './memory.ts';
 import plugins from './plugins.ts';
 import agentCenter from './agentCenter.ts';
 import agentFleet from './agentFleet.ts';
+import agentStudio from './agentStudio.ts';
 import agentCollab from './agentCollab.ts';
 import gettingStarted from './gettingStarted.ts';
 
-export default { ...plugins, ...documentQuality, ...workspace, ...knowledge, ...execution, ...projectSwitcher, ...permissions, ...testing, ...skills, ...core, ...agentConnection, ...agentGuide, ...admin, ...intake, ...codeUnderstanding, ...memory, ...agentCenter, ...agentFleet, ...agentCollab, ...gettingStarted };
+export default { ...plugins, ...documentQuality, ...workspace, ...knowledge, ...execution, ...projectSwitcher, ...permissions, ...testing, ...skills, ...core, ...agentConnection, ...agentGuide, ...admin, ...intake, ...codeUnderstanding, ...memory, ...agentCenter, ...agentFleet, ...agentStudio, ...agentCollab, ...gettingStarted };

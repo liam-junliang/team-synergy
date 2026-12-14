@@ -8,6 +8,43 @@ export interface SystemSettings {
   updated_by: string | null;
 }
 
+export interface AdminMemoryModel {
+  provider: 'openai-compatible' | 'openai' | 'ollama' | 'invalid-configuration';
+  base_url: string;
+  model: string;
+  json_mode: boolean;
+  has_key: boolean;
+  source: 'environment' | 'admin';
+  revision: number;
+  enabled: boolean;
+}
+
+export interface MemoryModelInput {
+  base_revision: number;
+  base_url: string;
+  model: string;
+  json_mode: boolean;
+  api_key?: string | null;
+}
+
+const memoryModelPath = '/admin/settings/memory-model';
+export const adminMemoryModelKey = (accountCode: string) => ['admin-memory-model', accountCode] as const;
+
+async function memoryModelSnapshot(signal: AbortSignal, input?: MemoryModelInput | { base_revision: number; reset: true }): Promise<AdminMemoryModel> {
+  const { provider, base_url, model, json_mode, has_key, source, revision, enabled } = await fetchEnvelope<AdminMemoryModel>(memoryModelPath, {
+    cache: 'no-store', signal, ...(input && { method: 'PUT', body: JSON.stringify(input) }),
+  });
+  // Only this public projection may enter the query cache.
+  return { provider, base_url, model, json_mode, has_key, source, revision, enabled };
+}
+
+export const getAdminMemoryModel = (signal: AbortSignal) => memoryModelSnapshot(signal);
+export const saveAdminMemoryModel = (input: MemoryModelInput | { base_revision: number; reset: true }, signal: AbortSignal) => memoryModelSnapshot(signal, input);
+export const listAdminMemoryModels = (input: Omit<MemoryModelInput, 'model'>, signal: AbortSignal): Promise<{ models: string[] }> =>
+  fetchEnvelope(memoryModelPath + '/models', { method: 'POST', cache: 'no-store', signal, body: JSON.stringify(input) });
+export const testAdminMemoryModel = (input: MemoryModelInput, signal: AbortSignal): Promise<{ ok: true }> =>
+  fetchEnvelope(memoryModelPath + '/test', { method: 'POST', cache: 'no-store', signal, body: JSON.stringify(input) });
+
 export interface AdminTeam {
   team_code: string; name: string; owner_code: string | null; owner_name: string | null;
   created_by_code: string | null; created_by_name: string | null; ownership_pending: boolean;

@@ -25,7 +25,49 @@ API 文件系统只读，临时文件在 tmpfs；`runtime-data` 挂载在源码�
 
 `api.env` 用于额外私有环境配置。`server.env` 控制端口、精确浏览器 Origin、功能开关及服务器路径；应用口令在 `db-password`，PG集群初始化管理员的独立口令在 `db-admin-password`。空卷初始化用 `init-db.sh` 建立非超级用户 `tsp` 并让其持有业务库；API和迁移容器只获得应用口令，不挂集群管理员口令。不要将 `docker compose config` 的展开结果、容器完整日志或私有备份上传到公共 Actions artifact。空库首次启动的平台管理员一次性口令只在容器私有日志中出现，首次改密流程沿用原规则。
 
-阶段一示例明确设置记忆、系统 Agent、代码分析为关闭。它用于隔离容器烟测，**不是完整迁移的运行配置**。启用记忆前须恢复 PG 与双引擎身份／原文／向量，配置服务身份和模型并做真实读写验证。系统 Agent 还需 Linux DSH 运行时，代码分析需对应 Linux UA／CodeGraph 插件；当前镜像未附这些可选运行时，不应误称这些能力已迁。
+阶段一示例默认关闭记忆采集、系统 Agent 和代码分析，供隔离容器烟测使用。迁移已有双引擎部署时，须先恢复 PG 与双引擎身份、原文和向量，配置服务身份和模型并做实际读写验证。系统 Agent 还需 Linux DSH 运行时，代码分析需对应 Linux UA／CodeGraph 插件。当前镜像未附这些可选运行时。
+
+## 低配服务器的记忆模型配置
+
+新部署可以让 PostgreSQL 负责存储和基础检索，把会话片段交给指定的在线模型分类。留空 `TSP_MEMORY_ENGINES_FILE` 即可，无需在服务器运行 Ollama、嵌入模型或外部检索引擎。外部投影作业会保留待处理，平台检索仍可用。已有向量索引的恢复与兼容性需单独验收。
+
+### 管理员在页面选择模型
+
+1. 用系统管理员账号进入「系统管理 → 系统配置 → 记忆模型」。填写网关的 API 基础地址和可选的 Bearer 密钥。Magpie 或其他网关只要提供兼容 OpenAI 的 Chat Completions 接口即可。无需在服务器安装模型。
+2. 选择「查询模型」，从网关返回的列表选择名称，或手动填写真实模型 ID。查询使用 `GET /models`，不会附带会话。若网关不支持 `response_format`，可在页面关闭该选项，模型仍须能输出 JSON。
+3. 「测试连接」用固定样例验证 `POST /chat/completions`，会产生一次小请求。测试通过只代表基本通信与 JSON 格式可用。核对网关接收的数据范围和计费后，选择「保存模型配置」。服务器的下一次模型请求即可使用新配置，正在处理的请求仍可能使用旧配置。
+4. 同地址只切换模型时，可留空沿用已有密钥。更换地址需要重新填写。页面支持「移除密钥」和「恢复环境配置」。后者移除网页覆盖并重新采用当前部署的环境设置。
+
+`TSP_MEMORY_ENABLED` 是独立的部署总开关。默认 `0` 时可在页面配置和测试。启用采集处理前，先评估网关是否允许接收待处理的会话片段与私人偏好，再在 `config/server.env` 设置 `TSP_MEMORY_ENABLED=1` 并按部署流程重新创建 API 容器。只有个人另外允许的 Agent 才会把工作摘要片段送去[睡眠整理](91-agent-studio.md)。停用总开关仍可按规则整理工作记录。
+
+**备份和恢复**。新输入的密钥加密后写入数据库，页面只显示是否已配置。首次保存密钥会在 API 主机生成独立的 32 字节主密钥。生产 Compose 使用 `runtime-data` 卷中的 `/var/lib/team-synergy/private/memory-model.key`，开发 Compose 使用 `api-private` 卷，原生进程默认使用 `~/.team-synergy/memory-model.key`，可用绝对路径 `TSP_MEMORY_SECRET_KEY_FILE` 覆盖。为 API 用户保留读写权限，单独备份此文件。多实例须使用相同的主密钥。迁移时同步恢复该文件，不能仅恢复 PostgreSQL 后就假定原密钥可用。主密钥丢失时，管理员需重新填写网关密钥。沿用环境密钥时数据库只记录引用。
+
+### 用部署环境提供默认值
+
+也可在服务器私有的 `config/api.env` 中配置接口。`openai-compatible` 表示使用 Chat Completions 协议。下面以同机 Magpie 为例，模型 ID 请换成该网关实际提供的值，保留路由前缀。
+
+```dotenv
+TSP_MEMORY_PROVIDER=openai-compatible
+TSP_MEMORY_BASE_URL=http://127.0.0.1:3425/v1
+TSP_MEMORY_MODEL=team/model-id
+```
+
+- 同一网关切换模型只改 `TSP_MEMORY_MODEL`。换网关时一并更新地址和凭据，例如把地址改为 `https://gateway.example/v1`。支持带路径前缀的基础地址或完整的 `/chat/completions` 地址。
+- 模型须接受非流式请求，在 `choices[0].message.content` 返回 JSON。默认向网关请求 JSON 对象。如果模型不接受 `response_format` 参数，在 `api.env` 设置 `TSP_MEMORY_JSON_MODE=0` 即可省略该参数，服务端仍会严格校验返回内容。
+- 远端使用 HTTPS。HTTP 只允许回环地址，禁止 URL 内嵌凭据、查询串、片段及重定向。上面例子使用生产 Compose 的 Linux 主机网络。仓库根目录 Compose 使用容器网络，其中 `127.0.0.1` 指 API 容器自身。
+- 网关自行处理登录时可省略密钥。需要 Bearer 密钥时，将单行密钥放在 `config/runtime/memory-api-key`，仅授权 API 用户读取，在 `api.env` 中设置 `TSP_MEMORY_API_KEY_FILE=/run/team-synergy/memory-api-key`。也可通过私有环境变量 `TSP_MEMORY_API_KEY` 提供。文件优先，每次请求重新读取。文件不可读或无效时停止调用。
+
+**查询环境中的模型列表**。此命令只读取环境变量，页面覆盖的地址和密钥不参与查询。可以先填地址与凭据，保持 `server.env` 中的 `TSP_MEMORY_ENABLED=0`。让 API 容器载入配置后，用下列命令向网关查询 `GET /models`，只打印模型 ID，不发送会话内容。
+
+```sh
+docker exec team-synergy-api-1 node /app/dist/list-memory-models.js
+```
+
+源码构建后也可在已设置相同环境变量的终端运行 `node apps/core-api/dist/list-memory-models.js`。部分网关不提供列表，仍可手动指定模型。列出 ID 只能确认网关返回了该名称，所选模型的分类能力还需单独验证。
+
+环境变量修改后需要让 API 进程重新载入，无需重建镜像。网页覆盖优先。若要回到环境设置，先在网页选择「恢复环境配置」。在「记忆中心 → 采集与处理」核对生效协议和模型，用隔离账号验证采集与回读。地址或模型缺失、网关失败时不会自动改投其他模型。
+
+旧实例未设置 provider 时保留原有本机 Ollama 行为，原有 `openai` 配置也可继续使用。新模板只预选协议，地址和模型均由部署方填写。此配置仅用于平台记忆整理，本地 Codex、代码分析和检索引擎的模型配置各自独立。
 
 ## 构建与来源
 
@@ -184,7 +226,7 @@ Connector 服务版本来自 API 包，部署提交来自 API 镜像的 `SOURCE_
 
 Tencent 当前行为包含6个本地源码修改和未发布补丁，需要固定 upstream SHA并版本化审查后的输入；只拉 upstream不能复现。OpenViking源码虽干净，也需要Linux兼容运行时、持久目录与配置。测试集群、原始实验日志、临时worktree和无关模型缓存不作为业务数据迁移。
 
-本地7.6B Qwen模型约4.68GB，两台2GB机器无法照搬。服务器Magpie独立登录，部署后通过隧道交给操作者授权 DeepSeek V4.1 Flash，不复制会互相消费refresh token的本机OAuth文件。BGE-M3为1024维、约1.16GB，必须保持模型兼容并做热态内存／延迟／并发验证；冷态进程小、两机总内存或新增swap都不等于可用生产容量，不能静默换嵌入模型。
+本地 7.6B Qwen 模型约 4.68GB，目标机器按上文配置在线模型即可。选用 Magpie 时由服务器独立登录并授权所需模型，避免复制本机 OAuth 文件。原有 BGE-M3 为 1024 维、约 1.16GB，恢复已有向量检索时必须保持模型兼容并验证热态内存、延迟和并发，不能静默换嵌入模型。
 
 无域名阶段使用 `ssh -L 18080:127.0.0.1:8088 ...` 后访问 `http://localhost:18080`，`TSP_WEB_ORIGIN` 必须相同。生产 Secure／`__Host-` Cookie、CSRF 保持；用 localhost 区别于原本 `127.0.0.1` 开发站点，避免跨端口旧 Cookie 冲突。浏览器实际登录仍须验收；公网正式服务另配有效域名与 HTTPS。
 

@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { PublicCodeSchema } from './schemas.js';
 import { ExperienceOutcomeInput, ExperienceProposeInput } from './memory-experiences.js';
+import type { EquippedSkill } from './agent-skills.js';
 
-export const AGENT_PROFILES = ['planner', 'builder', 'verifier'] as const;
+export const AGENT_PROFILES = ['general', 'planner', 'builder', 'verifier'] as const;
 export type AgentProfile = (typeof AGENT_PROFILES)[number];
 export const AgentProfileSchema = z.enum(AGENT_PROFILES);
 
@@ -71,12 +72,19 @@ export const AgentSkillTagSchema = z
   .max(48)
   .regex(/^[a-z0-9][a-z0-9._:-]{0,47}$/iu, '技能标签仅允许字母数字与 . _ : -');
 
+const privatePersona = z.string().trim().max(1800).refine(value => !value.includes('\0'));
+const privateAgreements = z.array(z.string().trim().min(1).max(240).refine(value => !value.includes('\0'))).max(12);
+const portrait = z.number().int().min(0).max(3).nullable().optional();
+
 export const CreateRegisteredAgentInputSchema = z.strictObject({
-  handle: AgentHandleSchema,
+  handle: AgentHandleSchema.optional(),
   display_name: z.string().trim().min(1).max(80),
+  portrait,
+  persona: privatePersona.optional(),
+  agreements: privateAgreements.optional(),
   description: z.string().trim().max(500).optional(),
   harness_kind: AgentHarnessKindSchema.default('custom'),
-  default_profile: AgentProfileSchema.default('builder'),
+  default_profile: AgentProfileSchema.default('general'),
   inbound_policy: AgentInboundPolicySchema.default('confirm_write'),
   skills: z.array(AgentSkillTagSchema).max(20).default([]),
   endpoint_url: z.string().url().max(1024).nullable().optional(),
@@ -85,6 +93,11 @@ export type CreateRegisteredAgentInput = z.infer<typeof CreateRegisteredAgentInp
 
 export const UpdateRegisteredAgentInputSchema = z.strictObject({
   display_name: z.string().trim().min(1).max(80).optional(),
+  portrait,
+  persona: privatePersona.optional(),
+  agreements: privateAgreements.optional(),
+  sleep_model_enabled: z.boolean().optional(),
+  base_revision: z.number().int().positive().max(2147483647).optional(),
   description: z.string().trim().max(500).optional(),
   harness_kind: AgentHarnessKindSchema.optional(),
   default_profile: AgentProfileSchema.optional(),
@@ -95,6 +108,34 @@ export const UpdateRegisteredAgentInputSchema = z.strictObject({
 });
 export type UpdateRegisteredAgentInput = z.infer<typeof UpdateRegisteredAgentInputSchema>;
 
+/** Previous owner-authored profile only. Never restore access settings from history. */
+export interface AgentIdentityRevision {
+  revision: number;
+  display_name: string;
+  portrait: number | null;
+  persona: string;
+  agreements: string[];
+  skills: string[];
+  archived_at: string;
+}
+
+/** Owner-only working context. Never include private fields in a shared AgentCard. */
+export interface AgentRuntime {
+  agent_code: string;
+  handle: string;
+  display_name: string;
+  portrait?: number | null;
+  revision: number;
+  persona: string;
+  agreements: string[];
+  skills: string[];
+  equipped_skills?: EquippedSkill[];
+  project_code: string | null;
+  project_bound: boolean;
+  sleep_model_enabled: boolean;
+  unread_inbox_count: number;
+}
+
 export interface RegisteredAgentSummary {
   agent_code: string;
   owner_user_code: string;
@@ -102,6 +143,7 @@ export interface RegisteredAgentSummary {
   owner_display_name: string;
   handle: string;
   display_name: string;
+  portrait?: number | null;
   description: string;
   harness_kind: AgentHarnessKind;
   default_profile: AgentProfile;
@@ -179,6 +221,8 @@ export interface CollabMessageItem {
 
 export interface CollabTopologyNode {
   agent_code: string;
+  /** The viewer's own choice. Other participants do not share their portraits. */
+  portrait?: number | null;
   handle: string;
   display_name: string;
   owner_user_code: string;
@@ -284,6 +328,6 @@ export const DeriveAgentSessionInputSchema = z.strictObject({
   handle: AgentHandleSchema,
   display_name: z.string().trim().min(1).max(80).optional(),
   harness_kind: AgentHarnessKindSchema.default('custom'),
-  default_profile: AgentProfileSchema.default('builder'),
+  default_profile: AgentProfileSchema.default('general'),
 });
 export type DeriveAgentSessionInput = z.infer<typeof DeriveAgentSessionInputSchema>;

@@ -7,7 +7,10 @@ export function projectSwitchPath(route: WorkspaceRoute, projectCode: string): s
     switch (route.agentTab) {
       case 'plugins': return pluginWorkspacePath({ projectCode }, { view: route.pluginView });
       case 'memory': return agentMemoryWorkspacePath({ projectCode }, { view: route.memoryView, showTree: route.memoryTree });
-      case 'fleet': return agentFleetWorkspacePath({ projectCode }, { drawer: route.agentDrawer, setup: route.agentSetup, goal: route.agentGoal });
+      case 'fleet': return agentFleetWorkspacePath({ projectCode }, {
+        drawer: route.agentDrawer, setup: route.agentSetup, goal: route.agentGoal, panel: route.agentPanel,
+        ...(!route.projectCode && { skillCode: route.skillCode, skillRevision: route.skillRevision }),
+      });
       case 'authorize':
       case 'mcp-consent': return agentFleetWorkspacePath({ projectCode }, { drawer: 'connect' });
       case 'collab': return agentCollabWorkspacePath({ projectCode }, { scope: route.agentCollabScope, q: route.agentCollabSearch });

@@ -16,6 +16,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { isoTimestamp } from './iso-timestamp.js';
+export * from './agent-work-schema.js';
 
 const tsvector = customType<{ data: string }>({
   dataType() {
@@ -53,11 +54,14 @@ export const systemSettings = pgTable(
     id: integer('id').primaryKey().default(1),
     public_web_url: text('public_web_url'),
     public_api_url: text('public_api_url'),
+    memory_model_json: jsonb('memory_model_json'),
+    memory_model_revision: integer('memory_model_revision').notNull().default(0),
     revision: integer('revision').notNull().default(0),
     updated_at: text('updated_at'),
     updated_by: bigint('updated_by', { mode: 'bigint' }),
   },
-  (t) => [check('ck_system_settings_singleton', sql`${t.id} = 1`), check('ck_system_settings_revision', sql`${t.revision} >= 0`)],
+  (t) => [check('ck_system_settings_singleton', sql`${t.id} = 1`), check('ck_system_settings_revision', sql`${t.revision} >= 0`),
+    check('ck_system_settings_model', sql`${t.memory_model_revision} >= 0 AND (${t.memory_model_json} IS NULL OR jsonb_typeof(${t.memory_model_json}) = 'object')`)],
 );
 
 export const teams = pgTable(
@@ -831,8 +835,14 @@ export const registeredAgents = pgTable('registered_agents', {
   handle_key: text('handle_key').notNull(),
   display_name: text('display_name').notNull(),
   description: text('description').notNull().default(''),
+  persona: text('persona').notNull().default(''),
+  portrait: integer('portrait'),
+  agreements_json: jsonb('agreements_json').$type<string[]>().notNull().default([]),
+  equipped_skills_json: jsonb('equipped_skills_json').$type<{ code: string; revision: number; project_code: string | null }[]>().notNull().default([]),
+  identity_revision: integer('identity_revision').notNull().default(1),
+  sleep_model_enabled: boolean('sleep_model_enabled').notNull().default(false),
   harness_kind: text('harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'remote_a2a', 'custom'] }).notNull().default('custom'),
-  default_profile: text('default_profile', { enum: ['planner', 'builder', 'verifier'] }).notNull().default('builder'),
+  default_profile: text('default_profile', { enum: ['general', 'planner', 'builder', 'verifier'] }).notNull().default('general'),
   inbound_policy: text('inbound_policy', { enum: ['auto_readonly', 'confirm_write', 'inbox_only'] }).notNull().default('confirm_write'),
   skills_json: jsonb('skills_json').$type<string[]>().notNull().default([]),
   endpoint_url: text('endpoint_url'),
@@ -851,11 +861,40 @@ export const registeredAgents = pgTable('registered_agents', {
   check('ck_registered_agents_card', sql`char_length(btrim(${t.display_name})) BETWEEN 1 AND 80 AND char_length(${t.description}) <= 500
     AND (${t.endpoint_url} IS NULL OR char_length(${t.endpoint_url}) <= 1024)`),
   check('ck_registered_agents_harness', sql`${t.harness_kind} IN ('claudecode','codex','dsh','opencode','remote_a2a','custom')`),
-  check('ck_registered_agents_profile', sql`${t.default_profile} IN ('planner','builder','verifier')`),
+  check('ck_registered_agents_profile', sql`${t.default_profile} IN ('general','planner','builder','verifier')`),
   check('ck_registered_agents_policy', sql`${t.inbound_policy} IN ('auto_readonly','confirm_write','inbox_only')`),
   check('ck_registered_agents_skills', sql`jsonb_typeof(${t.skills_json}) = 'array' AND octet_length(${t.skills_json}::text) <= 8192`),
+  check('ck_registered_agents_persona', sql`char_length(${t.persona}) <= 1800 AND ${t.identity_revision} >= 1`),
+  check('ck_registered_agents_portrait', sql`${t.portrait} BETWEEN 0 AND 3`),
+  check('ck_registered_agents_equipped', sql`jsonb_typeof(${t.equipped_skills_json}) = 'array' AND octet_length(${t.equipped_skills_json}::text) <= 65536`),
+  check('ck_registered_agents_agreements', sql`jsonb_typeof(${t.agreements_json}) = 'array' AND jsonb_array_length(${t.agreements_json}) <= 12
+    AND octet_length(${t.agreements_json}::text) <= 16384`),
   check('ck_registered_agents_inbound_hash', sql`${t.inbound_token_hash} ~ '^[0-9a-f]{64}$'`),
   check('ck_registered_agents_webhook_hash', sql`${t.webhook_secret_hash} ~ '^[0-9a-f]{64}$'`),
+]);
+
+export const agentIdentityHistory = pgTable('agent_identity_history', {
+  id: identityId(),
+  code: publicCode(),
+  principal_id: bigint('principal_id', { mode: 'bigint' }).notNull().references(() => users.id),
+  agent_id: bigint('agent_id', { mode: 'bigint' }).notNull(),
+  revision: integer('revision').notNull(),
+  display_name: text('display_name').notNull(),
+  persona: text('persona').notNull(),
+  portrait: integer('portrait'),
+  agreements_json: jsonb('agreements_json').$type<string[]>().notNull(),
+  skills_json: jsonb('skills_json').$type<string[]>().notNull(),
+  archived_at: timestamp('archived_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  ...codeConstraints('agent_identity_history', t),
+  foreignKey({ name: 'fk_agent_identity_history_owner', columns: [t.agent_id, t.principal_id],
+    foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }).onDelete('cascade'),
+  uniqueIndex('uq_agent_identity_history_revision').on(t.agent_id, t.revision),
+  check('ck_agent_identity_history_profile', sql`${t.revision} > 0 AND char_length(btrim(${t.display_name})) BETWEEN 1 AND 80
+    AND char_length(${t.persona}) <= 1800 AND ${t.portrait} BETWEEN 0 AND 3`),
+  check('ck_agent_identity_history_agreements', sql`jsonb_typeof(${t.agreements_json}) = 'array' AND jsonb_array_length(${t.agreements_json}) <= 12
+    AND octet_length(${t.agreements_json}::text) <= 16384`),
+  check('ck_agent_identity_history_skills', sql`jsonb_typeof(${t.skills_json}) = 'array' AND octet_length(${t.skills_json}::text) <= 8192`),
 ]);
 
 export const projectAgentBindings = pgTable('project_agent_bindings', {
@@ -2307,7 +2346,7 @@ export const a2aMessages = pgTable('a2a_messages', {
   kind: text('kind', { enum: ['agent_message', 'system_event', 'human_ruling', 'human_note'] }).notNull(),
   sender_principal_id: bigint('sender_principal_id', { mode: 'bigint' }).references(() => users.id),
   sender_agent_id: bigint('sender_agent_id', { mode: 'bigint' }),
-  sender_profile: text('sender_profile', { enum: ['planner', 'builder', 'verifier'] }),
+  sender_profile: text('sender_profile', { enum: ['general', 'planner', 'builder', 'verifier'] }),
   content: text('content').notNull(),
   artifact_title: text('artifact_title'),
   artifact_code: text('artifact_code'),
@@ -2327,7 +2366,7 @@ export const a2aMessages = pgTable('a2a_messages', {
   index('idx_a2a_messages_task').on(t.a2a_task_id),
   check('ck_a2a_messages_sender', sql`${t.sender_agent_id} IS NULL OR ${t.sender_principal_id} IS NOT NULL`),
   check('ck_a2a_messages_kind', sql`${t.kind} IN ('agent_message','system_event','human_ruling','human_note')`),
-  check('ck_a2a_messages_profile', sql`${t.sender_profile} IN ('planner','builder','verifier')`),
+  check('ck_a2a_messages_profile', sql`${t.sender_profile} IN ('general','planner','builder','verifier')`),
   check('ck_a2a_messages_content', sql`octet_length(${t.content}) <= 65536`),
   check('ck_a2a_messages_artifact', sql`octet_length(${t.artifact_code}) <= 65536`),
   check('ck_a2a_messages_parts', sql`jsonb_typeof(${t.parts_json}) = 'array' AND octet_length(${t.parts_json}::text) <= 65536`),

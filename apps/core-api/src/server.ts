@@ -2,6 +2,9 @@ import { registerMetrics } from './metrics.js';
 import { registerSecurityHeaders } from './security-headers.js';
 import { registerAuditRoutes } from './routes/audit.js';
 import { registerAgentRoutes } from './routes/agents.js';
+import { registerAgentSkillRoutes } from './routes/agent-skills.js';
+import { registerAgentWorkRoutes } from './routes/agent-work.js';
+import { processNextAgentSleep } from './agent-work-sleep.js';
 import { registerA2aRoutes } from './routes/a2a.js';
 import { registerAgentInboxEvents } from './routes/agent-inbox-events.js';
 import { registerAgentCollabRoutes } from './routes/agent-collab.js';
@@ -47,6 +50,7 @@ import { registerSkillRoutes } from './routes/skills.js';
 import { registerPluginRoutes } from './routes/plugins.js';
 import { registerCliDistributionRoutes } from './routes/cli-distribution.js';
 import { registerSystemSettingsRoutes } from './routes/system-settings.js';
+import { registerAdminMemoryModelRoutes } from './routes/admin-memory-model.js';
 import { registerAdminGovernanceRoutes } from './routes/admin-governance.js';
 import { registerIntakeRoutes } from './routes/intake.js';
 import { registerCodeUnderstandingRoutes } from './routes/code-understanding.js';
@@ -169,6 +173,8 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   registerMetrics(app, db);
   registerAuthMiddleware(app, db, remoteMcpUrl ? isPublicConnectorRoute : undefined, remoteMcpUrl ?? undefined);
   registerAgentRoutes(app, db, remoteMcpUrl ?? undefined);
+  registerAgentWorkRoutes(app, db);
+  registerAgentSkillRoutes(app, db);
   registerAgentCollabRoutes(app, db);
   registerA2aRoutes(app, db);
   registerAgentInboxEvents(app, db, remoteMcpUrl ?? undefined);
@@ -185,6 +191,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   registerPluginRoutes(app, db);
   registerCliDistributionRoutes(app);
   registerSystemSettingsRoutes(app, db, remoteMcpUrl);
+  registerAdminMemoryModelRoutes(app, db);
   registerAdminGovernanceRoutes(app, db);
   registerIntakeRoutes(app, db);
   // Owned test databases also run native HTTP suites. Never inherit paid engine settings there.
@@ -248,6 +255,11 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   // Native materials are automatically catalogued even without capture or an
   // engine configuration. Absence/pause/failures remain explicit status.
   if (ownsDb) {
+    if (process.env.TSP_AGENT_SLEEP_IDLE_MINUTES !== '0') registerBackgroundLoop(app, {
+      intervalMs: 30_000,
+      run: () => processNextAgentSleep(db),
+      onError: () => app.log.warn('Agent work consolidation unavailable'),
+    });
     registerBackgroundLoop(app, {
       intervalMs: 3000,
       run: () => maintainProjectMaterialIndexes(db, memoryEngines),

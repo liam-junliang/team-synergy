@@ -81,7 +81,7 @@ test('工作区复用响应式标题，中文正文不混用装饰性英文标�
   assert.match(css, /\.ui-page-title\s*\{[^}]*text-xl[^}]*sm:text-2xl/);
   assert.match(css, /\.ui-page-description\s*\{[^}]*text-sm/);
   for (const page of ['AccountWorkbench', 'AccountClosurePanel', 'AdminWorkspace', 'AgentFleetWorkbench',
-    'AgentWorkspace', 'App', 'ArchitectureWorkbench', 'DefectsWorkbench', 'DesignWorkbench', 'IntakeWorkbench',
+    'ResourceLibrary', 'App', 'ArchitectureWorkbench', 'DefectsWorkbench', 'DesignWorkbench', 'IntakeWorkbench',
     'MemoryCenterWorkbench', 'ProjectDocumentsWorkbench', 'ProjectHandoversWorkbench', 'ProjectOverviewWorkbench',
     'RequirementsWorkbench', 'TeamsWorkspace', 'TestingWorkbench']) {
     const file = await source('../src/' + page + '.tsx');

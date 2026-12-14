@@ -33,6 +33,17 @@ services:
       TSP_AUTO_MIGRATE: "false"
       NODE_ENV: production
       TSP_WEB_ORIGIN: ${TSP_WEB_ORIGIN:-http://localhost:5173}
+      TSP_MEMORY_ENABLED: ${TSP_MEMORY_ENABLED:-0}
+      TSP_MEMORY_PROVIDER: ${TSP_MEMORY_PROVIDER:-openai-compatible}
+      TSP_MEMORY_BASE_URL: ${TSP_MEMORY_BASE_URL:-}
+      TSP_MEMORY_MODEL: ${TSP_MEMORY_MODEL:-}
+      TSP_MEMORY_JSON_MODE: ${TSP_MEMORY_JSON_MODE:-1}
+      TSP_MEMORY_API_KEY: ${TSP_MEMORY_API_KEY:-}
+      TSP_MEMORY_API_KEY_FILE: ${TSP_MEMORY_API_KEY_FILE:-}
+      TSP_MEMORY_SECRET_KEY_FILE: /home/node/.team-synergy/memory-model.key
+      TSP_AGENT_SLEEP_IDLE_MINUTES: ${TSP_AGENT_SLEEP_IDLE_MINUTES:-30}
+    volumes:
+      - api-private:/home/node/.team-synergy
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -54,3 +65,4 @@ services:
     restart: unless-stopped
 volumes:
   database:
+  api-private:

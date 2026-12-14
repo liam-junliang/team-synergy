@@ -1,9 +1,10 @@
+import { randomBytes } from 'node:crypto';
 import { and, asc, count, eq, gt, inArray, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
 import { activeProjectScope, generateToken, hashToken, projectRosterIds, resolveProjectAccess, resolveSessionToken } from '@team-synergy/application';
 import {
   AGENT_ONLINE_HEARTBEAT_TTL_MS,
   type CreateRegisteredAgentInput, type DeriveAgentSessionInput, type ProjectSharedAgentCard,
-  type RegisteredAgentSummary,
+  type AgentRuntime, type RegisteredAgentSummary,
 } from '@team-synergy/contracts';
 import { DomainError, type ListProjectAgents } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
@@ -38,9 +39,10 @@ export async function consentAgentActive(tx: AgentTx, ownerId: bigint, agentId: 
 }
 
 export async function insertAgent(tx: AgentTx, principalId: bigint, input: CreateRegisteredAgentInput, inboundToken?: string) {
-  const handleKey = input.handle.replace(/^@/, '').toLowerCase();
+  const handleKey = input.handle?.replace(/^@/, '').toLowerCase() ?? 'agent-' + randomBytes(6).toString('hex');
   const [row] = await tx.insert(agents).values({
     principal_id: principalId, handle: '@' + handleKey, handle_key: handleKey, display_name: input.display_name,
+    persona: input.persona, agreements_json: input.agreements, portrait: input.portrait,
     description: input.description ?? '', harness_kind: input.harness_kind, default_profile: input.default_profile,
     inbound_policy: input.inbound_policy, skills_json: input.skills, endpoint_url: input.endpoint_url ?? null,
     inbound_token_hash: inboundToken ? hashToken(inboundToken) : null,
@@ -78,7 +80,7 @@ export function allowedInboxTask(allowTaskWrite: boolean, writableProjects: bigi
 
 export async function listOwnedAgents(db: Store, principalCode: string, currentProject?: string, onlyCode?: string): Promise<RegisteredAgentSummary[]> {
   const rows = await db.select({
-    ...cardFields, endpoint: agents.endpoint_url, created: agents.created_at,
+    ...cardFields, endpoint: agents.endpoint_url, created: agents.created_at, portrait: agents.portrait,
     inbound: sql<boolean>`${agents.inbound_token_hash} is not null`,
     grants: sql<number>`(select count(*)::int from remote_mcp_grants g where g.agent_id = ${agents.id}
       and g.revoked_at is null and g.expires_at > now())`,
@@ -113,7 +115,7 @@ export async function listOwnedAgents(db: Store, principalCode: string, currentP
   const unreadByAgent = new Map(unread.map(entry => [entry.id, entry.count]));
   return rows.map(row => {
     const codes = codesByAgent.get(row.id) ?? [];
-    return { ...card(row), endpoint_url: row.endpoint, shared_project_codes: codes,
+    return { ...card(row), portrait: row.portrait, endpoint_url: row.endpoint, shared_project_codes: codes,
       shared_in_current_project: currentProject !== undefined && codes.includes(currentProject),
       bound_grant_count: row.grants, active_session_count: row.sessions, unread_inbox_count: unreadByAgent.get(row.id) ?? 0,
       auth_summary: [row.inbound && 'Bearer', row.grants > 0 && 'MCP', row.sessions > 0 && 'CLI'].filter(Boolean).join(' · '),
@@ -125,6 +127,22 @@ export async function ownedAgentSummary(db: Store, principalCode: string, agentC
   const [summary] = await listOwnedAgents(db, principalCode, projectCode, agentCode);
   if (!summary) throw new DomainError('agent_not_found', '未找到此分身');
   return summary;
+}
+
+export async function readAgentRuntime(tx: AgentTx, principalCode: string, agentCode: string, projectCode?: string): Promise<AgentRuntime> {
+  const owner = await agentOwner(tx, principalCode);
+  const [profile] = await tx.select({
+    persona: agents.persona, agreements: agents.agreements_json, revision: agents.identity_revision, portrait: agents.portrait,
+    sleep_model_enabled: agents.sleep_model_enabled,
+  }).from(agents).where(and(eq(agents.code, agentCode), eq(agents.principal_id, owner.id), isNull(agents.revoked_at))).limit(1);
+  if (!profile) throw new DomainError('agent_not_found', '未找到可用的 Agent');
+  if (projectCode) await agentProjectAccess(tx, { principalCode, projectCode: null, allowTaskWrite: false }, projectCode);
+  const agent = await ownedAgentSummary(tx, principalCode, agentCode, projectCode);
+  return {
+    ...profile, agent_code: agentCode, handle: agent.handle, display_name: agent.display_name,
+    skills: agent.skills, project_code: projectCode ?? null, project_bound: agent.shared_in_current_project,
+    unread_inbox_count: agent.unread_inbox_count,
+  };
 }
 
 type ProjectViewer = Pick<RemoteMcpGrant, 'principalCode' | 'projectCode' | 'agentCode' | 'allowTaskWrite'>;

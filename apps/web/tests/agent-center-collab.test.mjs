@@ -67,7 +67,7 @@ function assertCacheTime(client, queryKey) {
 
 const ok = data => new Response(JSON.stringify({ ok: true, data }), { headers: { 'Content-Type': 'application/json' } });
 
-test('Agent Center renders five workspaces and preserves context when switching tabs', () => {
+test('Agent Center keeps three workspaces and preserves context separately from the library', () => {
   const params = new URLSearchParams({ project: project.code, team: project.team_code, return: returnPath });
   const path = `/agent/collab?${params}&thread=PRIVATE-THREAD&scope=private`;
   const route = routing.parseWorkspacePath(path);
@@ -84,10 +84,8 @@ test('Agent Center renders five workspaces and preserves context when switching 
       href: match[1].replaceAll('&amp;', '&'), current: match[2].includes('aria-current="page"'), label: match[3],
     }));
     assert.deepEqual(links, [
-      { href: `/agent/collab?${params}`, current: true, label: '协作记录' },
       { href: `/agent/fleet?${params}`, current: false, label: '我的 Agent' },
-      { href: `/agent/skills?${params}`, current: false, label: '技能库' },
-      { href: `/agent/plugins?${params}`, current: false, label: '插件' },
+      { href: `/agent/collab?${params}`, current: true, label: '协作记录' },
       { href: `/agent/memory?${params}`, current: false, label: '记忆' },
     ]);
     assert.ok(html.includes(`href="${returnPath}"`));
@@ -101,6 +99,8 @@ test('legacy Agent entry points replace their URLs while authorization routes st
   const request = 'a'.repeat(64);
   for (const [source, target] of [
     ['/agent', '/agent/collab'],
+    [`/agent/skills?${context}&skill_view=shared`, `/library/skills?${context}&skill_view=shared`],
+    ['/agent/plugins?view=my#details', '/library/plugins?view=my#details'],
     [`/agent/connect?${context}#setup`, `/agent/fleet?${context}&drawer=connect#setup`],
     ['/agent/guide', '/agent/fleet?drawer=guide'],
     ['/account/memory', '/agent/memory'],

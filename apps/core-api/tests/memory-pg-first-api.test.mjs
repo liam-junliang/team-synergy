@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { reconcileProjectMaterialIndexes } from '@team-synergy/application';
 import { withIntegrityFixture } from '../../../scripts/orphan-fixture.mjs';
 import { processNextMemoryCapture } from '../dist/memory-capture-queue.js';
@@ -24,6 +29,63 @@ async function setup(db) {
   }
   return { q, project, owner, viewer, headers, base: `/projects/${project.code}/memory` };
 }
+
+test('select a gateway model, capture once and read back the preference with only PostgreSQL',
+  { skip: !database }, async t => withIntegrityFixture(database, 'pgmodel', async db => {
+    const calls = [];
+    const gateway = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      calls.push({ method: req.method, url: req.url, key: req.headers.authorization, body });
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(req.method === 'GET'
+        ? { data: [{ id: 'team/first' }, { id: 'team/second' }, { id: 'team/first' }, { id: 'bad\nid' }] }
+        : { choices: [{ message: { content: '{"items":[{"id":0,"label":"preference"}]}' } }] }));
+    });
+    gateway.listen(0, '127.0.0.1');
+    await once(gateway, 'listening');
+    t.after(() => gateway.close());
+    const config = {
+      TSP_MEMORY_ENABLED: '1', TSP_MEMORY_ENGINES_FILE: '', TSP_MEMORY_PROVIDER: 'openai-compatible',
+      TSP_MEMORY_BASE_URL: `http://127.0.0.1:${gateway.address().port}/v1/chat/completions`,
+      TSP_MEMORY_API_KEY: 'fixture-key', TSP_MEMORY_API_KEY_FILE: '', TSP_MEMORY_MODEL: '',
+    };
+    for (const [name, value] of Object.entries(config)) {
+      const previous = process.env[name];
+      process.env[name] = value;
+      t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+    }
+    const script = fileURLToPath(new URL('../dist/list-memory-models.js', import.meta.url));
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, [script]);
+    assert.equal(stderr, '');
+    assert.equal(stdout, 'team/first\nteam/second\n');
+    assert.deepEqual(calls, [{ method: 'GET', url: '/v1/models', key: 'Bearer fixture-key', body: '' }]);
+    process.env.TSP_MEMORY_MODEL = 'team/second';
+
+    const f = await setup(db);
+    const app = await buildServer({ db, logger: false });
+    try {
+      const headers = f.headers.owner;
+      const sourceText = '我习惯每次发布前核对数据库迁移。';
+      const enqueue = () => app.inject({ method: 'POST', url: f.base + '/capture-events', headers,
+        payload: { sessionId: 'gateway-session', eventId: 'ev-1', sourceText } });
+      assert.equal((await enqueue()).statusCode, 202);
+      assert.equal((await processNextMemoryCapture(db)).status, 'completed');
+      assert.equal((await enqueue()).json().data.status, 'completed');
+      assert.equal(await processNextMemoryCapture(db), null);
+      const list = await app.inject({ method: 'GET', url: '/memory/personal', headers });
+      assert.equal(list.json().data.items[0].text, sourceText);
+      const center = await app.inject({ method: 'GET', url: '/account/memory-center', headers });
+      assert.equal(center.json().data.model.provider, 'openai-compatible');
+      assert.equal(center.json().data.model.model, 'team/second');
+      assert.doesNotMatch(center.body, /fixture-key|127\.0\.0\.1|chat\/completions/);
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1].method, 'POST');
+      assert.equal(calls[1].url, '/v1/chat/completions');
+      assert.equal(calls[1].key, 'Bearer fixture-key');
+      assert.equal(JSON.parse(calls[1].body).model, 'team/second');
+    } finally { await app.close(); }
+  }));
 
 test('HTTP search supports zero-vector FTS + alternates, personal renew + revocation skip, and citation-checked digests',
   { skip: !database }, async () => withIntegrityFixture(database, 'pgfirsthttp', async db => {

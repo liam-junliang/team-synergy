@@ -1,4 +1,5 @@
 import type { MemoryModelObservation, MemoryModelStatus } from '@team-synergy/contracts';
+import { isMemoryModelId, memoryModelSettings } from './memory-model-config.js';
 
 // Service-process counters only. No source text, actor, URL, key or model output
 // is stored; completed capture jobs are never used as model-call evidence.
@@ -15,11 +16,11 @@ export function beginMemoryModelRequest() {
   };
 }
 
-export function memoryModelStatus(canViewServiceObservations: boolean): MemoryModelStatus {
-  const provider = process.env.TSP_MEMORY_PROVIDER ?? 'ollama', model = process.env.TSP_MEMORY_MODEL || 'hub-qwen2.5:latest';
-  return { provider: ['ollama', 'openai'].includes(provider) ? provider : 'invalid-configuration',
-    model: /^[a-zA-Z0-9._:/-]{1,160}$/u.test(model) ? model : 'invalid-configuration',
-    providerSource: process.env.TSP_MEMORY_PROVIDER === undefined ? 'default' : 'explicit',
-    modelSource: process.env.TSP_MEMORY_MODEL ? 'explicit' : 'default',
+export function memoryModelStatus(canViewServiceObservations: boolean, settings = memoryModelSettings()): MemoryModelStatus {
+  const { provider, model, source } = settings;
+  return { provider,
+    model: isMemoryModelId(model) ? model : 'invalid-configuration',
+    providerSource: source === 'admin' || process.env.TSP_MEMORY_PROVIDER !== undefined ? 'explicit' : 'default',
+    modelSource: source === 'admin' || process.env.TSP_MEMORY_MODEL?.trim() ? 'explicit' : 'default',
     observationScope: 'system_admin_only', ...(canViewServiceObservations ? { observation: { ...observation } } : {}) };
 }

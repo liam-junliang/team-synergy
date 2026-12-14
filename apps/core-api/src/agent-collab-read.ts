@@ -173,6 +173,7 @@ export async function threadDetail(db: AccessDb, actor: Actor, thread: Thread): 
     for (const message of messages) message.citations = message.citations.filter(item => current.has(item.source_citation));
   }
   const nodes = await rows<CollabTopologyNode>(db, sql`select a.code as agent_code, a.handle, a.display_name, u.code as owner_user_code,
+    case when a.principal_id=${actor.id} then a.portrait end as portrait,
     u.display_name as owner_display_name, coalesce(a.revoked_at is null and a.last_heartbeat_at >= now() -
     (${AGENT_ONLINE_HEARTBEAT_TTL_MS} * interval '1 millisecond'), false) as online, a.default_profile as profile
     from a2a_threads t join registered_agents a on a.id in (${participatingAgents}) join users u on u.id=a.principal_id

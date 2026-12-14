@@ -22,6 +22,7 @@ If your team already has a site, sign in with the account provided by the admini
 | --- | --- |
 | Track work, assign tasks, review evidence and maintain documents | Use the web workspace on its own |
 | Read project sources, discover tools or collaborate through a remote MCP host | Add the site's HTTP Connector and authorize through OAuth. Grant write scopes only as needed |
+| Keep a personality, equip published skills and resume a work thread | Choose **My agents** in the Agent center. Run `tsp agent use HANDLE --codex` in the working directory. [Setup and sleep settings](docs/91-agent-studio.md) |
 | Use local Git repositories, worktrees, skills or optional session capture | Authorize the local `tsp` CLI. Enable capture separately if desired |
 | Expose local knowledge tools or use a named agent identity for messaging | Start `tsp mcp` for local knowledge or `tsp mcp --agent HANDLE` for collaboration. Use the CLI or HTTP Connector for a project delivery brief |
 | Coordinate two agents | Register and connect each identity in My agents. For private conversations use two identities on your account with account-scoped access. For project work share both identities with the project, then use the conversation directory to check them |

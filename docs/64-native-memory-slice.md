@@ -20,11 +20,14 @@
 
 ## 用本地开发实例试用
 
+下例复现早期的本机 Ollama 试点。资源有限的服务器可直接使用[在线模型与 PostgreSQL 检索](83-server-deployment-and-migration.md#低配服务器的记忆模型配置)。
+
 1. 使用独立开发数据库，安装仓库现有依赖，运行 `pnpm build`。持久层新增迁移 `0053` 和 `0054`。启动 core-api 前为该进程设置以下变量。试点路由默认关闭。
 
 ~~~powershell
 $env:TSP_MEMORY_ENABLED = '1'
 $env:TSP_DATABASE_URL = '<隔离开发库连接串>'
+$env:TSP_MEMORY_PROVIDER = 'ollama'
 $env:TSP_MEMORY_MODEL = 'hub-qwen2.5:latest'
 $env:TSP_MEMORY_ENGINES_FILE = 'C:/private/tsp-memory-engines.json'
 pnpm --filter @team-synergy/core-api start

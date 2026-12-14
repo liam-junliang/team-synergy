@@ -98,7 +98,7 @@ export async function retryMemoryCapture(db: Db, actor: Actor, captureCode: stri
 }
 
 /** One durable event per session at a time. Model work stays outside DB locks. */
-export async function processNextMemoryCapture(db: Db, extract = extractMemoryParts) {
+export async function processNextMemoryCapture(db: Db, extract = (text: string) => extractMemoryParts(text, db)) {
   await db.$client.query(`update memory_capture_jobs set status='failed',last_error_code='memory_capture_failed',
     lease_until=null,updated_at=now() where status='processing' and lease_until<now() and attempts>=5`);
   const { rows } = await db.$client.query<Job & { payload_json: string; principal: string; project: string }>(`

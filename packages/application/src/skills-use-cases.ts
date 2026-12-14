@@ -1,5 +1,5 @@
-import { and, desc, eq, isNull } from 'drizzle-orm';
-import { schema, type Db } from '@team-synergy/persistence';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { schema } from '@team-synergy/persistence';
 import { DomainError, toAuditEvent } from '@team-synergy/domain';
 import type { ProjectSkills, SkillCreateInput, SkillDetail, SkillInstallInput, SkillPackage, SkillReviseInput, SkillRevision, SkillScope, SkillShare, SkillShareInput, SkillSummary } from '@team-synergy/contracts';
 import { assertProjectAccess, isProjectManager, resolveTeamRole, type AccessDb } from './project-access.js';
@@ -10,8 +10,9 @@ import { lockSkillReadScopes, lockSkillScope, skillByCode, skillPrincipal, skill
 import { projectSkillManifest, resolveRunSkillManifest } from './skills-run.js';
 
 type Actor = { principalCode: string };
-type Catalog = Actor & { teamCode?: string; projectCode?: string; view?: 'owned' | 'available' | 'shared'; query?: string };
-export function createSkillsUseCases(db: Db) {
+type CatalogFilter = Actor & { query?: string; codes?: string[] };
+type Catalog = CatalogFilter & { teamCode?: string; projectCode?: string; view?: 'owned' | 'available' | 'shared' };
+export function createSkillsUseCases(db: AccessDb) {
   async function result<T>(work: () => Promise<T>): Promise<TaskResult<T>> { try { return { ok: true, data: await work() }; } catch (error) { return fail(error); } }
   async function audit(tx: AccessDb, skill: SkillRow, principalId: bigint, action: string, payload: Record<string, unknown>) {
     await insertAudit(tx, toAuditEvent({ entity_type: 'skill', entity_id: skill.id, principal_id: principalId,
@@ -74,10 +75,11 @@ export function createSkillsUseCases(db: Db) {
       return detail(tx, cmd.code, principal.id, cmd.projectCode);
     }); });
   }
-  function listPlatformSkills(cmd: Actor & { query?: string }) {
+  function listPlatformSkills(cmd: CatalogFilter) {
     return result(async () => {
       const principal = await skillPrincipal(db, cmd.principalCode);
-      const rows = await db.select().from(schema.skills).where(eq(schema.skills.scope_type, 'platform')).orderBy(desc(schema.skills.updated_at));
+      const rows = await db.select().from(schema.skills).where(and(eq(schema.skills.scope_type, 'platform'),
+        cmd.codes && inArray(schema.skills.code, cmd.codes))).orderBy(desc(schema.skills.updated_at));
       const output: SkillSummary[] = [];
       for (const skill of rows) {
         const visible = await skillVisibleRevisions(db, skill, principal.id);
@@ -98,7 +100,8 @@ export function createSkillsUseCases(db: Db) {
       if (type === 'team') {
         if (!await resolveTeamRole(db, scope.id, principal.id)) throw new DomainError('skill_forbidden', '只有团队成员可以查看团队技能库');
       } else await assertProjectAccess(db, scope.id, principal.id);
-      const skills = await db.select().from(schema.skills).orderBy(desc(schema.skills.updated_at)); const output: SkillSummary[] = [];
+      const skills = await db.select().from(schema.skills).where(cmd.codes && inArray(schema.skills.code, cmd.codes))
+        .orderBy(desc(schema.skills.updated_at)); const output: SkillSummary[] = [];
       const [project] = type === 'project' ? await db.select().from(schema.projects).where(eq(schema.projects.id, scope.id)).limit(1) : [];
       for (const skill of skills) {
         const own = skill.scope_type === type && skill.scope_id === scope.id;

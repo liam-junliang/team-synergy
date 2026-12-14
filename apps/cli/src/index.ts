@@ -100,7 +100,7 @@ program.hook('preAction', async (rootProgram, command) => {
   if (rootProgram.opts<{ timing?: boolean }>().timing) enableCliTiming(true);
   // Rejected drafts and local recovery must not trigger an unrelated update check.
   if (command.parent?.name() === 'task' && ['create', 'recover'].includes(command.name())) return;
-  if (!['update', 'version', 'mcp', 'tspd', 'doctor'].includes(command.name())) await notifyCliUpdate();
+  if (!['update', 'version', 'mcp', 'tspd', 'doctor', 'codex-hook'].includes(command.name())) await notifyCliUpdate();
 });
 
 // ---- 全局配置：身份、数据库、仓库与工作区根 ----

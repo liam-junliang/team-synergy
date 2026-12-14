@@ -18,6 +18,8 @@ import { useLocale } from './useLocale';
 import { useDraftGuard } from './useDraftGuard';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { navigateWorkspace } from './workspaceNavigation';
+import { AgentStudio, FirstCompanion } from './AgentStudio';
+import { portrait } from './agentPortrait';
 import { AgentStarter, ProjectStart, safeCode, type ProjectDiscovery } from './AgentStarter';
 import { agentCollabWorkspacePath, agentFleetWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 
@@ -26,6 +28,7 @@ interface AgentFleetProps {
   retryProjects?: () => void;
   user: AuthUser;
   project?: ProjectSummary;
+  projects?: ProjectSummary[];
   route: WorkspaceRoute;
   connection: (agent?: RegisteredAgentSummary, identityPaused?: boolean) => ReactNode;
   guide: ReactNode;
@@ -39,10 +42,13 @@ export function AgentFleetWorkbench(props: AgentFleetProps) {
   return <AgentFleet key={props.user.code} {...props} />;
 }
 
-function AgentFleet({ user, project, discovery, retryProjects, route, connection, guide }: AgentFleetProps) {
+function AgentFleet({ user, project, projects, discovery, retryProjects, route, connection, guide }: AgentFleetProps) {
   useLocale();
   const queryClient = useQueryClient();
   const [createOpen, setCreateOpen] = useState(false);
+  const [layout, setLayout] = useState<'gallery' | 'list'>('gallery');
+  const [selected, setSelected] = useState<string>();
+  const [equipmentFor, setEquipmentFor] = useState<string>();
   const [createdCode, setCreatedCode] = useState<string>();
   const [agentCardCode, setAgentCardCode] = useState<string>();
   const fleet = useQuery({
@@ -58,6 +64,7 @@ function AgentFleet({ user, project, discovery, retryProjects, route, connection
     .filter(agent => agent.owner_user_code === user.code && safeCode(agent.agent_code));
   const newest = agents.find(agent => agent.agent_code === createdCode);
   const cards = newest ? [newest, ...agents.filter(agent => agent !== newest)] : agents;
+  const active = cards.find(agent => agent.agent_code === selected) ?? cards.find(item => !item.revoked_at) ?? cards[0];
   const target = route.agentConnectCode;
   const connecting = target && safeCode(target) ? agents.find(agent =>
     agent.agent_code === target && !agent.revoked_at && (project
@@ -85,23 +92,36 @@ function AgentFleet({ user, project, discovery, retryProjects, route, connection
 
   return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50">
     <div className="mx-auto max-w-7xl space-y-5 px-4 py-5 sm:px-6">
-      <header className="flex flex-wrap items-start justify-between gap-4">
+      <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="ui-page-title">{t('我的 Agent')}</h1>
-          <p className="ui-page-description">{t('查看项目和待办无需创建分身。需要以独立身份收发协作消息时，再创建分身。')}</p>
+          {!agents.length && <p className="ui-page-description">{t('查看项目和待办无需创建分身。需要以独立身份收发协作消息时，再创建分身。')}</p>}
         </div>
-        <div className="flex flex-wrap gap-2">
-          <a className="ui-button ui-button-primary" href={agentFleetWorkspacePath(route, { drawer: 'connect' })}>{t('接入 Agent')}</a>
+        <div className="order-last flex flex-wrap items-center gap-2 sm:order-none sm:ml-auto">
+          {cards.length > 0 && <div role="group" className="studio-mode" aria-label={t('显示方式')}>
+            <button type="button" aria-pressed={layout === 'gallery'} onClick={() => setLayout('gallery')}>{t('画廊')}</button>
+            <button type="button" aria-pressed={layout === 'list'} onClick={() => { setEquipmentFor(undefined); setLayout('list'); }}>{t('列表')}</button>
+          </div>}
+          <a className="ui-button ui-button-secondary" href={agentFleetWorkspacePath(route, { drawer: 'connect' })}>{t('接入 Agent')}</a>
           <a className="ui-button ui-button-secondary" href={agentFleetWorkspacePath(route, { drawer: 'guide' })}>{t('工具使用指南')}</a>
-          <button type="button" className="ui-button ui-button-secondary" onClick={() => setCreateOpen(true)}>{t('创建 Agent 分身')}</button>
         </div>
+        {cards.length > 0 && <button type="button" className="ui-button ui-button-primary" onClick={() => setCreateOpen(true)}>
+          <span aria-hidden="true">＋</span>{t('创建 Agent 分身')}
+        </button>}
       </header>
       {fleet.isError && <div className="space-y-2">
         <SkillError error={fleet.error} />
         <button type="button" className="ui-button ui-button-secondary" onClick={() => void fleet.refetch()}>{t('重试')}</button>
       </div>}
       {fleet.isPending && <p role="status" className="text-sm text-slate-600">{t('正在读取 Agent 分身…')}</p>}
-      {fleet.isSuccess && agents.length > 0 && <>
+      {fleet.isSuccess && active && layout === 'gallery' && <AgentStudio
+        context={equipmentFor === active.agent_code ? { ...route, agentPanel: 'equipment' } : route} onFork={code => { setCreatedCode(code); setSelected(code); }}
+        key={[active.agent_code, route.agentPanel, route.skillCode, route.skillRevision].join(':')} agent={active} roster={cards} projects={projects}
+        select={code => { setEquipmentFor(undefined); setSelected(code); }} project={project} refresh={refreshFleet} justCreated={active === newest}>
+        <FleetAgentCard route={route} justCreated={false} agent={active} project={project} refresh={refreshFleet}
+          onPreview={() => setAgentCardCode(active.agent_code)} />
+      </AgentStudio>}
+      {fleet.isSuccess && agents.length > 0 && layout === 'list' && <>
         <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           {stats.map(stat => <div key={stat.label} className="rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
             <dt className="break-words text-sm text-slate-600">{stat.label}</dt>
@@ -110,9 +130,15 @@ function AgentFleet({ user, project, discovery, retryProjects, route, connection
         </dl>
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           {cards.map(agent => <FleetAgentCard key={`${project?.code ?? ''}:${agent.agent_code}`} route={route} justCreated={agent === newest}
-            agent={agent} project={project} refresh={refreshFleet} onPreview={() => setAgentCardCode(agent.agent_code)} />)}
+            agent={agent} project={project} refresh={refreshFleet} onPreview={() => setAgentCardCode(agent.agent_code)}
+            onOpen={equip => {
+              setSelected(agent.agent_code);
+              setEquipmentFor(equip ? agent.agent_code : undefined);
+              setLayout('gallery');
+            }} />)}
         </div>
       </>}
+      {fleet.isSuccess && !agents.length && target === undefined && <FirstCompanion create={() => setCreateOpen(true)} />}
       {fleet.isSuccess && !agents.length && target === undefined && <section className="ui-surface grid gap-5 p-4 sm:p-6 lg:grid-cols-2">
         <div className="space-y-4 text-sm text-slate-600">
           <h2 className="ui-section-title">{t('第一次使用')}</h2>
@@ -146,19 +172,22 @@ function AgentFleet({ user, project, discovery, retryProjects, route, connection
     </FleetDrawer>}
     {createOpen && <CreateAgentDialog onClose={() => setCreateOpen(false)} refresh={refreshFleet} onCreated={agent => {
       setCreatedCode(agent.agent_code);
+      setSelected(agent.agent_code);
+      setLayout('gallery');
       setCreateOpen(false);
     }} />}
     {agentCard && <AgentCardPreview userCode={user.code} agent={agentCard} onClose={() => setAgentCardCode(undefined)} />}
   </main>;
 }
 
-function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview }: {
+function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview, onOpen }: {
   justCreated: boolean;
   agent: RegisteredAgentSummary;
   route: WorkspaceRoute;
   project?: ProjectSummary;
   refresh: () => Promise<void>;
   onPreview: () => void;
+  onOpen?: (equip: boolean) => void;
 }) {
   const notice = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
@@ -183,11 +212,17 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
     drawer: 'connect', agentCode: agent.agent_code, setup: localSession ? 'local' : undefined,
   });
 
-  return <article className="min-w-0 space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
-    <header className="flex flex-wrap items-start justify-between gap-3">
-      <div className="min-w-0">
+  return <article className="flex min-w-0 flex-col gap-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+    <header className="flex flex-wrap items-center justify-between gap-3">
+      {onOpen && <button type="button" aria-label={t('在画廊查看 {name}', { name: agent.display_name })}
+        className="shrink-0 rounded-2xl bg-slate-50 p-1 hover:bg-indigo-50" onClick={() => onOpen(false)}>
+        <img alt="" src={`/agent/companion-${portrait(agent)}.webp`} width="52" height="52" />
+      </button>}
+      <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="break-all font-bold text-slate-950">{agent.display_name}</h2>
+          <h2 className="break-all text-base font-bold text-slate-950">
+            {onOpen ? <button type="button" className="text-left hover:underline" onClick={() => onOpen(false)}>{agent.display_name}</button> : agent.display_name}
+          </h2>
           <code className="break-all rounded bg-cyan-50 px-2 py-0.5 text-xs text-cyan-900">{agent.handle}</code>
           <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{t(agentProfileLabels[agent.default_profile])}</span>
         </div>
@@ -239,9 +274,10 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
     </div>
     <SkillError error={policy.error ?? binding.error} />
     {!agent.revoked_at && <AgentPolicyHint />}
-    {!agent.revoked_at && <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-slate-100 pt-3 empty:hidden">
+    {!agent.revoked_at && <div className="mt-auto flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-slate-100 pt-3 empty:hidden">
       {project?.status === 'active' && !agent.shared_in_current_project && !binding.isPending &&
         <p className="ui-help">{t('共享后，项目成员可找到此分身。分身可在你的授权范围内读取项目、收发协作消息。')}</p>}
+      {onOpen && <button type="button" className="ui-next-action" onClick={() => onOpen(true)}>{t('配置技能')}</button>}
       {!binding.isPending && <>
         <a className="ui-next-action" href={connect}>
           {t(localSession ? '核对本机分身' : inProject ? agent.bound_grant_count > 0 ? '查看分身连接' : '接入此分身'
@@ -295,9 +331,9 @@ function CreateAgentDialog({ onClose, refresh, onCreated }: { onClose: () => voi
   }
 
   return <WorkspaceDialog id="create-registered-agent" title={t('创建 Agent 分身')}
-    description={t('分身默认仅自己可见。创建后可直接接入，也可共享给项目成员。')} onClose={dismiss} size="wide" dismissDisabled={create.isPending}>
+    description={t('只需名字，标识自动生成，默认仅自己可见。')} onClose={dismiss} size="wide" dismissDisabled={create.isPending}>
     <form className="space-y-4" onSubmit={submit} onChange={() => { setDirty(true); setInvalid(false); }}>
-      <AgentRegistrationFields disabled={create.isPending} />
+      <AgentRegistrationFields disabled={create.isPending} onUseExample={() => setDirty(true)} />
       {invalid && <p role="alert" className="text-sm text-rose-700">{t('请填写分身名称，并按下方提示检查标识和技能标签。')}</p>}
       <SkillError error={create.error} />
       <div className="flex flex-wrap justify-end gap-2">

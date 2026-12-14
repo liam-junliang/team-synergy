@@ -182,10 +182,10 @@ test('the owner can read personal memory while capture is disabled', { skip: !da
 });
 
 test('public model settings reveal current explicit/default configuration but never keys or endpoints; injected probes are not service calls', async t => {
-  const names = ['TSP_MEMORY_PROVIDER', 'TSP_MEMORY_MODEL', 'TSP_MEMORY_BASE_URL', 'TSP_MEMORY_API_KEY'];
+  const names = ['TSP_MEMORY_PROVIDER', 'TSP_MEMORY_MODEL', 'TSP_MEMORY_BASE_URL', 'TSP_MEMORY_API_KEY', 'TSP_MEMORY_API_KEY_FILE'];
   const previous = Object.fromEntries(names.map(name => [name, process.env[name]]));
   t.after(() => { for (const name of names) { if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name]; } });
-  delete process.env.TSP_MEMORY_PROVIDER; delete process.env.TSP_MEMORY_MODEL;
+  for (const name of names) delete process.env[name];
   const defaults = memoryModelStatus(false); assert.equal(defaults.provider, 'ollama'); assert.equal(defaults.providerSource, 'default'); assert.equal(defaults.modelSource, 'default');
   Object.assign(process.env, { TSP_MEMORY_PROVIDER: 'openai', TSP_MEMORY_MODEL: 'officeace/deepseek-v4.1-flash', TSP_MEMORY_BASE_URL: 'http://127.0.0.1:3425/v1', TSP_MEMORY_API_KEY: 'DO_NOT_RETURN_THIS' });
   const before = memoryModelStatus(true).observation;

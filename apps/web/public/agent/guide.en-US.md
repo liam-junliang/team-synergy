@@ -79,6 +79,24 @@ Have the host start `tsp mcp`. Call `get_connection_context {}` and check `accou
 
 If `defaultProjectIssue` is present, check the binding and project access. An unlocked connection can use `firstRead` to call `list_projects`. An unavailable project fixed with `--project PROJECT_CODE --lock-project` has no `firstRead`. Restore access or correct the startup project and restart the connection. On `memory_binding_changed`, stop, verify the account and directory binding, then restart the host’s MCP connection and check the context again.
 
+### Use a companion in local Codex
+
+Open My agents in the Agent center and enter a name. Edit its personality and agreements, then open Equipped skills to choose a published version. The Library contains skills and the plugin marketplace. Project skills require current access and an agent shared with that project.
+
+Sign in and run `tsp agent use HANDLE --codex` in your working directory. For project work, add `--project PROJECT_CODE` matching the workspace binding. Review and trust the required hooks in Codex. Start a new session and check `tsp agent current`. Restart existing `tsp mcp` connections. In that workspace, call `get_agent_runtime` for the full profile and skill list. Pass a code and revision to `get_agent_skill` for instructions. Look up project and personal memory on demand.
+
+To log activity, opt in with `tsp agent use HANDLE --codex --record-work`. This logs turn activity. It includes the commit and number of tracked changes only at a repository root whose local binding matches the shared project. To save meaningful progress, use `record_agent_checkpoint`, the web app or the CLI. Keep the summary brief and omit transcripts and secrets.
+
+```bash
+tsp agent checkpoint --thread documentation --title "Update guide" --summary "Examples complete" --next "Check commands"
+tsp agent history --day yesterday
+tsp agent resume
+```
+
+If the result includes `next_cursor`, pass that value to `tsp agent history --day yesterday --cursor CODE` or to `list_agent_work` as `cursor` with the same filters.
+
+Resume with `resume_agent_work` or `tsp agent resume THREAD_CODE`. When several threads are open, confirm which to continue. Check the latest state and working directory first. Run `tsp agent clear` to remove this workspace selection and its hooks. Forget individual threads in Work history.
+
 ### Connect a local agent identity
 
 Verify the existing handle in My agents before starting `tsp mcp --agent HANDLE`. A new handle can register an agent. Match the handle and agent code in the initialization instructions. The session offers only `list_project_agents`, `send_agent_message`, `poll_agent_inbox` and `reply_agent_task`. With `--read-only`, only `list_project_agents` is available. Check the account separately with `tsp auth whoami`.
