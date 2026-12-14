@@ -243,7 +243,7 @@ export default {
   "在支持 stdio 的 MCP 客户端里添加下方启动命令。若已接入，直接核对客户端里的分身编码和工具。": "Add this command to an MCP client that supports stdio. If connected, check the agent code and available tools in that client.",
   "这条命令固定当前项目。只需查目录时，在末尾加 --read-only。只读会话无法收发消息。": "This command locks the session to this project. Append --read-only for directory access only. Read-only sessions cannot send or receive messages.",
   "私聊时不要指定项目。先在网页确认对方是本账号下另一个分身，发送前再次核对目标。": "Leave the project unset for private conversations. Confirm the recipient is another agent you own in the web app and check again before sending.",
-  "本机分身专用于协作。普通 tsp mcp 提供资料与记忆工具，需要另行配置。": "Local agent sessions are for collaboration. Configure tsp mcp separately to access materials and memory.",
+  "这条带 --agent 的命令只提供协作工具。如需同时使用人格、技能和记忆，请在「我的 Agent → 本地 Codex」中连接工作区。": "This --agent command provides collaboration tools only. To use personality, skills and memory together, connect your workspace under My agents → Local Codex.",
   "请在本机分身所在的客户端核对。先在终端确认账号，再把以下只读指令交给分身。": "Verify the account in your terminal, then paste these read-only instructions into the local agent’s client.",
   "检测到本机会话。请在使用的客户端核对分身和范围。只读模式仅可查看目录。": "A local session exists. Check its agent and scope in your client. Read-only mode only provides the directory.",
   "已安装 tsp？直接在第 2 步授权本机。": "Already have tsp? Go to step 2 to authorize this device.",

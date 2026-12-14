@@ -246,6 +246,7 @@ export interface MemoryModelStatus {
   observationScope: 'system_admin_only'; observation?: MemoryModelObservation;
 }
 export interface MemoryCenterView {
+  sleepIdleMinutes?: number;
   ownerCode: string;
   projects: Array<{ code: string; name: string; status: string; indexes: number; syncedIndexes: number }>;
   personal: { active: number; withdrawn: number; total: number };

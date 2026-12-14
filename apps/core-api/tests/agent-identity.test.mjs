@@ -35,6 +35,50 @@ async function fixture(t) {
   return { db, app, user, other, project, call, derive };
 }
 
+test('a name creates an independent identity and a versioned private runtime across devices', async t => {
+  const { call, project, derive } = await fixture(t);
+  const make = await call('POST', '/agents', 'alice-token', { display_name: '阿澈' });
+  assert.equal(make.statusCode, 201, make.body);
+  const { agent, inbound_token } = make.json().data;
+  assert.equal(inbound_token, undefined);
+  assert.match(agent.handle, /^@[a-z0-9][a-z0-9._/-]+$/u);
+  assert.equal(agent.default_profile, 'general');
+  assert.equal(agent.harness_kind, 'custom');
+  assert.deepEqual(agent.shared_project_codes, []);
+  const path = '/agents/' + agent.agent_code;
+  const view = path + '/runtime?project=' + project.code;
+  const read = async () => (await call('GET', view, 'alice-token')).json().data;
+  assert.equal((await read()).project_bound, false);
+  assert.equal((await read()).sleep_model_enabled, false);
+  const changes = { persona: '先找反例，再提出建议。', agreements: ['记得先核对部署目标'], skills: ['writing', 'testing'], sleep_model_enabled: true };
+  assert.equal((await call('PATCH', path, 'alice-token', changes)).statusCode, 400);
+  const save = await call('PATCH', path, 'alice-token', { ...changes, base_revision: 1 });
+  assert.equal(save.statusCode, 200, save.body);
+  assert.equal((await call('PATCH', path, 'alice-token', { ...changes, base_revision: 1 })).statusCode, 409);
+  assert.equal((await call('PUT', '/projects/' + project.code + path + '/binding', 'alice-token', { enabled: true })).statusCode, 200);
+  const runtime = await read();
+  assert.equal(runtime.revision, 2);
+  assert.equal(runtime.project_bound, true);
+  assert.equal(runtime.persona, changes.persona);
+  assert.deepEqual(runtime.agreements, changes.agreements);
+  assert.deepEqual(runtime.skills, changes.skills);
+  assert.equal(runtime.sleep_model_enabled, true);
+  const other = await call('GET', view, 'bob-token');
+  assert.equal(other.statusCode, 404);
+  const directory = await call('GET', '/projects/' + project.code + '/agents', 'bob-token');
+  assert.equal(directory.statusCode, 200);
+  assert.match(directory.body, /阿澈/);
+  assert.doesNotMatch(directory.body, /反例|部署目标|agreements|sleep_model|persona/);
+  const local = await derive(agent.handle);
+  assert.equal(local.agent.agent_code, agent.agent_code);
+  assert.doesNotMatch(JSON.stringify(local), /反例|部署目标/);
+  assert.notEqual((await call('GET', view, local.session_token)).statusCode, 200);
+  assert.equal((await call('PATCH', path, 'alice-token', { base_revision: 2, agreements: [] })).statusCode, 200);
+  assert.deepEqual((await read()).agreements, []);
+  assert.equal((await call('PATCH', path, 'alice-token', { revoked: true })).statusCode, 200);
+  assert.equal((await call('GET', view, 'alice-token')).statusCode, 404);
+});
+
 test('AC-S1-03 derived sessions isolate agents, renew only their own heartbeat and immediately follow parent revocation', async t => {
   const f = await fixture(t);
   const a = await f.derive('Build'), b = await f.derive('Verify');

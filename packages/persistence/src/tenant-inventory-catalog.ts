@@ -1,6 +1,7 @@
 /** Reviewed ownership routes; these describe future mapping, never grant authority. */
 export const TENANT_INVENTORY_CATALOG = [
-  { category: 'personal_agents', route: 'private_agent_owner_is_the_principal', tables: 'registered_agents' },
+  { category: 'personal_agents', route: 'private_agent_owner_is_the_principal', tables: 'registered_agents agent_identity_history' },
+  { category: 'personal_agents', route: 'private_agent_owner_and_any_bound_project_must_remain_authorized', tables: 'agent_work_threads agent_work_events agent_work_checkpoints' },
   { category: 'project_resources', route: 'shared_agent_binding_requires_project_and_agent_owner_review', tables: 'project_agent_bindings' },
   { category: 'connector_ephemeral', route: 'device_and_agent_owner_must_match_never_backfill_credentials', tables: 'agent_derived_sessions' },
   { category: 'agent_collaboration', route: 'private_thread_owner_or_public_thread_project', tables: 'a2a_threads a2a_tasks a2a_messages' },

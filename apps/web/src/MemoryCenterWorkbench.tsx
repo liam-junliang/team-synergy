@@ -14,13 +14,16 @@ import { getMemoryCenter, memoryCenterKey, type MemoryCenterView } from './memor
 import { setExperienceRecall, type ProjectMemoryManagementView } from './memoryManagementApi';
 import { agentContextForProject, agentFleetWorkspacePath, projectWorkspacePath, requirementWorkspacePath, type AgentWorkspaceContext } from './workspaceRouting';
 import { useDraftGuard } from './useDraftGuard';
+import { AgentMemories, SleepStatus } from './AgentMemories';
+import type { AgentMemoryView } from './workspaceRouting';
+import './memoryStudio.css';
 
-export type MemoryCenterTab = 'overview' | 'projects' | 'personal' | 'experiences' | 'processing';
+export type MemoryCenterTab = AgentMemoryView;
 type TreePosition = { key: string; view?: PersonalTreeView };
 type PersonalOrigin = TreePosition & { ownerCode: string; projectCode: string; target: string; node: string };
 const graphReturnKey = (ownerCode: string) => ['memory-graph-return', ownerCode] as const;
 const tabs: Array<{ id: MemoryCenterTab; label: string }> = [
-  { id: 'overview', label: '总览' }, { id: 'projects', label: '项目记忆' }, { id: 'personal', label: '个人记忆' },
+  { id: 'overview', label: '总览' }, { id: 'episodes', label: 'Agent 经历' }, { id: 'projects', label: '项目记忆' }, { id: 'personal', label: '个人记忆' },
   { id: 'experiences', label: '经验' }, { id: 'processing', label: '采集与处理' },
 ];
 const captureLabels = { pending: '等待整理', processing: '正在整理', completed: '处理完成', skipped: '未形成长期记忆',
@@ -34,9 +37,9 @@ const date = (value?: string) => value ? formatDateTime(value) : t('暂无记录
 const card = 'rounded-xl border border-slate-200 bg-white p-4';
 
 export function MemoryCenterTabs({ selected, onSelect, disabled = false }: { selected: MemoryCenterTab; onSelect: (value: MemoryCenterTab) => void; disabled?: boolean }) {
-  return <nav aria-label={t('记忆中心视图')} className="flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-white p-1">
+  return <nav aria-label={t('记忆中心视图')} className="memory-switch">
     {tabs.map(tab => <button key={tab.id} type="button" disabled={disabled && selected !== tab.id} aria-pressed={selected === tab.id} onClick={() => onSelect(tab.id)}
-      className={`min-h-10 flex-auto whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium transition sm:flex-none sm:px-3 sm:text-sm ${selected === tab.id ? 'bg-cyan-50 text-cyan-900 ring-1 ring-inset ring-cyan-200' : 'text-slate-600 hover:bg-slate-50'}`}>{t(tab.label)}</button>)}
+      className="focus-visible:outline-indigo-600">{t(tab.label)}</button>)}
   </nav>;
 }
 
@@ -82,9 +85,12 @@ export function MemoryCaptureSummary({ value, children, ...context }: AgentWorks
 export function MemoryModelPanel({ value }: { value: MemoryCenterView }) {
   const { model } = value, observation = model.observation;
   return <section aria-label={t('模型整理与观测')} className={card}>
-    <h2 className="text-sm font-semibold text-slate-900">{t('模型整理与观测')}</h2>
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <h2 className="text-sm font-semibold text-slate-900">{t('模型整理与观测')}</h2>
+      {observation && <a className="ui-button ui-button-secondary" href="/admin/settings">{t('配置记忆模型')} ↗</a>}
+    </div>
     <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2"><div><dt className="text-xs text-slate-500">{t('当前进程 provider')}</dt><dd className="mt-1 break-all text-slate-800">{model.provider} <span className="text-xs text-slate-500">· {t(model.providerSource === 'explicit' ? '显式配置' : '默认值')}</span></dd></div>
-      <div><dt className="text-xs text-slate-500">{t('当前进程 model')}</dt><dd className="mt-1 break-all text-slate-800">{model.model} <span className="text-xs text-slate-500">· {t(model.modelSource === 'explicit' ? '显式配置' : '默认值')}</span></dd></div></dl>
+      <div><dt className="text-xs text-slate-500">{t('当前进程 model')}</dt><dd className="mt-1 break-all text-slate-800">{model.model || t('尚未选择模型')} <span className="text-xs text-slate-500">· {t(model.modelSource === 'explicit' ? '显式配置' : '默认值')}</span></dd></div></dl>
     <p className="mt-3 text-xs leading-5 text-slate-500">{t('这是会话整理器的运行配置，和检索引擎内部模型是不同链路。处理完成不证明模型必然被调用，调用成功也不等于形成记忆或共识。')}</p>
     {observation ? <div className="mt-3 rounded-lg border border-amber-100 bg-amber-50/60 p-3 text-xs leading-5 text-amber-950">
       <p className="font-semibold">{t('管理员服务级观测：仅当前进程')}</p>
@@ -95,10 +101,40 @@ export function MemoryModelPanel({ value }: { value: MemoryCenterView }) {
   </section>;
 }
 
+function MemoryOrbit() {
+  return <div className="memory-orbit" aria-hidden="true">
+    <svg viewBox="0 0 400 200" fill="none">
+      <g transform="rotate(-12 200 100)">
+        <ellipse cx="200" cy="100" rx="178" ry="58" stroke="white" strokeWidth="1.4"/>
+        <ellipse cx="200" cy="100" rx="151" ry="85" stroke="#998bd7" strokeDasharray="3 5"/>
+        <circle cx="45" cy="72" r="5" fill="#fff"/><circle cx="361" cy="125" r="4" fill="#8c76ec"/>
+      </g>
+      <path fill="#fff" d="M125 13q1 13 13 13-12 1-13 13-1-12-13-13 12 0 13-13M296 148q1 17 17 17-16 1-17 17-1-16-17-17 16 0 17-17"/>
+      <path fill="#9380e6" d="M93 149q1 10 10 10-9 1-10 10-1-9-10-10 9 0 10-10M275 18q1 8 8 8-7 1-8 8-1-7-8-8 7 0 8-8"/>
+      <g transform="translate(61 63) rotate(-10 25 25)">
+        <rect width="50" height="54" rx="12" fill="#fff" fillOpacity=".86"/>
+        <path d="M13 17h23M13 26h20M13 35h14" stroke="#9281df" strokeWidth="3" strokeLinecap="round"/>
+      </g>
+      <g transform="translate(301 64) rotate(12 23 23)">
+        <rect width="46" height="46" rx="12" fill="#fff" fillOpacity=".86"/>
+        <path d="M35 26A12 12 0 0 1 20 11a12 12 0 1 0 15 15Z" fill="#8271df"/>
+        <path d="M30 9q1 6 6 6-5 1-6 6-1-5-6-6 5 0 6-6Z" fill="#fdbe45"/>
+      </g>
+    </svg>
+    <img width="164" height="164" src="/agent/companion-3.webp" alt="" />
+  </div>;
+}
+
 export function MemoryCenterOverview({ value, onSelect, onOpenIndexes, ...context }: AgentWorkspaceContext & {
   value: MemoryCenterView; onSelect: (tab: MemoryCenterTab) => void; onOpenIndexes?: () => void;
 }) {
   const indexes = value.projects.reduce((total, project) => total + project.indexes, 0);
+  const icons = [
+    'M3 6h7l2 3h9v11H3zM3 6v-2h7l2 2h9v3',
+    'M6 3h9l4 4v14H6zM14 3v5h5M10 12h5m-5 4h5',
+    'M12 20s-9-5.5-9-12a5 5 0 0 1 9-2 5 5 0 0 1 9 2c0 6.5-9 12-9 12Z',
+    'M3 12h4l3-8 4 16 3-8h4',
+  ];
   const metrics = [
     { label: '有权项目', count: value.projects.length, detail: '项目权限决定可见范围', target: 'projects' as const },
     { label: '已登记资料索引', count: indexes, detail: '每份资料只计一次', target: 'projects' as const, action: onOpenIndexes },
@@ -106,9 +142,14 @@ export function MemoryCenterOverview({ value, onSelect, onOpenIndexes, ...contex
     { label: '收到的本人事件', count: value.captures.total, detail: '当前有权项目的本人来源', target: 'processing' as const },
   ];
   return <div className="space-y-4"><section aria-label={t('可见范围与条目')} className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-    {metrics.map(metric => <button key={metric.label} type="button" onClick={metric.action ?? (() => onSelect(metric.target))} className={`${card} text-left max-sm:p-3 hover:border-cyan-300 focus-visible:outline-2 focus-visible:outline-cyan-600`}>
-      <h2 className="text-xs font-medium text-slate-500">{t(metric.label)}</h2><p className="mt-2 text-2xl font-semibold tabular-nums text-slate-900">{metric.count}</p><p className="mt-1 text-xs leading-5 text-slate-500">{t(metric.detail)}</p></button>)}
+    {metrics.map((metric, index) => <button key={metric.label} type="button" onClick={metric.action ?? (() => onSelect(metric.target))} className="memory-metric">
+      <span className="memory-figure" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="1.7"
+          strokeLinecap="round" strokeLinejoin="round"><path d={icons[index]} /></svg>
+      </span>
+      <h2 className="text-sm font-medium text-slate-700">{t(metric.label)}</h2><p className="mt-2 text-2xl font-semibold tabular-nums text-slate-900">{metric.count}</p><p className="mt-1 text-xs leading-5 text-slate-500">{t(metric.detail)}</p></button>)}
   </section><p className="text-xs leading-5 text-slate-500">{t('索引是资料目录与引用，Wiki/Core 是同一条目的检索副本。同步就绪不等于方案已确认或工作已落实。')}</p>
+    <SleepStatus value={value} />
     <MemoryCaptureSummary value={value} {...context}>
       <button type="button" className="ui-button ui-button-secondary" onClick={() => onSelect('processing')}>{t('查看采集与模型状态')}</button>
     </MemoryCaptureSummary>
@@ -235,6 +276,10 @@ export function MemoryCenterWorkbench({
     ? detail.data.selectedProject : undefined;
   const refresh = () => {
     void query.refetch();
+    if (tab === 'episodes') {
+      void client.invalidateQueries({ queryKey: ['agent-work', ownerCode] });
+      void client.invalidateQueries({ queryKey: ['agent-fleet', ownerCode] });
+    }
     if (needsDetail) void detail.refetch();
     if (tab === 'personal') {
       void client.invalidateQueries({ queryKey: personalMode === 'tree' && !focus?.source ? personalWikiGraphKey(ownerCode) : personalMemoryQueryKey(ownerCode) });
@@ -333,17 +378,21 @@ export function MemoryCenterWorkbench({
         ? '所选项目不可读取，请核对当前权限。' : '项目记忆暂时无法读取，请重试。')}</p>
       <button type="button" className="ui-button ui-button-secondary mt-3" disabled={detail.isFetching} onClick={refresh}>{t('重试')}</button>
     </div>;
-  return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-6 lg:p-8"><div className={`mx-auto space-y-4 ${embeddedInAgent ? 'max-w-[1440px]' : 'max-w-6xl'}`}>
-    <header>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div><p className="hidden text-xs font-semibold text-cyan-700 sm:block">{t(embeddedInAgent ? 'Agent 中心 · 记忆与知识图谱' : '个人与项目空间')}</p>
-          <h1 className="ui-page-title sm:mt-1">{t('记忆中心')}</h1></div>
-        <div className="flex gap-2">
-          <button type="button" disabled={query.isFetching || (needsDetail && detail.isFetching)} onClick={refresh} className="ui-button ui-button-secondary">{t('刷新')}</button>
-          <a href="/account" className="ui-button ui-button-secondary">{t('个人设置')}</a>
-        </div>
+  return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50 px-4 py-5 sm:px-6"><div className={`mx-auto space-y-4 ${tab === 'projects' || tab === 'personal' ? 'max-w-[1440px]' : 'max-w-[1232px]'}`}>
+    <header className={tab === 'overview' ? 'memory-sky' : 'memory-subhead'}>
+      <div className="min-w-0">
+        <h1 className="ui-page-title">{t('记忆中心')}</h1>
+        <p className="ui-page-description">{t('项目资料和讨论按项目权限可见。个人偏好和采集记录仅你可见。')}</p>
+        {tab === 'overview' && <div className="mt-5 flex flex-wrap items-center gap-4">
+          <button type="button" className="studio-primary" onClick={() => handleSelectTab('episodes')}>{t('回看 Agent 经历')}<span aria-hidden="true">→</span></button>
+          <button type="button" className="text-sm font-semibold text-indigo-950 hover:underline" onClick={() => openPersonalMode('tree')}>{t('个人记忆树图')}</button>
+        </div>}
       </div>
-      <p className="mt-1 text-sm leading-6 text-slate-500">{t('项目资料和讨论按项目权限可见。个人偏好和采集记录仅你可见。')}</p>
+      {tab === 'overview' && <MemoryOrbit />}
+      <div className="memory-actions">
+        <button type="button" disabled={query.isFetching || (needsDetail && detail.isFetching)} onClick={refresh} className="ui-button ui-button-secondary">{t('刷新')}</button>
+        <a href="/account" className="ui-button ui-button-secondary">{t('个人设置')}</a>
+      </div>
     </header>
     <MemoryCenterTabs selected={tab} onSelect={handleSelectTab} disabled={privateBusy} />
     {tab === 'personal' ? <div className="space-y-4">
@@ -366,6 +415,8 @@ export function MemoryCenterWorkbench({
             embedded onBusyChange={onPrivateBusy} />}
     </div> : query.isPending ? <p role="status" className={card}>{t('正在读取记忆中心…')}</p> : query.error || !value ?
       <div role="alert" className={card}><p className="text-sm text-rose-800">{t('记忆中心暂时无法读取，请重试。')}</p><button className="ui-context-action mt-3" onClick={() => void query.refetch()}>{t('重试')}</button></div> :
+      tab === 'episodes' ? (project && (!current || current.status !== 'active') ? projectPrompt :
+        <AgentMemories key={project} value={value} context={agentContext} />) :
       tab === 'overview' ? <MemoryCenterOverview value={value} {...agentContext} onSelect={handleSelectTab}
         onOpenIndexes={() => openProjectMode('indexes')} /> : tab === 'experiences' ? <div className="space-y-4">
         {selectProject}

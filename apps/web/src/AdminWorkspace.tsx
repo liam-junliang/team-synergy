@@ -18,8 +18,8 @@ export function AdminWorkspace({ tab = 'teams', isSystemAdmin, accountCode = '' 
   </main>;
   return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50 p-4 lg:p-7">
     <section className="mx-auto max-w-[1400px]">
-      <header className="mb-5"><h1 className="ui-page-title">{t(tab === 'settings' ? '系统配置' : '团队项目管理')}</h1><p className="ui-page-description">{t(tab === 'settings' ? '统一配置平台公开地址，检查 CLI 发布状态。' : '管理平台内的团队和项目，查看归属、成员规模及项目状态。')}</p></header>
-      {tab === 'settings' ? <SystemSettings /> : <AdminTeamsProjects />}
+      <header className="mb-5"><h1 className="ui-page-title">{t(tab === 'settings' ? '系统配置' : '团队项目管理')}</h1><p className="ui-page-description">{t(tab === 'settings' ? '配置记忆模型和平台公开地址，检查 CLI 发布状态。' : '管理平台内的团队和项目，查看归属、成员规模及项目状态。')}</p></header>
+      {tab === 'settings' ? <SystemSettings key={accountCode} accountCode={accountCode} /> : <AdminTeamsProjects />}
     </section>
   </main>;
 }

@@ -193,6 +193,8 @@ test('an owner downgraded to viewer loses ruling work but can still decline a de
 test('private thread ACL includes only its owner, public reads and actions track live project membership', async () => {
   const f = await fixture(), { message } = await f.delegate();
   const url = '/agent-collab/threads', summary = '/tasks/' + f.task.code + '/agent-collab-summary';
+  await f.db.update(schema.registeredAgents).set({ portrait: 0 }).where(eq(schema.registeredAgents.id, f.owner.agent.id));
+  await f.db.update(schema.registeredAgents).set({ portrait: 2 }).where(eq(schema.registeredAgents.id, f.member.agent.id));
   const privateResult = await f.ok('GET', url + '?scope=private');
   assert.deepEqual(privateResult.threads.map(t => t.thread_code), [f.personal.code]);
   for (const stranger of [f.member, f.admin]) {
@@ -209,6 +211,11 @@ test('private thread ACL includes only its owner, public reads and actions track
   assert.equal(visible.messages[0].message_code, message.code);
   assert.equal(visible.messages[0].delegation.can_viewer_decide_gate, false);
   assert.deepEqual(visible.topology.nodes.map(n => [n.handle, n.online]), [['@member', true], ['@owner', true]]);
+  assert.deepEqual(visible.topology.nodes.map(n => n.portrait), [null, null]);
+  for (const [viewer, portraits] of [[f.owner, [null, 0]], [f.member, [2, null]]]) {
+    const own = await f.ok('GET', f.detail(f.shared), viewer);
+    assert.deepEqual(own.topology.nodes.map(n => n.portrait), portraits);
+  }
   assert.equal(visible.topology.edges[0].to_agent_code, f.member.agent.code);
   assert.deepEqual(visible.linked_requirements.map(r => r.requirement_code), f.requirements.map(r => r.code));
   assert.equal(visible.can_viewer_ruling, false);

@@ -40,7 +40,7 @@ test('Agent routes survive direct loading, login and project switching without l
 test('Agent Center is visibly named and project navigation retains Testing before Defects', () => {
   const source = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.match(source, /aria-label=\{t\('Agent 中心'\)\}/);
-  assert.match(source, /aria-current=\{view === 'agent' \? 'page' : undefined\}/);
+  assert.match(source, /aria-current=\{view === 'agent' && !inLibrary \? 'page' : undefined\}/);
   assert.ok(source.indexOf("aria-label={t('Agent 中心')}") < source.indexOf('<ProjectSwitcher route='));
   assert.doesNotMatch(source, />← \{t\(session\.is_system_admin/);
   assert.equal(routing.PROJECT_SECTIONS.at(-3), 'testing'); assert.equal(routing.PROJECT_SECTIONS.at(-2), 'defects'); assert.equal(routing.PROJECT_SECTIONS.at(-1), 'handovers');
@@ -110,7 +110,8 @@ test('Connector consent authorizes the account with optional permissions and no 
 });
 
 test('The Agent guide drawer retains its context when reached from a legacy URL', () => {
-  assert.deepEqual(routing.AGENT_WORKSPACE_TABS, ['collab', 'fleet', 'skills', 'plugins', 'memory']);
+  assert.deepEqual(routing.AGENT_WORKSPACE_TABS, ['fleet', 'collab', 'memory']);
+  assert.deepEqual(routing.LIBRARY_WORKSPACE_TABS, ['skills', 'plugins']);
   const route = { view: 'agent', agentTab: 'fleet', agentDrawer: 'guide', projectCode: 'P', teamCode: 'T', agentReturnPath: '/projects/P/understanding' };
   const path = routing.agentFleetWorkspacePath(route, { drawer: 'guide' });
   assert.ok(routing.isWorkspacePath(path));

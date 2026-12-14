@@ -8,13 +8,14 @@ export type BoardFocus = 'all' | DeliveryResponsibility | 'attention';
 export type WorkspaceView = 'teams' | 'account' | 'agent' | 'admin' | ProjectSection;
 export type AdminSection = 'teams' | 'users' | 'settings' | 'plugins';
 export type PluginWorkspaceView = 'market' | 'my' | 'project';
-export type AgentMemoryView = 'overview' | 'projects' | 'personal' | 'experiences' | 'processing';
+export type AgentMemoryView = 'overview' | 'episodes' | 'projects' | 'personal' | 'experiences' | 'processing';
 export type RequirementTopicTarget = { code: string; entryCode?: string; origin?: 'memory' | { threadCode: string } };
 type RequirementOrigin = { topic?: RequirementTopicTarget; taskCode?: string; prototypeCode?: string; threadCode?: string };
 export type ProjectWorkspaceTab = 'overview' | 'structure' | 'architecture' | 'intake';
-export const AGENT_WORKSPACE_TABS = ['collab', 'fleet', 'skills', 'plugins', 'memory'] as const;
+export const AGENT_WORKSPACE_TABS = ['fleet', 'collab', 'memory'] as const;
+export const LIBRARY_WORKSPACE_TABS = ['skills', 'plugins'] as const;
 export const MCP_CONSENT_PATH = '/agent/connect/authorize';
-type AgentWorkspaceTab = (typeof AGENT_WORKSPACE_TABS)[number];
+type AgentWorkspaceTab = (typeof AGENT_WORKSPACE_TABS)[number] | (typeof LIBRARY_WORKSPACE_TABS)[number];
 export type AgentWorkspaceContext = { projectCode?: string; teamCode?: string; agentReturnPath?: string };
 
 export function agentContextForProject(context: AgentWorkspaceContext, projectCode?: string): AgentWorkspaceContext {
@@ -26,7 +27,7 @@ type AgentDrawer = 'connect' | 'guide';
 export type AgentGoal = 'delivery' | 'materials' | 'tools';
 
 function isAgentWorkspaceTab(tab: string | undefined): tab is AgentWorkspaceTab {
-  return AGENT_WORKSPACE_TABS.some(section => section === tab);
+  return AGENT_WORKSPACE_TABS.some(section => section === tab) || LIBRARY_WORKSPACE_TABS.some(section => section === tab);
 }
 
 export interface WorkspaceRoute {
@@ -57,6 +58,7 @@ export interface WorkspaceRoute {
   agentSetup?: 'capture' | 'local';
   agentGoal?: AgentGoal;
   agentConnectCode?: string;
+  agentPanel?: 'equipment';
   agentCollabScope?: A2ACollabScope;
   agentThreadCode?: string;
   agentCollabSearch?: string;
@@ -70,6 +72,7 @@ export interface WorkspaceRoute {
   pluginRevision?: number;
   pluginSkillCode?: string;
   skillCode?: string;
+  skillRevision?: number;
   memoryView?: AgentMemoryView;
   memoryNode?: string | null;
   experienceCode?: string | null;
@@ -128,7 +131,7 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
     const code = new URLSearchParams(query).get('code')?.trim().toUpperCase();
     return { view: 'agent', agentTab: 'authorize', ...(code ? { authorizationCode: code.slice(0, 32) } : {}) };
   }
-  if (parts[0] === 'agent' && isAgentWorkspaceTab(parts[1])) {
+  if (isAgentWorkspaceTab(parts[1]) && parts[0] === (LIBRARY_WORKSPACE_TABS.some(tab => tab === parts[1]) ? 'library' : 'agent')) {
     const params = new URLSearchParams(query);
     const projectCode = params.get('project') || undefined;
     const teamCode = params.get('team') || undefined;
@@ -151,6 +154,17 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
       if (setup === 'capture' || setup === 'local') route.agentSetup = setup;
       if (drawer === 'connect' || drawer === 'guide') route.agentDrawer = drawer;
       else if (route.agentSetup) route.agentDrawer = 'connect';
+      if (!route.agentDrawer && params.getAll('panel').length === 1 && params.get('panel') === 'equipment') {
+        route.agentPanel = 'equipment';
+        const skill = singleCode(params, 'skill');
+        if (skill) {
+          route.skillCode = skill;
+          const revisions = params.getAll('revision');
+          if (revisions.length === 1 && /^[1-9]\d*$/.test(revisions[0]) && Number.isSafeInteger(Number(revisions[0]))) {
+            route.skillRevision = Number(revisions[0]);
+          }
+        }
+      }
       const goal = params.get('goal');
       if (route.agentDrawer === 'connect') {
         if (route.agentSetup !== 'capture' && params.has('agent')) {
@@ -178,7 +192,7 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
     }
     if (route.agentTab === 'memory') {
       const view = params.get('memory_view') ?? params.get('view');
-      if (view === 'overview' || view === 'projects' || view === 'personal' || view === 'experiences' || view === 'processing') {
+      if (view === 'overview' || view === 'episodes' || view === 'projects' || view === 'personal' || view === 'experiences' || view === 'processing') {
         route.memoryView = view;
       }
       const nodes = params.getAll('node');
@@ -337,7 +351,7 @@ export function codeUnderstandingPath(projectCode: string, selection: { reposito
 }
 
 export function safeAgentReturnPath(path?: string | null, projectCode?: string): string {
-  if (path?.startsWith('/') && !path.startsWith('//') && !path.startsWith('/agent/') && !path.includes('\\') && isWorkspacePath(path)) {
+  if (path?.startsWith('/') && !path.startsWith('//') && !path.startsWith('/agent/') && !path.startsWith('/library/') && !path.includes('\\') && isWorkspacePath(path)) {
     const route = parseWorkspacePath(path);
     if (route.view !== 'agent' && (!projectCode || route.projectCode === projectCode)) return path;
   }
@@ -349,7 +363,8 @@ export function agentWorkspacePath(tab: AgentWorkspaceTab = 'collab', context: A
   if (context.projectCode) params.set('project', context.projectCode);
   if (context.teamCode) params.set('team', context.teamCode);
   if (context.agentReturnPath) params.set('return', safeAgentReturnPath(context.agentReturnPath, context.projectCode));
-  return `/agent/${tab}${params.size ? `?${params}` : ''}`;
+  const area = LIBRARY_WORKSPACE_TABS.some(item => item === tab) ? 'library' : 'agent';
+  return `/${area}/${tab}${params.size ? `?${params}` : ''}`;
 }
 
 export function agentCollabWorkspacePath(context: AgentWorkspaceContext = {}, selection: {
@@ -363,8 +378,20 @@ export function agentCollabWorkspacePath(context: AgentWorkspaceContext = {}, se
   return url.pathname + url.search;
 }
 
-export function agentFleetWorkspacePath(context: AgentWorkspaceContext = {}, selection: { drawer?: AgentDrawer; setup?: WorkspaceRoute['agentSetup']; goal?: AgentGoal; agentCode?: string } = {}): string {
+export function agentFleetWorkspacePath(context: AgentWorkspaceContext = {}, selection: {
+  panel?: 'equipment'; skillCode?: string; skillRevision?: number;
+  drawer?: AgentDrawer; setup?: WorkspaceRoute['agentSetup']; goal?: AgentGoal; agentCode?: string;
+} = {}): string {
   const url = new URL(agentWorkspacePath('fleet', context), 'https://workspace.invalid');
+  if (selection.panel === 'equipment' && !selection.drawer && !selection.setup) {
+    url.searchParams.set('panel', selection.panel);
+    if (isPublicCode(selection.skillCode)) {
+      url.searchParams.set('skill', selection.skillCode);
+      if (selection.skillRevision && Number.isSafeInteger(selection.skillRevision) && selection.skillRevision > 0) {
+        url.searchParams.set('revision', String(selection.skillRevision));
+      }
+    }
+  }
   if (selection.drawer) url.searchParams.set('drawer', selection.drawer);
   if (selection.setup) url.searchParams.set('setup', selection.setup);
   if (selection.drawer === 'connect') {
@@ -445,6 +472,7 @@ export function migratedProjectStructurePath(path: string): string | null {
 }
 
 export function migratedAgentWorkspacePath(path: string): string | null {
+  if (/^\/agent\/(skills|plugins)\/?(?:[?#]|$)/.test(path)) return path.replace('/agent/', '/library/');
   if (!/^\/(?:agent(?:\/(?:connect|guide))?|account\/memory)\/?(?:[?#]|$)/.test(path)) return null;
   const url = new URL(path, 'https://workspace.invalid');
   const pathname = url.pathname.replace(/\/$/, '');
@@ -513,6 +541,7 @@ export function isWorkspacePath(path: string): boolean {
   if (pathname === MCP_CONSENT_PATH || pathname === `${MCP_CONSENT_PATH}/`) return true;
   if (/^\/(?:teams\/?|account\/?)?$/.test(pathname)) return true;
   if (/^\/(?:account\/memory|agent)\/?$/.test(pathname)) return true;
+  if (/^\/library\/(skills|plugins)\/?$/.test(pathname)) return true;
   const agent = /^\/agent\/([^/]+)\/?$/.exec(pathname);
   if (agent) return agent[1] === 'authorize' || agent[1] === 'connect' || agent[1] === 'guide' || isAgentWorkspaceTab(agent[1]);
   if (/^\/admin(?:\/(?:teams|users|settings|plugins))?\/?$/.test(pathname)) return true;

@@ -95,7 +95,7 @@ export function readHarnessConfig(raw: string, name: CaptureHarness, runtime: st
   if (name === 'dsh' ? !Array.isArray(parsed) : !object(parsed)) fail('memory_harness_config_unsupported', '宿主配置格式不匹配，原文件保持不变。');
   return parsed as HostConfig;
 }
-function commandArgument(value: string, windows: boolean) {
+export function commandArgument(value: string, windows: boolean) {
   if (windows) {
     if (/\p{Cc}/u.test(value)) fail('memory_harness_command_path_unsupported', '路径包含不受支持的 Windows 命令字符。');
     return "'" + value.replace(/'/gu, "''") + "'";
@@ -118,7 +118,7 @@ function managedEntries(installation: HarnessInstallation) {
     config: { installation: installation.installationFile } } };
   return { plugin: pathToFileURL(installation.pluginFile).href };
 }
-function changeEntries(data: HostConfig, installation: HarnessInstallation, remove: boolean) {
+export function changeEntries(data: HostConfig, installation: Pick<HarnessInstallation, 'harness' | 'managed'>, remove: boolean) {
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
   const update = (rows: unknown, entry: unknown): unknown[] => {
     if (rows !== undefined && !Array.isArray(rows)) fail('memory_harness_config_unsupported', '宿主插件配置结构不受支持。');

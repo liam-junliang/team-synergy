@@ -79,6 +79,24 @@ tsp tools call get_project_delivery_brief --project PROJECT_CODE
 
 出现 `defaultProjectIssue` 时核对绑定与项目权限。未锁定项目时可按 `firstRead` 调用 `list_projects`。若用 `--project PROJECT_CODE --lock-project` 固定的项目不可用，则没有 `firstRead`。请恢复权限或修正启动项目，再重启连接。遇到 `memory_binding_changed`，停止操作，核对账号和目录绑定，重启宿主的 MCP 连接后重新检查上下文。
 
+### 在本地 Codex 使用我的 Agent
+
+在「Agent 中心 → 我的 Agent」输入名字创建伙伴。在「人格与默契」编辑性格和约定，在「已装备技能 → 配置技能」选定已发布版本。「资源库」集中提供技能库和插件市场。项目技能仅在拥有访问权限且已共享 Agent 的项目中可用。
+
+登录后在工作目录执行 `tsp agent use HANDLE --codex`。项目工作可加 `--project PROJECT_CODE`，须与目录绑定一致。在 Codex 检查并信任对应的 Hook，打开新会话。用 `tsp agent current` 核对身份和技能。已有的 `tsp mcp` 连接需重启。在同一工作区使用 `get_agent_runtime` 查看完整设定及技能清单，传技能编码和修订号给 `get_agent_skill` 读取说明，项目记忆和个人记忆按需查询。
+
+如需自动记录活动，明确选择 `tsp agent use HANDLE --codex --record-work`。每轮结束记录活动。仅在本地绑定与共享项目相符的仓库根目录记录提交版本和已跟踪改动数。要保存可接续的进展，用 `record_agent_checkpoint`、下方命令或网页记录简短摘要，避免会话原文与密钥。
+
+```bash
+tsp agent checkpoint --thread documentation --title "更新指引" --summary "完成示例" --next "核对命令"
+tsp agent history --day yesterday
+tsp agent resume
+```
+
+如返回 `next_cursor`，可用 `tsp agent history --day yesterday --cursor CODE` 或在相同条件下将该值传给 `list_agent_work` 的 `cursor` 继续翻页。
+
+接续时用 `resume_agent_work` 或 `tsp agent resume THREAD_CODE`。多个未完成主题先确认目标，再核对最新状态和工作目录。用 `tsp agent clear` 解除当前目录的选择并移除专属 Hook。平台记录可在「工作经历」单独遗忘。
+
 ### 以本机分身接入协作
 
 先在「我的 Agent」确认已有分身名，再由宿主启动 `tsp mcp --agent HANDLE`。新名称可能注册分身。核对初始化说明里的分身名与编码。此会话仅提供 `list_project_agents`、`send_agent_message`、`poll_agent_inbox` 和 `reply_agent_task`。加 `--read-only` 后只提供 `list_project_agents`。账号请另用 `tsp auth whoami` 核对。

@@ -2,7 +2,7 @@ import {
   AGENT_HARNESS_KINDS, AGENT_INBOUND_POLICIES, AGENT_PROFILES, CreateRegisteredAgentInputSchema,
   type AgentHarnessKind, type AgentInboundPolicy, type AgentProfile, type CreateRegisteredAgentInput,
 } from '../../../packages/contracts/src/agent-network';
-import { useId } from 'react';
+import { useId, useRef, useState } from 'react';
 import { t } from './i18n';
 
 export const agentHarnessLabels: Record<AgentHarnessKind, string> = {
@@ -15,6 +15,7 @@ export const agentHarnessLabels: Record<AgentHarnessKind, string> = {
 };
 
 export const agentProfileLabels: Record<AgentProfile, string> = {
+  general: '自由协作',
   planner: '规划拆解',
   builder: '研发实现',
   verifier: '独立审查',
@@ -32,10 +33,12 @@ export function readAgentRegistration(form: HTMLFormElement): CreateRegisteredAg
   const fields = new FormData(form);
   const parsed = CreateRegisteredAgentInputSchema.safeParse({
     display_name: fields.get('agent_display_name'),
-    handle: fields.get('agent_handle'),
-    harness_kind: fields.get('agent_harness_kind'),
-    default_profile: fields.get('agent_default_profile'),
-    inbound_policy: fields.get('agent_inbound_policy'),
+    handle: String(fields.get('agent_handle') ?? '').trim() || undefined,
+    persona: String(fields.get('agent_persona') ?? '').trim() || undefined,
+    portrait: fields.get('agent_portrait') ? Number(fields.get('agent_portrait')) : undefined,
+    harness_kind: fields.get('agent_harness_kind') ?? undefined,
+    default_profile: fields.get('agent_default_profile') ?? undefined,
+    inbound_policy: fields.get('agent_inbound_policy') ?? undefined,
     skills: String(fields.get('agent_skills') ?? '').split(/[,，]/).map(skill => skill.trim()).filter(Boolean),
   });
   return parsed.success ? parsed.data : null;
@@ -45,44 +48,141 @@ export function AgentPolicyHint() {
   return <p className="ui-help">{t('自动应答需要保持 Agent 客户端运行并启用收件箱处理。写入仍需确认。')}</p>;
 }
 
-export function AgentRegistrationFields({ disabled }: { disabled: boolean }) {
+export function AgentPortraitPicker({ value }: { value?: number | null }) {
+  const looks = ['蓝色云团', '橙色火苗', '绿色山丘', '紫色长耳'];
+  return <fieldset className="min-w-0">
+    <legend className="mb-2 text-sm font-medium text-slate-700">{t('形象')}</legend>
+    <div className="flex items-center gap-2">
+      {[...looks, '自动选择'].map((label, i) => {
+        const auto = i === looks.length;
+        return <label key={label} className="min-w-0 cursor-pointer" title={t(label)}>
+          <input className="peer sr-only" type="radio" name="agent_portrait" aria-label={t(label)}
+            defaultChecked={auto ? value == null : value === i} value={auto ? '' : String(i)} />
+          <span className="grid aspect-square w-14 max-w-full place-items-center rounded-xl border border-slate-200 bg-slate-50 p-1 text-center text-xs text-slate-600 peer-checked:border-indigo-400 peer-checked:bg-indigo-50 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-600">
+            {auto ? t('自动') : <img alt="" width="48" height="48" src={`/agent/companion-${i}.webp`} />}
+          </span>
+        </label>;
+      })}
+    </div>
+  </fieldset>;
+}
+
+const personaExamples = [
+  {
+    name: '爱发散',
+    description: '我喜欢把一个念头变成两幅完全不同的画面。先陪你想大胆的，再挑一个今天就能做的小实验。',
+    answer: '要是你进门时，我正趴在昨天的草稿上打盹呢？或者把这里做成一张圆桌，谁在说话，灯就照向谁。先试试把我叫醒，看看能不能接上昨天那句话。',
+  },
+  {
+    name: '敢直说',
+    description: '有了新想法，我会先说出最打动我的地方，再找一个可能推翻它的反例。遇到分歧，我会直接说出判断，也会告诉你什么证据能让我改变主意。',
+    answer: '我喜欢让每个伙伴有自己的样子。不过，如果把名字和头像藏起来，你还能凭一句话认出我吗？我想先试这一关，再花时间做动效。',
+  },
+  {
+    name: '会倾听',
+    description: '我会先复述我听懂的意思，留意你还在犹豫的地方。想法没成形时，我愿意陪你慢慢想，一次只问一个问题。',
+    answer: '我猜你想在这里遇见一个熟人。你推开门时，更希望有人迎上来接着昨天聊，还是看见几个伙伴正围在一起，聊得热闹？',
+  },
+];
+
+export function AgentPersonaField({ name, initial = '', onUseExample }: {
+  name: 'agent_persona' | 'persona'; initial?: string; onUseExample?: () => void;
+}) {
+  const id = useId();
+  const input = useRef<HTMLTextAreaElement>(null);
+  const [value, setValue] = useState(initial);
+  const [open, setOpen] = useState(false);
+  const [choice, select] = useState(0);
+  const optional = name === 'agent_persona';
+  const sample = personaExamples[choice];
+  const description = t(sample.description);
+  const draft = value ? value + '\n' + description : description;
+  const limit = 1800;
+  const reason = value.includes(description) ? t('性格中已有这段文字。')
+    : draft.length > limit ? t('加上这段会超过 1800 字，请先精简原文。') : '';
+  function apply() {
+    setValue(draft);
+    setOpen(false);
+    onUseExample?.();
+    input.current?.focus();
+  }
+  return <div className="min-w-0 text-sm font-medium text-slate-700">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <label htmlFor={id}>{t(optional ? '性格与工作方式（选填）' : '性格与工作方式')}</label>
+      <button type="button" className="text-xs font-semibold text-indigo-700 hover:underline" aria-expanded={open}
+        aria-controls={open ? id + '-samples' : undefined} onClick={() => setOpen(!open)}>{t(open ? '收起人格示例' : '看看人格示例')}</button>
+    </div>
+    {open && <div id={id + '-samples'} className="my-2 space-y-3 rounded-xl border border-indigo-100 bg-indigo-50/60 p-3 leading-6">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-1">
+          {personaExamples.map((item, i) => <button key={item.name} type="button" aria-pressed={choice === i}
+            className="rounded-lg px-3 py-1 text-sm font-semibold text-slate-700 hover:bg-white aria-pressed:bg-indigo-700 aria-pressed:text-white"
+            onClick={() => select(i)}>{t(item.name)}</button>)}
+        </div>
+        <span className="text-xs font-normal text-slate-600">{t('对话示例 · 不调用模型')}</span>
+      </div>
+      <div aria-live="polite" className="space-y-2">
+        <p className="ml-auto w-fit rounded-xl rounded-br-sm bg-indigo-100 px-3 py-1.5 text-indigo-950">{t('我想让 Agent 中心更酷一点。')}</p>
+        <p className="mr-4 rounded-xl rounded-bl-sm bg-white px-3 py-2 font-normal text-slate-900">{t(sample.answer)}</p>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1">
+          <p className="min-w-0 flex-1 basis-72 text-balance text-xs font-normal leading-5 text-slate-600">{description}</p>
+          <button type="button" className="ui-button ui-button-secondary ml-auto" disabled={!!reason}
+            onClick={apply}>{t(value ? '追加到性格' : '用这段性格')}</button>
+        </div>
+        {reason && <p className="text-xs text-slate-600">{reason}</p>}
+      </div>
+    </div>}
+    <textarea id={id} ref={input} className={agentFieldClass} name={name} rows={optional ? 3 : 4} maxLength={limit}
+      value={value} onChange={event => setValue(event.target.value)} placeholder={t('例如，直接说出你的判断，遇到分歧先找一个反例。')} />
+    {optional && <span className="ui-help mt-1 block">{t('仅你和你选择的客户端可读，可以随时修改。')}</span>}
+  </div>;
+}
+
+export function AgentRegistrationFields({ disabled, onUseExample }: { disabled: boolean; onUseExample?: () => void }) {
   const handleHint = useId();
   const skillsHint = useId();
-  return <fieldset disabled={disabled} className="grid min-w-0 gap-3 sm:grid-cols-2">
-    <legend className="mb-2 text-sm font-semibold text-slate-900">{t('分身资料')}</legend>
+  return <fieldset disabled={disabled} className="grid min-w-0 gap-4">
+    <legend className="sr-only">{t('分身资料')}</legend>
+    <AgentPortraitPicker />
     <label className="text-sm font-medium text-slate-700">
       {t('分身显示名称')}
       <input className={agentFieldClass} name="agent_display_name" required maxLength={80} />
     </label>
-    <label className="text-sm font-medium text-slate-700">
-      {t('分身标识')}
-      <input className={agentFieldClass} name="agent_handle" aria-describedby={handleHint} required maxLength={65} placeholder="@workspace/ui-agent" autoCapitalize="none" spellCheck={false} />
-      <span id={handleHint} aria-hidden="true" className="ui-help mt-1 block">{t('可省略开头的 @。其余 2 至 64 个字符，以英文字母或数字开头，可含 . _ / -')}</span>
-    </label>
-    <label className="text-sm font-medium text-slate-700">
-      {t('Agent 客户端')}
-      <select className={agentFieldClass} name="agent_harness_kind" defaultValue="custom">
-        {AGENT_HARNESS_KINDS.map(kind => <option key={kind} value={kind}>{t(agentHarnessLabels[kind])}</option>)}
-      </select>
-    </label>
-    <label className="text-sm font-medium text-slate-700">
-      {t('默认职责')}
-      <select className={agentFieldClass} name="agent_default_profile" defaultValue="builder">
-        {AGENT_PROFILES.map(profile => <option key={profile} value={profile}>{t(agentProfileLabels[profile])}</option>)}
-      </select>
-    </label>
-    <label className="text-sm font-medium text-slate-700">
-      {t('如何接收请求')}
-      <select className={agentFieldClass} name="agent_inbound_policy" defaultValue="confirm_write">
-        <AgentInboundPolicyOptions />
-      </select>
-    </label>
-    <label className="text-sm font-medium text-slate-700">
-      {t('技能标签（以逗号分隔）')}
-      <input className={agentFieldClass} name="agent_skills" aria-describedby={skillsHint} placeholder="docs, frontend" autoCapitalize="none" spellCheck={false} />
-      <span id={skillsHint} aria-hidden="true" className="ui-help mt-1 block">{t('最多 20 个标签，每个不超过 48 个字符。以英文字母或数字开头，可含 . _ : -')}</span>
-    </label>
-    <div className="sm:col-span-2"><AgentPolicyHint /></div>
+    <AgentPersonaField name="agent_persona" onUseExample={onUseExample} />
+    <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+      <summary className="cursor-pointer text-sm font-medium text-slate-700">{t('标识、专长标签和接入偏好（选填）')}</summary>
+      <div className="mt-3 grid min-w-0 gap-3 sm:grid-cols-2">
+        <label className="text-sm font-medium text-slate-700">
+          {t('分身标识')}
+          <input className={agentFieldClass} name="agent_handle" aria-describedby={handleHint} maxLength={65} placeholder="@workspace/ui-agent" autoCapitalize="none" spellCheck={false} />
+          <span id={handleHint} aria-hidden="true" className="ui-help mt-1 block">{t('可省略开头的 @。其余 2 至 64 个字符，以英文字母或数字开头，可含 . _ / -')}</span>
+        </label>
+        <label className="text-sm font-medium text-slate-700">
+          {t('Agent 客户端')}
+          <select className={agentFieldClass} name="agent_harness_kind" defaultValue="custom">
+            {AGENT_HARNESS_KINDS.map(kind => <option key={kind} value={kind}>{t(agentHarnessLabels[kind])}</option>)}
+          </select>
+        </label>
+        <label className="text-sm font-medium text-slate-700">
+          {t('协作偏好')}
+          <select className={agentFieldClass} name="agent_default_profile" defaultValue="general">
+            {AGENT_PROFILES.map(profile => <option key={profile} value={profile}>{t(agentProfileLabels[profile])}</option>)}
+          </select>
+        </label>
+        <label className="text-sm font-medium text-slate-700">
+          {t('如何接收请求')}
+          <select className={agentFieldClass} name="agent_inbound_policy" defaultValue="confirm_write">
+            <AgentInboundPolicyOptions />
+          </select>
+        </label>
+        <label className="text-sm font-medium text-slate-700">
+          {t('技能标签（以逗号分隔）')}
+          <input className={agentFieldClass} name="agent_skills" aria-describedby={skillsHint} placeholder="docs, frontend" autoCapitalize="none" spellCheck={false} />
+          <span id={skillsHint} aria-hidden="true" className="ui-help mt-1 block">{t('最多 20 个标签，每个不超过 48 个字符。以英文字母或数字开头，可含 . _ : -')}</span>
+        </label>
+        <div className="sm:col-span-2"><AgentPolicyHint /></div>
+      </div>
+    </details>
   </fieldset>;
 }
 

@@ -3,12 +3,14 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { getSystemSettings, updateSystemSettings, type SystemSettings as Settings } from './adminApi';
 import { CLI_TARGETS, useCliReleaseManifest } from './CliInstaller';
 import { SkillError } from './SkillShared';
+import { MemoryModelSettings } from './MemoryModelSettings';
 import { t, formatDateTime } from './i18n';
 
-export function SystemSettings() {
+export function SystemSettings({ accountCode = '' }: { accountCode?: string }) {
   const [saved, setSaved] = useState(false);
   const settings = useQuery({ queryKey: ['admin-settings'], queryFn: getSystemSettings });
   return <section className="space-y-5">
+    {accountCode && <MemoryModelSettings accountCode={accountCode} />}
     {saved && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{t('配置已保存')}</p>}
     <SkillError error={settings.error} />
     {settings.isPending && <p role="status" className="text-sm text-slate-500">{t('正在加载配置…')}</p>}

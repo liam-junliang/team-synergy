@@ -16,7 +16,7 @@ import { ProjectSyncBoundary, TaskRefreshWarning, TaskSyncBoundary, transientTas
 import { ApiError } from './apiError';
 import { DialogLayer } from './DialogLayer';
 import { STATUS_META, BOARD_COLUMNS, PROFILE_META, SOURCE_META, isStale, taskProgress, taskStatusLabel } from './status';
-import { AGENT_WORKSPACE_TABS, agentCollabWorkspacePath, agentWorkspacePath, defectWorkspacePath, safeAgentReturnPath, projectWorkspacePath, taskBoardPath, taskWorkspacePath, workspacePathAfterLogin, type BoardFocus, type ProjectSection, type WorkspaceRoute } from './workspaceRouting';
+import { AGENT_WORKSPACE_TABS, LIBRARY_WORKSPACE_TABS, agentCollabWorkspacePath, agentWorkspacePath, defectWorkspacePath, safeAgentReturnPath, projectWorkspacePath, taskBoardPath, taskWorkspacePath, workspacePathAfterLogin, type BoardFocus, type ProjectSection, type WorkspaceRoute } from './workspaceRouting';
 import { listenWorkspaceNavigation, navigateWorkspace, prepareWorkspaceNavigation, readWorkspaceRoute } from './workspaceNavigation';
 import { LoginPage, SessionUnavailable } from './LoginPage';
 import { SignInPanel, WorkspaceMark } from './SignInPanel';
@@ -63,7 +63,7 @@ const TASK_CARD_BRIEF_STYLE: CSSProperties = {
  */
 
 // ---- 轻量 History API 路由（不引入路由库） ----
-const AGENT_TAB_LABELS = { collab: '协作记录', fleet: '我的 Agent', skills: '技能库', plugins: '插件', memory: '记忆' };
+const AGENT_TAB_LABELS = { collab: '协作记录', fleet: '我的 Agent', skills: '技能库', plugins: '插件市场', memory: '记忆' };
 
 export const PROJECT_VIEWS: Array<{ id: ProjectSection; label: string }> = [
   { id: 'overview', label: '项目' },
@@ -410,7 +410,11 @@ export function AuthenticatedWorkspace({ route, session, onLogout, onSwitchAccou
       && (!projectCode || projectQuery.data?.status === 'active'),
     refetchInterval: query => query.state.status === 'success' ? 30_000 : false,
   });
+  const inLibrary = view === 'agent' && LIBRARY_WORKSPACE_TABS.some(item => item === route.agentTab);
+  const agentPages = inLibrary ? LIBRARY_WORKSPACE_TABS : AGENT_WORKSPACE_TABS;
   const count = pending.isEnabled && pending.isSuccess ? pending.data.thread_count : 0;
+  const agentContext = { projectCode, teamCode: route.teamCode,
+    agentReturnPath: view === 'agent' || typeof window === 'undefined' ? route.agentReturnPath : window.location.pathname + window.location.search };
   const code = projectQuery.error instanceof ApiError ? projectQuery.error.code : undefined;
   const archived = code === 'project_archived' || (projectQuery.isSuccess && projectQuery.data.status === 'archived');
   const repositoryOpen = view === 'overview' && route.repositories;
@@ -460,7 +464,7 @@ export function AuthenticatedWorkspace({ route, session, onLogout, onSwitchAccou
             <WorkspaceNavLinks key={`${view}:${route.agentTab}:${route.adminTab}:${projectCode}:${locale}`}>
               {inAdminConsole ? <AdminNavigation tab={route.adminTab ?? (view === 'admin' ? 'teams' : undefined)} /> : view === 'agent' ? <>
                 <a href={session.is_system_admin ? '/admin/teams' : safeAgentReturnPath(route.agentReturnPath, projectCode)}><svg aria-hidden="true" viewBox="0 0 20 20" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M7 4 3 8l4 4M3 8h8a5 5 0 0 1 0 10H9" /></svg>{t(session.is_system_admin ? '系统管理' : projectCode ? '返回项目' : '团队与项目')}</a>
-                {route.agentTab !== 'authorize' && route.agentTab !== 'mcp-consent' && AGENT_WORKSPACE_TABS.map(tab => <a key={tab} href={agentWorkspacePath(tab, route)} aria-current={route.agentTab === tab ? 'page' : undefined}>{t(AGENT_TAB_LABELS[tab])}</a>)}
+                {route.agentTab !== 'authorize' && route.agentTab !== 'mcp-consent' && agentPages.map(tab => <a key={tab} href={agentWorkspacePath(tab, route)} aria-current={route.agentTab === tab ? 'page' : undefined}>{t(AGENT_TAB_LABELS[tab])}</a>)}
               </> : <>
               <a href="/teams" aria-current={view === 'teams' ? 'page' : undefined}>{t("团队与项目")}</a>
               {projectCode && PROJECT_VIEWS.map((item) => (
@@ -471,10 +475,16 @@ export function AuthenticatedWorkspace({ route, session, onLogout, onSwitchAccou
           </nav>
         </div>
         <div className="col-start-2 row-start-1 flex min-w-0 max-w-full items-center justify-end gap-1.5 text-xs sm:gap-2 xl:col-start-3">
-          {!inAdminConsole && <a href={agentCollabWorkspacePath(
-            { projectCode, teamCode: route.teamCode, agentReturnPath: view === 'agent' ? route.agentReturnPath : window.location.pathname + window.location.search },
-            count > 0 ? { scope: 'pending' } : {},
-          )} aria-label={t('Agent 中心')} title={t('Agent 中心')} aria-current={view === 'agent' ? 'page' : undefined} className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${view === 'agent' ? 'border-cyan-500 bg-cyan-500/15 text-cyan-300' : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-300'}`}><svg aria-hidden="true" viewBox="0 0 24 24" className="h-4.5 w-4.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="5" y="7" width="14" height="13" rx="3" /><path d="M12 3v4M9 12v1m6-1v1m-6 4h6M2 11v5m20-5v5" /><circle cx="12" cy="2.5" r=".5" /></svg><span className="hidden min-[360px]:inline sm:hidden">Agent</span><span className="hidden sm:inline">{t('Agent 中心')}</span>
+          {!inAdminConsole && route.agentTab !== 'authorize' && route.agentTab !== 'mcp-consent' &&
+            <a href={agentWorkspacePath('skills', agentContext)} aria-label={t('技能库与插件市场')} title={t('技能库与插件市场')}
+              aria-current={inLibrary ? 'page' : undefined}
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2 focus-visible:ring-2 focus-visible:ring-cyan-400 ${inLibrary ? 'border-cyan-500 bg-cyan-500/15 text-cyan-300' : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-300'}`}>
+              <svg aria-hidden="true" viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
+                <path d="m12 3 10 5-10 5L2 8l10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5" />
+              </svg>
+              <span className="hidden sm:inline">{t('资源库')}</span>
+            </a>}
+          {!inAdminConsole && <a href={count > 0 ? agentCollabWorkspacePath(agentContext, { scope: 'pending' }) : agentWorkspacePath('fleet', agentContext)} aria-label={t('Agent 中心')} title={t('Agent 中心')} aria-current={view === 'agent' && !inLibrary ? 'page' : undefined} className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${view === 'agent' && !inLibrary ? 'border-cyan-500 bg-cyan-500/15 text-cyan-300' : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-300'}`}><svg aria-hidden="true" viewBox="0 0 24 24" className="h-4.5 w-4.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="5" y="7" width="14" height="13" rx="3" /><path d="M12 3v4M9 12v1m6-1v1m-6 4h6M2 11v5m20-5v5" /><circle cx="12" cy="2.5" r=".5" /></svg><span className="hidden min-[360px]:inline sm:hidden">Agent</span><span className="hidden sm:inline">{t('Agent 中心')}</span>
             {count > 0 && <span className="rounded-full bg-amber-300 px-1.5 text-[11px] font-bold tabular-nums text-slate-950" title={t('{count} 条待处理协作', { count })}>{count > 99 ? '99+' : count}</span>}
           </a>}
           {!inAdminConsole && (projectCode || (view === 'agent' && route.agentTab !== 'mcp-consent')) && <ProjectSwitcher route={route} currentProjectName={projectQuery.data?.name} />}

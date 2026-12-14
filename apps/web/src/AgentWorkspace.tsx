@@ -17,6 +17,7 @@ import { clientConnectionUrls, cliLoginCommand, remoteMcpEndpoint, getPlatformCl
 import { RemoteMcpConnectionGuide } from './RemoteMcpConnectionGuide';
 import { McpConsentWorkspace } from './McpConsentWorkspace';
 import { PluginWorkbench } from './PluginWorkbench';
+import { LibraryHeading } from './ResourceLibrary';
 import { MemoryCenterWorkbench } from './MemoryCenterWorkbench';
 import { AgentCollabWorkbench } from './AgentCollabWorkbench';
 import { AgentFleetWorkbench } from './AgentFleetWorkbench';
@@ -120,7 +121,7 @@ function LocalCollaborationSetup({ agent, project, ...target }: ConnectionTarget
     <p className="ui-help">{t(projectCode
       ? '这条命令固定当前项目。只需查目录时，在末尾加 --read-only。只读会话无法收发消息。'
       : '私聊时不要指定项目。先在网页确认对方是本账号下另一个分身，发送前再次核对目标。')}</p>
-    <p className="ui-help">{t('本机分身专用于协作。普通 tsp mcp 提供资料与记忆工具，需要另行配置。')}</p>
+    <p className="ui-help">{t('这条带 --agent 的命令只提供协作工具。如需同时使用人格、技能和记忆，请在「我的 Agent → 本地 Codex」中连接工作区。')}</p>
   </ConnectionCheck>;
 }
 
@@ -273,10 +274,10 @@ export function AgentWorkspace({ route, user, guideProject, guideProjectPaused }
   if (route.agentTab === 'plugins') {
     const view = route.pluginView ?? 'market';
     return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50">
-      <section className="mx-auto max-w-[1440px] p-4 sm:p-6">
-        <h1 className="ui-page-title mb-5">{t('插件')}</h1>
+      <section className="mx-auto max-w-[1280px] px-4 pb-8 pt-5 sm:px-6">
+        <LibraryHeading route={route} view={view} />
         <PluginWorkbench key={[user.code, view, route.projectCode, route.pluginCode, route.pluginRevision, route.pluginSkillCode].join(':')}
-          accountCode={user.code} view={view} projectCode={route.projectCode} project={guideProject}
+          accountCode={user.code} view={view} projectCode={route.projectCode} project={guideProject} libraryContext={route}
           initialCode={route.pluginCode} initialRevision={route.pluginRevision} initialSkillCode={route.pluginSkillCode}
           hrefForView={(next) => pluginWorkspacePath(route, { view: next })}
           onOpenProjectDraft={({ code, revision }) => navigateWorkspace(pluginWorkspacePath(route, { view: 'project', code, revision }))} />
@@ -315,10 +316,11 @@ function AgentFleetRoute({ route, user, project, projectPaused }: { route: Works
   const discovery = projects.isError || projects.isPaused ? 'failed' : projects.isPending ? 'pending'
     : projects.data.length ? 'available' : 'empty';
   const retryProjects = () => void projects.refetch();
-  return <AgentFleetWorkbench route={route} user={user} project={project} discovery={discovery} retryProjects={retryProjects}
+  const visibleProjects = projects.isSuccess && !projects.isPaused ? projects.data : undefined;
+  return <AgentFleetWorkbench route={route} user={user} project={project} projects={visibleProjects} discovery={discovery} retryProjects={retryProjects}
     connection={(agent, paused) => <AgentConnectionWorkspace key={JSON.stringify([user.code, project?.code, agent?.agent_code])}
       discovery={discovery} retryProjects={retryProjects}
-      agent={agent} identityPaused={paused || projectPaused} route={route} setup={route.agentSetup} user={user} project={project} projects={projects.isSuccess && !projects.isPaused ? projects.data : undefined} />}
+      agent={agent} identityPaused={paused || projectPaused} route={route} setup={route.agentSetup} user={user} project={project} projects={visibleProjects} />}
     guide={<AgentUsageGuide route={route} project={project} />} />;
 }
 
@@ -337,10 +339,11 @@ function AgentLibraryWorkspace({ route, user }: { route: WorkspaceRoute; user: A
   // Only explicit team membership provides a team-library context. External project membership does not.
   const team = teams.data?.find(item => item.code === route.teamCode) ?? (!route.teamCode ? teams.data?.find(item => item.code === project?.team_code) : undefined);
   const projectIssue = route.projectCode && projects.isSuccess && !project ? t('无法访问所选项目，请切换到有权限的项目。') : undefined;
-  return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50"><section className="mx-auto max-w-[1440px] p-4 sm:p-6">
-    <header className="mb-6"><h1 className="ui-page-title">{t('技能库')}</h1><p className="ui-page-description">{t('管理可用技能、项目固定版本和本机同步。')}</p></header>
+  return <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-slate-50"><section className="mx-auto max-w-[1280px] px-4 pb-8 pt-5 sm:px-6">
+    <LibraryHeading route={route} />
     <SkillError error={projects.error || teams.error} />
     <SkillsWorkbench key={user.code + ':' + (route.skillCode ?? '')} initialSkillCode={route.skillCode} initialTab={initialTab} project={project} team={team} projects={projects.data} teams={teams.data} projectIssue={projectIssue}
+      libraryContext={route}
       onProjectChange={(code, view) => navigateWorkspace(skillLibraryContextPath({ ...route, projectCode: code || undefined }, view))}
       onTeamChange={(code, view) => navigateWorkspace(skillLibraryContextPath({ ...route, teamCode: code || undefined }, view))} />
   </section></main>;

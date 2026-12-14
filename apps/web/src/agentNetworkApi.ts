@@ -1,8 +1,10 @@
 import type {
-  AdoptThreadConclusionInput, CollabThreadDetail, CollabThreadFilters, CollabThreadSummary, CreateRegisteredAgentInput,
+  AgentIdentityRevision, AgentRuntime, AdoptThreadConclusionInput, CollabThreadDetail, CollabThreadFilters, CollabThreadSummary, CreateRegisteredAgentInput,
   CreateThreadRulingInput, ProjectSharedAgentCard, PublishPrivateExcerptInput, RegisteredAgentSummary, ResolveDelegationGateInput,
   TaskAgentCollabSummary, UpdateRegisteredAgentInput,
 } from '../../../packages/contracts/src/agent-network';
+import type { AgentSkills, AgentSkillsInput } from '../../../packages/contracts/src/agent-skills';
+import type { WorkEventInput, WorkThread, WorkThreadDetail, WorkEvent } from '../../../packages/contracts/src/agent-work';
 import { isPublicCode } from '../../../packages/contracts/src/public-code';
 import { fetchEnvelope, fetchWebResource } from './api';
 import { ApiError } from './apiError';
@@ -23,6 +25,39 @@ function write<T>(path: string, method: 'POST' | 'PATCH' | 'PUT', input: object)
 
 export function listRegisteredAgents(project?: string, signal?: AbortSignal) {
   return fetchEnvelope<RegisteredAgentSummary[]>(`/agents${querySuffix({ project })}`, { signal, cache: 'no-store' });
+}
+
+export function getAgentRuntime(agentCode: string, project?: string, signal?: AbortSignal) {
+  return fetchEnvelope<AgentRuntime>(`/agents/${encodeURIComponent(agentCode)}/runtime${querySuffix({ project })}`, { signal, cache: 'no-store' });
+}
+
+export type AgentWorkScope = { project?: string; scope?: 'personal' };
+const workPath = (agentCode: string) => `/agents/${encodeURIComponent(agentCode)}/work`;
+
+export function listAgentWork(agentCode: string, filters: AgentWorkScope & { day?: string; timezone: string },
+  cursor?: string, signal?: AbortSignal) {
+  return fetchEnvelope<{ threads: WorkThread[]; has_more: boolean }>(
+    workPath(agentCode) + querySuffix({ ...filters, cursor, limit: '12' }), { signal, cache: 'no-store' });
+}
+
+export function readAgentWork(agentCode: string, threadCode: string, scope: AgentWorkScope, cursor?: string, signal?: AbortSignal) {
+  return fetchEnvelope<WorkThreadDetail>(
+    `${workPath(agentCode)}/${encodeURIComponent(threadCode)}${querySuffix({ ...scope, cursor, limit: '20' })}`,
+    { signal, cache: 'no-store' });
+}
+
+export function recordAgentWork(agentCode: string, input: WorkEventInput) {
+  return write<{ thread: WorkThread; event: WorkEvent; duplicate: boolean }>(workPath(agentCode) + '/events', 'POST', input);
+}
+
+export function sleepAgentWork(agentCode: string, threadCode: string) {
+  return write<{ thread: WorkThread; processed: boolean }>(workPath(agentCode) + '/sleep', 'POST', { thread_code: threadCode });
+}
+
+export function forgetAgentWork(agentCode: string, threadCode: string) {
+  return fetchEnvelope<{ forgotten: true }>(`${workPath(agentCode)}/${encodeURIComponent(threadCode)}`, {
+    method: 'DELETE', cache: 'no-store',
+  });
 }
 
 interface AgentDirectoryPage {
@@ -124,4 +159,24 @@ export function adoptThreadConclusion(code: string, input: AdoptThreadConclusion
 
 export function getTaskAgentCollabSummary(taskCode: string, signal?: AbortSignal) {
   return fetchEnvelope<TaskAgentCollabSummary>(`/tasks/${encodeURIComponent(taskCode)}/agent-collab-summary`, { signal, cache: 'no-store' });
+}
+
+export function readIdentityHistory(code: string, signal?: AbortSignal) {
+  return fetchEnvelope<{ revisions: AgentIdentityRevision[] }>(`/agents/${encodeURIComponent(code)}/history`, { signal, cache: 'no-store' });
+}
+
+export function clearIdentityHistory(code: string) {
+  return fetchEnvelope<{ deleted: number }>(`/agents/${encodeURIComponent(code)}/history`, { method: 'DELETE', cache: 'no-store' });
+}
+
+function agentSkillsPath(code: string, project?: string) {
+  return `/agents/${encodeURIComponent(code)}/skills${querySuffix({ project })}`;
+}
+
+export function readAgentSkills(code: string, project?: string, signal?: AbortSignal) {
+  return fetchEnvelope<AgentSkills>(agentSkillsPath(code, project), { signal, cache: 'no-store' });
+}
+
+export function equipAgentSkills(code: string, project: string | undefined, input: AgentSkillsInput) {
+  return write<AgentSkills>(agentSkillsPath(code, project), 'PUT', input);
 }

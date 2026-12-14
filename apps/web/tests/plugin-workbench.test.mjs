@@ -63,7 +63,7 @@ test('plugin details survive login and a project switch clears the former select
   const route = routing.parseWorkspacePath(path);
   assert.deepEqual(route, { view: 'agent', agentTab: 'plugins', projectCode: 'P1', pluginView: 'project', pluginCode: published.code, pluginRevision: 3 });
   assert.equal(routing.workspacePathAfterLogin('https://example.test' + path, false), path);
-  assert.equal(switching.projectSwitchPath(route, 'P2'), '/agent/plugins?project=P2&view=project');
+  assert.equal(switching.projectSwitchPath(route, 'P2'), '/library/plugins?project=P2&view=project');
   assert.equal(routing.workspacePathAfterLogin('https://example.test/admin/plugins', true), '/admin/plugins');
   assert.equal(routing.parseWorkspacePath('/admin/plugins').adminTab, 'plugins');
   assert.equal(routing.parseWorkspacePath('/agent/plugins?plugin=duplicate&plugin=ignored').pluginCode, undefined);
@@ -73,7 +73,7 @@ test('market shows the fixed hosted download and linked built-in skill', () => {
   const html = render({ view: 'market', initialSkillCode: 'SKILL1' }, published);
   assert.ok(html.includes('Diagram Design'));
   assert.ok(html.includes('/api/plugins/' + published.code + '/versions/3/targets/codex/download'));
-  assert.ok(html.includes('/agent/skills?skill_view=platform&amp;skill=SKILL1'));
+  assert.ok(html.includes('/library/skills?skill_view=platform&amp;skill=SKILL1'));
   assert.ok(html.includes('收藏此版本'));
   assert.doesNotMatch(html, /发布版本|上传安装包|下架插件/);
 });

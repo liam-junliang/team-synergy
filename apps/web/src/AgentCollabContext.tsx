@@ -4,6 +4,7 @@ import type {
   A2AAdoptTarget, AdoptThreadConclusionInput, CollabThreadDetail, PublishPrivateExcerptInput,
 } from '../../../packages/contracts/src/agent-network';
 import { adoptThreadConclusion, agentCollabKey, getCollabThread, publishPrivateExcerpt } from './agentNetworkApi';
+import { ownPortrait } from './agentPortrait';
 import { agentFieldClass } from './AgentRegistrationFields';
 import { conditionFields, emptyEvidence, ExperienceEvidenceFields } from './ExperienceEvidenceFields';
 import { experienceKey, type ExperienceDraft, type ExperienceEvidence } from './experienceApi';
@@ -68,9 +69,9 @@ export function AgentCollabContext({ thread, userCode, project, highlighted, onH
     setAction(action === 'publish-for-experience' ? 'experience' : undefined);
   }
 
-  return <aside aria-label={t('委派拓扑与关联对象')} className="min-h-0 shrink-0 space-y-3 overflow-y-auto border-t border-slate-200 bg-slate-50 px-3 pt-4 pb-20 lg:w-64 lg:border-t-0 lg:border-l xl:w-80">
+  return <aside id="collab-context" tabIndex={-1} aria-label={t('委派拓扑与关联对象')} className="collab-side">
     <ContextCard title={t('委派与沟通拓扑')}>
-      <Topology topology={thread.topology} highlighted={highlighted} onHighlight={onHighlight} />
+      <Topology topology={thread.topology} userCode={userCode} highlighted={highlighted} onHighlight={onHighlight} />
     </ContextCard>
     <ContextCard title={t('关联项目对象')}>
       <ul className="space-y-1.5">
@@ -123,7 +124,7 @@ export function AgentCollabContext({ thread, userCode, project, highlighted, onH
 }
 
 function ContextCard({ title, children }: { title: string; children: React.ReactNode }) {
-  return <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
+  return <section className="collab-side-section">
     <h3 className="text-sm font-bold text-slate-900">{title}</h3>
     {children}
   </section>;
@@ -132,20 +133,20 @@ function ContextCard({ title, children }: { title: string; children: React.React
 function ContextButton({ label, receipt, onClick }: { label: string; receipt?: string; onClick: () => void }) {
   return receipt
     ? <p role="status" className="rounded-lg bg-emerald-50 px-2.5 py-2 text-xs font-semibold text-emerald-900">{receipt}</p>
-    : <button type="button" className={`${collabQuietButton} flex w-full items-center justify-between gap-2 text-left`} onClick={onClick}>{label}<span aria-hidden="true">→</span></button>;
+    : <button type="button" className="collab-side-action" onClick={onClick}>{label}<span aria-hidden="true">→</span></button>;
 }
 
 const topologyEdgeLabel: Record<string, string> = {
   readonly_consult: '只读咨询', write_delegation: '写入委派', upstream_drift: '上游修订变更', excerpt_publish: '结论摘录',
 };
 
-function Topology({ topology, highlighted, onHighlight }: {
-  topology: CollabThreadDetail['topology']; highlighted?: string; onHighlight: (code: string) => void;
+function Topology({ topology, userCode, highlighted, onHighlight }: {
+  topology: CollabThreadDetail['topology']; userCode: string; highlighted?: string; onHighlight: (code: string) => void;
 }) {
   const marker = useId();
   const { nodes, edges } = topology;
   const centerX = 152;
-  const nodeWidth = 166;
+  const nodeWidth = 182;
   const rowHeight = 56;
   const height = nodes.length * rowHeight + 8;
   const position = new Map(nodes.map((node, index) => [node.agent_code, 30 + index * rowHeight]));
@@ -154,10 +155,10 @@ function Topology({ topology, highlighted, onHighlight }: {
 
   return <>
     <p className="text-xs text-slate-500">{t('选择分身以高亮它的发言。')}</p>
-    <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50">
+    <div className="collab-topology">
       <svg viewBox={`0 0 300 ${height}`} className="block w-full" role="group" aria-label={t('委派与沟通拓扑')}>
         <defs><marker id={marker} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M0 0L10 5L0 10z" fill="#0891b2" />
+          <path d="M0 0L10 5L0 10z" fill="#7190db" />
         </marker></defs>
         {edges.map((edge, index) => {
           const from = position.get(edge.from_agent_code);
@@ -168,7 +169,7 @@ function Topology({ topology, highlighted, onHighlight }: {
           const laneX = left ? 19 + index % 5 * 8 : 280 - index % 5 * 8;
           const fromY = from + (from === to ? -8 : 0);
           const toY = to + (from === to ? 8 : 0);
-          return <path key={edge.id} d={`M${nodeX} ${fromY}C${laneX} ${fromY},${laneX} ${toY},${nodeX} ${toY}`} fill="none" stroke="#0891b2"
+          return <path key={edge.id} d={`M${nodeX} ${fromY}C${laneX} ${fromY},${laneX} ${toY},${nodeX} ${toY}`} fill="none" stroke="#7190db"
             strokeWidth="1.7" strokeDasharray={edge.gate_status === 'pending' ? '4 3' : undefined} markerEnd={`url(#${marker})`}>
             <title>{t(topologyEdgeLabel[edge.label] ?? edge.label)}</title>
           </path>;
@@ -176,7 +177,9 @@ function Topology({ topology, highlighted, onHighlight }: {
         {nodes.map((node, index) => {
           const y = 30 + index * rowHeight;
           const active = highlighted === node.agent_code;
+          const avatar = ownPortrait(node, userCode);
           const label = node.handle || node.display_name;
+          const width = avatar ? 15 : 17;
           const presence = t(node.online ? '在线' : '离线');
           return <g key={node.agent_code} role="button" tabIndex={0} aria-pressed={active} aria-label={`${label} · ${node.owner_display_name} · ${presence}`}
             className="group cursor-pointer outline-none" onClick={() => onHighlight(node.agent_code)} onKeyDown={event => {
@@ -184,9 +187,13 @@ function Topology({ topology, highlighted, onHighlight }: {
             }}>
             <title>{`${label} · ${node.owner_display_name} · ${presence}`}</title>
             <rect x={centerX - nodeWidth / 2} y={y - 17} width={nodeWidth} height="34" rx="8"
-              className={active ? 'fill-cyan-100 stroke-cyan-600' : 'fill-white stroke-slate-300 group-hover:stroke-cyan-500 group-focus-visible:stroke-cyan-600'} strokeWidth="1.5" />
-            <circle cx={centerX - nodeWidth / 2 + 13} cy={y} r="4" className={node.online ? 'fill-emerald-500' : 'fill-slate-400'} />
-            <text x={centerX - nodeWidth / 2 + 23} y={y + 4} className="pointer-events-none fill-slate-900 text-[11px] font-semibold">{label.length > 22 ? `${label.slice(0, 21)}…` : label}</text>
+              className={active ? 'fill-indigo-100 stroke-indigo-600' : 'fill-white stroke-slate-300 group-hover:stroke-indigo-500 group-focus-visible:stroke-indigo-600'} strokeWidth="1.5" />
+            {avatar && <image href={avatar} x={centerX - nodeWidth / 2 + 5} y={y - 16} width="32" height="32" aria-hidden="true" />}
+            <circle cx={centerX - nodeWidth / 2 + (avatar ? 32 : 13)} cy={avatar ? y + 9 : y} r="4" stroke="white"
+              className={node.online ? 'fill-emerald-500' : 'fill-slate-400'} />
+            <text x={centerX - nodeWidth / 2 + (avatar ? 42 : 23)} y={y + 4} className="pointer-events-none fill-slate-900 text-[13px] font-semibold">
+              {label.length > width ? `${label.slice(0, width - 1)}…` : label}
+            </text>
           </g>;
         })}
       </svg>

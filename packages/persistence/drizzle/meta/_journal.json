@@ -568,6 +568,34 @@
       "when": 1795047420000,
       "tag": "0081_test_result_defect_lookup",
       "breakpoints": true
+    },
+    {
+      "idx": 81,
+      "version": "7",
+      "when": 1797219600000,
+      "tag": "0082_agent_identity_and_memory_model",
+      "breakpoints": true
+    },
+    {
+      "idx": 82,
+      "version": "7",
+      "when": 1797219660000,
+      "tag": "0083_agent_work_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 83,
+      "version": "7",
+      "when": 1797219720000,
+      "tag": "0084_agent_general_profile",
+      "breakpoints": true
+    },
+    {
+      "idx": 84,
+      "version": "7",
+      "when": 1797219780000,
+      "tag": "0085_agent_identity_history",
+      "breakpoints": true
     }
   ]
 }

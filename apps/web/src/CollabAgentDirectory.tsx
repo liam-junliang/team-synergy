@@ -3,6 +3,7 @@ import { skipToken, useQuery } from '@tanstack/react-query';
 import type { ProjectSharedAgentCard, RegisteredAgentSummary } from '../../../packages/contracts/src/agent-network';
 import { isPublicCode } from '../../../packages/contracts/src/public-code';
 import { agentCollabKey, agentFleetKey, listProjectAgents, listRegisteredAgents } from './agentNetworkApi';
+import { ownPortrait } from './agentPortrait';
 import { agentInboundPolicyLabels } from './AgentRegistrationFields';
 import { listMcpConnections, type McpConnection } from './mcpConnectionsApi';
 import { matchingGrantStatus } from './RemoteMcpConnectionGuide';
@@ -19,7 +20,10 @@ type Card = ProjectSharedAgentCard | RegisteredAgentSummary;
 export function CollabDirectoryAction({ userCode, context }: DirectoryProps) {
   const [open, setOpen] = useState(false);
   return <>
-    <button type="button" className="ui-button ui-button-secondary w-full" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+    <button type="button" className="collab-cta" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+        <circle cx="9" cy="8" r="3.5" /><path d="M2.5 20v-1a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1M19 8v6m-3-3h6" />
+      </svg>
       {t(context.projectCode ? '查找协作分身' : '查找我的分身')}
     </button>
     {open && <CollabAgentDirectory userCode={userCode} context={context} onClose={() => setOpen(false)} />}
@@ -54,15 +58,20 @@ function validCard(agent: Card) {
     && typeof agent.inbound_policy === 'string' && Object.hasOwn(agentInboundPolicyLabels, agent.inbound_policy) && typeof agent.online === 'boolean';
 }
 
-function AgentIdentity({ agent }: { agent: Card }) {
-  return <div id={`collab-identity-${agent.agent_code}`} className="min-w-0 space-y-1 text-sm [overflow-wrap:anywhere]">
-    <p><strong className="text-slate-900">{agent.display_name}</strong> <span className="text-slate-600">{agent.handle}</span></p>
-    <p className="text-xs text-slate-600">{t('所有者')} · {agent.owner_display_name} @{agent.owner_account}</p>
-    <code className="block text-xs text-slate-600">{agent.agent_code}</code>
-    <p className="text-xs leading-5 text-slate-600">
-      <span className={agent.online ? 'font-medium text-emerald-700' : ''}>{t(agent.online ? '在线' : '离线')}</span>
-      {' · '}{t(agentInboundPolicyLabels[agent.inbound_policy])}
-    </p>
+function AgentIdentity({ agent, avatar }: { agent: Card; avatar?: string }) {
+  return <div id={`collab-identity-${agent.agent_code}`} className="collab-directory-identity">
+    <span aria-hidden="true">{avatar
+      ? <img alt="" src={avatar} width="48" height="48" />
+      : Array.from(agent.display_name.trim())[0]}</span>
+    <div>
+      <p><strong className="text-slate-900">{agent.display_name}</strong> <span className="text-slate-600">{agent.handle}</span></p>
+      <p className="text-xs text-slate-600">{t('所有者')} · {agent.owner_display_name} @{agent.owner_account}</p>
+      <code className="block text-xs text-slate-600">{agent.agent_code}</code>
+      <p className="text-xs leading-5 text-slate-600">
+        <span className={agent.online ? 'font-medium text-emerald-700' : ''}>{t(agent.online ? '在线' : '离线')}</span>
+        {' · '}{t(agentInboundPolicyLabels[agent.inbound_policy])}
+      </p>
+    </div>
   </div>;
 }
 
@@ -126,6 +135,7 @@ export function CollabAgentDirectory({ userCode, context, onClose }: DirectoryPr
   const expired = reads.some(read => read.isStale);
   const rows = projectCode ? directory.data?.agents.filter(agent => validCard(agent)
     && (agent.owner_user_code !== userCode || mine.some(item => item.agent_code === agent.agent_code))) ?? [] : mine;
+  const avatars = new Map(mine.map(agent => [agent.agent_code, ownPortrait(agent, userCode)]));
   const target = selection && sender?.agent_code === selection.sender
     ? rows.find(row => row.agent_code === selection.recipient) : undefined;
   const mode = selection?.mode;
@@ -155,7 +165,7 @@ export function CollabAgentDirectory({ userCode, context, onClose }: DirectoryPr
     </div> : loading ? <p role="status" className="ui-help">{t('正在读取 Agent 分身…')}</p>
       : target && prompt ? <div className="space-y-4">
         <button type="button" className="ui-next-action" onClick={() => setSelection(undefined)}>← {t('返回分身列表')}</button>
-        <AgentIdentity agent={target} />
+        <div className="collab-directory-target"><AgentIdentity agent={target} avatar={avatars.get(target.agent_code)} /></div>
         {localAvailable && remoteAvailable && selection && <AgentChannelChoice selected={selection.mode}
           localLabel={t('本机分身')} onChange={mode => setSelection({ ...selection, mode })} />}
         <p className="ui-help">{t('把核对提示交给已连接的分身，确认结果后再决定是否咨询。')}</p>
@@ -169,7 +179,7 @@ export function CollabAgentDirectory({ userCode, context, onClose }: DirectoryPr
             {!sender && <option value="">{t('选择分身')}</option>}
             {senders.map(agent => <option key={agent.agent_code} value={agent.agent_code}>{agent.display_name} · {agent.handle} · {agent.agent_code}</option>)}
           </select>
-        </label> : <p className="rounded-lg bg-slate-50 p-3 text-sm leading-6 text-slate-700">
+        </label> : <p className="collab-directory-hint">
           {senderHint}{' '}
           <a className="ui-next-action" href={fleetPath}>{t('我的 Agent')}</a>
         </p>}
@@ -178,9 +188,9 @@ export function CollabAgentDirectory({ userCode, context, onClose }: DirectoryPr
           ? '这里只有你选中的分身。请其他成员共享分身，或从我的 Agent 共享另一个分身。'
           : '还需要另一个分身。')}{' '}
           <a className="ui-next-action" href={fleetPath}>{t('我的 Agent')}</a></p>}
-        {rows.length ? <ul className="divide-y divide-slate-200">
-          {rows.map(agent => <li key={agent.agent_code} className="flex flex-wrap items-center justify-between gap-3 py-3">
-            <AgentIdentity agent={agent} />
+        {rows.length ? <ul className="collab-directory-list">
+          {rows.map(agent => <li key={agent.agent_code} className="collab-directory-row">
+            <AgentIdentity agent={agent} avatar={avatars.get(agent.agent_code)} />
             <div className="flex flex-wrap items-center gap-2">
               {agent.owner_user_code === userCode && <a className="ui-next-action" aria-describedby={`collab-identity-${agent.agent_code}`} href={agentFleetWorkspacePath(context, {
                 drawer: 'connect', agentCode: agent.agent_code,

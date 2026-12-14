@@ -12,7 +12,8 @@ import {
 import { CopyCommand, SkillError } from './SkillShared';
 import { useLocale } from './useLocale';
 import { WorkspaceDialog } from './WorkspaceDialog';
-import { agentWorkspacePath, type PluginWorkspaceView } from './workspaceRouting';
+import { agentWorkspacePath, type AgentWorkspaceContext, type PluginWorkspaceView } from './workspaceRouting';
+import { LibraryEmpty, LibraryIcon, LibrarySearch } from './ResourceLibrary';
 
 const viewLabels = { market: '插件市场', my: '我的插件', project: '项目插件' } satisfies Record<PluginWorkspaceView, string>;
 const scopes = { market: 'platform', my: 'personal', project: 'project' } as const satisfies Record<PluginWorkspaceView, PluginScope>;
@@ -29,6 +30,7 @@ type ConfirmedCommand = Extract<Command, { kind: 'version' }> | { kind: 'archive
 
 interface Props {
   accountCode: string;
+  libraryContext?: AgentWorkspaceContext;
   view: PluginWorkspaceView;
   administration?: boolean;
   projectCode?: string;
@@ -40,30 +42,50 @@ interface Props {
   onOpenProjectDraft?: (reference: PluginRevisionReference) => void;
 }
 
-function CollabPluginCard({ accountCode, host }: { accountCode: string; host: PluginHost | '' }) {
+function CollabPluginCard({ accountCode, host, administration }: { accountCode: string; host: PluginHost | ''; administration: boolean }) {
   const bundle = useQuery({
     queryKey: ['plugins', accountCode, 'collab-bundle'],
     queryFn: ({ signal }) => getCollabPluginBundle(signal),
   });
-  return <section aria-labelledby="collab-plugin-title" className="mb-4 rounded-xl border border-slate-200 bg-white p-5">
-    <h2 id="collab-plugin-title" className="text-lg font-semibold text-slate-950">
-      {t('Team Synergy 协作插件')} <span className="text-sm font-normal text-slate-600">{bundle.data?.manifest.version}</span>
-    </h2>
-    <p className="mt-1 text-sm text-slate-600">{t('通过远程 MCP 在宿主中查看协作收件箱并答复咨询。')}</p>
-    {bundle.isPending ? <p role="status">{t('正在加载…')}</p> : bundle.isError ? <SkillError error={bundle.error} />
-      : <div className="mt-4 grid gap-3 md:grid-cols-3">{bundle.data.manifest.artifacts
-        .filter(artifact => !host || artifact.host === host)
-        .map(artifact => <div key={artifact.host} className="min-w-0">
-          <a className="ui-button ui-button-secondary" href={'/api' + bundle.data.downloads[artifact.host]} download={artifact.filename}>
-            {t('下载 {host} 插件', { host: pluginHostLabels[artifact.host] })}
-          </a>
-          <details className="mt-2 text-sm">
-            <summary className="cursor-pointer text-slate-700">{t('安装说明')}</summary>
-            <p className="my-2 break-all text-xs text-slate-600">{artifact.filename} · {t('{size} 字节', { size: artifact.size_bytes })}<br />
-              SHA-256 <code>{artifact.sha256}</code></p>
-            <CopyCommand command={artifact.installation_instructions} copyLabel={t('复制安装说明')} />
-          </details>
-        </div>)}</div>}
+  return <section aria-labelledby="collab-plugin-title" className={administration ? 'mb-4 rounded-xl border border-slate-200 bg-white p-5' : 'resource-bundle'}>
+    <div className="flex items-start gap-3.5">
+      {!administration && <span className="resource-bundle-icon"><LibraryIcon name="plugin" size={24} /></span>}
+      <div className="min-w-0">
+        <h2 id="collab-plugin-title" className="flex flex-wrap items-center gap-2 text-lg font-semibold text-slate-950">
+          {t('Team Synergy 协作插件')}
+          {bundle.data && <span className={administration ? 'text-sm font-normal text-slate-600' : 'rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-medium text-slate-600'}>
+            {bundle.data.manifest.version}
+          </span>}
+        </h2>
+        <p className="mt-1 text-sm leading-6 text-slate-600">{t('通过远程 MCP 在宿主中查看协作收件箱并答复咨询。')}</p>
+      </div>
+    </div>
+    {bundle.isPending ? <p role="status" className="ui-help mt-3">{t('正在加载…')}</p>
+      : bundle.isError ? <div className="mt-3"><SkillError error={bundle.error} />
+        <button type="button" className="ui-button ui-button-secondary mt-2" onClick={() => void bundle.refetch()}>{t('重试')}</button>
+      </div>
+        : <div className={'mt-5 grid items-start gap-3 ' + (host && !administration ? '' : 'md:grid-cols-3')}>
+          {bundle.data.manifest.artifacts.filter(artifact => !host || artifact.host === host).map(artifact => {
+            const size = t('{size} 字节', { size: artifact.size_bytes });
+            return <div key={artifact.host} className={administration ? 'min-w-0' : 'resource-install'}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <a className={'ui-button ' + (administration ? 'ui-button-secondary' : 'ui-button-strong')}
+                  href={'/api' + bundle.data.downloads[artifact.host]} download={artifact.filename}>
+                  {!administration && <LibraryIcon name="download" size={15} />}
+                  {t('下载 {host} 插件', { host: pluginHostLabels[artifact.host] })}
+                </a>
+                {!administration && <span className="text-xs tabular-nums text-slate-500">{size}</span>}
+              </div>
+              <details className="mt-3 text-sm">
+                <summary className="cursor-pointer text-slate-700">{t('安装说明')}</summary>
+                <p className="my-2 break-all text-xs leading-5 text-slate-600">{artifact.filename}{administration && ' · ' + size}<br />
+                  SHA-256 <code>{artifact.sha256}</code>
+                </p>
+                <CopyCommand command={artifact.installation_instructions} copyLabel={t('复制安装说明')} />
+              </details>
+            </div>;
+          })}
+        </div>}
   </section>;
 }
 
@@ -137,7 +159,7 @@ function CatalogRow({ item, current, onSelect }: { item: PluginCatalogItem; curr
   </button>;
 }
 
-function VersionPanel({ detail, version, versions, host, busy, canManage, maySubmitSource, activeProjectCode, onChange, onChoose, onRevise, onCommand, onConfirm, onSubmitSource }: {
+function VersionPanel({ detail, version, versions, host, busy, canManage, maySubmitSource, activeProjectCode, libraryContext, onChange, onChoose, onRevise, onCommand, onConfirm, onSubmitSource }: {
   detail: PluginDetail;
   version: PluginVersion;
   versions: PluginVersion[];
@@ -146,6 +168,7 @@ function VersionPanel({ detail, version, versions, host, busy, canManage, maySub
   canManage: boolean;
   maySubmitSource: boolean;
   activeProjectCode?: string;
+  libraryContext?: AgentWorkspaceContext;
   onChange: () => Promise<unknown>;
   onChoose: (revision: number) => void;
   onRevise: () => void;
@@ -166,9 +189,9 @@ function VersionPanel({ detail, version, versions, host, busy, canManage, maySub
     && (editable || Boolean(version.source_plugin_code && detail.can_edit));
   const sourceStatus = detail.kind === 'virtual' && version.targets.length === 0 ? '宿主兼容性未知' : '没有适用于此宿主的交付';
   const skillProject = activeProjectCode ?? detail.project_code ?? undefined;
+  const skillBase = agentWorkspacePath('skills', { ...libraryContext, projectCode: skillProject });
   const skillHref = detail.skill_code
-    ? agentWorkspacePath('skills', { projectCode: skillProject })
-      + (skillProject ? '&' : '?') + new URLSearchParams({ skill_view: 'platform', skill: detail.skill_code })
+    ? skillBase + (skillBase.includes('?') ? '&' : '?') + new URLSearchParams({ skill_view: 'platform', skill: detail.skill_code })
     : undefined;
   return <>
     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -259,7 +282,7 @@ function Confirmation({ command, busy, error, onClose, onConfirm }: {
 
 export function PluginWorkbench({
   accountCode, view, administration = false, projectCode, project, initialCode, initialRevision, initialSkillCode,
-  hrefForView, onOpenProjectDraft,
+  hrefForView, onOpenProjectDraft, libraryContext,
 }: Props) {
   useLocale();
   const queryClient = useQueryClient();
@@ -342,32 +365,47 @@ export function PluginWorkbench({
   const createAllowed = list.data?.pages[0]?.can_create && (scope !== 'platform' || administration);
   const showCollab = scope === 'platform' && !initialCode && !initialSkillCode &&
     ('team-synergy-collab ' + t('Team Synergy 协作插件')).toLowerCase().includes(search.trim().toLowerCase());
+  const filtering = !!search.trim() || !!host;
+  const noResults = !administration && list.isSuccess && !items.length && !list.hasNextPage && !selected;
+  const filters = <>
+    {administration ? <input type="search" className="form-control w-full" placeholder={t('搜索插件')} aria-label={t('搜索插件')} maxLength={200}
+      value={search} onChange={event => { setSearch(event.target.value); setSelection(undefined); }} />
+      : <LibrarySearch label={t('搜索插件')} placeholder={t('搜索插件')} value={search} maxLength={200}
+        onChange={value => { setSearch(value); setSelection(undefined); }} />}
+    <select className="form-control w-full" value={host} aria-label={t('按宿主筛选')}
+      onChange={event => { setHost(event.target.value as PluginHost | ''); setSelection(undefined); }}>
+      <option value="">{t('所有宿主')}</option>
+      {pluginHosts.map(value => <option key={value} value={value}>{pluginHostLabels[value]}</option>)}
+    </select>
+    {!administration && list.isSuccess && !showCollab && <span className="resource-count" role="status">
+      {t(list.hasNextPage ? '已加载 {count} 个插件' : '{count} 个插件', { count: items.length })}
+    </span>}
+    {createAllowed && <div className="flex flex-wrap gap-2 sm:ml-auto">
+      <button type="button" className="ui-button ui-button-secondary" disabled={busy} onClick={() => setEditor('create')}>{t('创建插件')}</button>
+      {administration && <button type="button" className="ui-button ui-button-secondary" disabled={busy}
+        onClick={() => importBundled.mutate()}>{t('导入 Diagram Design')}</button>}
+    </div>}
+  </>;
   return <>
-    {hrefForView && <nav aria-label={t('插件范围')} className="mb-4 flex flex-wrap gap-2">
+    {hrefForView && <nav aria-label={t('插件范围')} className="resource-nav">
       {(Object.keys(viewLabels) as PluginWorkspaceView[]).map(next => <a key={next} href={hrefForView(next)}
-        aria-current={view === next ? 'page' : undefined}
-        className={'ui-button ' + (view === next ? 'ui-button-primary' : 'ui-button-secondary')}>{t(viewLabels[next])}</a>)}
+        aria-current={view === next ? 'page' : undefined}>{t(viewLabels[next])}</a>)}
     </nav>}
-    {showCollab && <CollabPluginCard accountCode={accountCode} host={host} />}
-    {!queryEnabled ? <p className="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-600">
-      {t('请在页首选择一个项目。')}
-    </p> : <div className="grid items-start gap-4 lg:grid-cols-[19rem_minmax(0,1fr)]">
-      <aside aria-label={t('插件列表')} className="min-w-0 rounded-xl border border-slate-200 bg-white">
-        <div className="space-y-2 border-b border-slate-100 p-4">
-          <input type="search" className="form-control w-full" placeholder={t('搜索插件')} aria-label={t('搜索插件')} maxLength={200}
-            value={search} onChange={event => { setSearch(event.target.value); setSelection(undefined); }} />
-          <select className="form-control w-full" value={host} aria-label={t('按宿主筛选')}
-            onChange={event => { setHost(event.target.value as PluginHost | ''); setSelection(undefined); }}>
-            <option value="">{t('所有宿主')}</option>
-            {pluginHosts.map(value => <option key={value} value={value}>{pluginHostLabels[value]}</option>)}
-          </select>
-          {createAllowed && <div className="flex flex-wrap gap-2">
-            <button type="button" className="ui-button ui-button-secondary" disabled={busy} onClick={() => setEditor('create')}>{t('创建插件')}</button>
-            {administration && <button type="button" className="ui-button ui-button-secondary" disabled={busy}
-              onClick={() => importBundled.mutate()}>{t('导入 Diagram Design')}</button>}
-          </div>}
-        </div>
-        <div className="max-h-[28rem] space-y-1 overflow-y-auto p-2">
+    {queryEnabled && !administration && <div className="resource-filters">{filters}</div>}
+    {showCollab && <CollabPluginCard accountCode={accountCode} host={host} administration={administration} />}
+    {!queryEnabled ? <LibraryEmpty icon="folder" title={t('选择项目')} detail={t('请在页首选择一个项目。')} />
+      : noResults ? !showCollab && <LibraryEmpty icon={filtering ? 'search' : 'plugin'}
+        title={t(filtering ? '暂无匹配插件' : view === 'my' ? '还没有收藏或创建的插件' : '当前项目暂无插件')}
+        detail={t(filtering ? '尝试其他关键词，或切换宿主查看。' : view === 'my'
+          ? '在插件市场收藏需要的版本，之后可以直接从这里打开。' : '你可以从插件市场查看可用版本和安装说明。')}>
+        {filtering ? <button className="ui-button ui-button-secondary" type="button" onClick={() => { setHost(''); setSearch(''); setSelection(undefined); }}>
+          {t('重置筛选')}
+        </button> : hrefForView && <a className="ui-button ui-button-strong" href={hrefForView('market')}>{t('浏览插件市场')}</a>}
+      </LibraryEmpty>
+        : <div className="grid items-start gap-4 lg:grid-cols-[19rem_minmax(0,1fr)]">
+      <aside aria-label={t('插件列表')} className={administration ? 'min-w-0 rounded-xl border border-slate-200 bg-white' : 'resource-pane'}>
+        {administration && <div className="space-y-2 border-b border-slate-100 p-4">{filters}</div>}
+        <div className={administration ? 'max-h-[28rem] space-y-1 overflow-y-auto p-2' : 'space-y-1'}>
           <SkillError error={list.error || importBundled.error} />
           {list.isPending ? <p role="status" className="p-3 text-sm text-slate-600">{t('正在加载…')}</p>
             : items.length ? items.map(item => <CatalogRow key={item.code} item={item} current={item.code === selected?.code}
@@ -388,7 +426,7 @@ export function PluginWorkbench({
             : wrongScope ? <p className="text-sm text-slate-600">{t('当前范围内无法访问此插件。')}</p>
               : record && activeVersion ? <VersionPanel key={record.code + ':' + activeVersion.revision}
               detail={record} version={activeVersion} versions={versions} host={host} busy={busy}
-              canManage={canManage} maySubmitSource={maySubmitSource} activeProjectCode={projectCode} onChange={refresh}
+              canManage={canManage} maySubmitSource={maySubmitSource} activeProjectCode={projectCode} libraryContext={libraryContext} onChange={refresh}
               onChoose={revision => { act.reset(); setSelection({ code: record.code, revision }); }}
               onRevise={() => setEditor('revise')} onCommand={command => act.mutate(command)}
               onConfirm={command => { act.reset(); setConfirmation(command); }} onSubmitSource={() => submitSource.mutate()} />

@@ -6,6 +6,10 @@ interface IntegrityRule { readonly name: string; readonly references: readonly s
 /** Explicit reviewed parent tables. Never infer SQL identifiers from caller input or payloads. */
 const parents = {
   registered_agents: 'principal_id:users',
+  agent_identity_history: 'principal_id:users agent_id:registered_agents',
+  agent_work_threads: 'principal_id:users agent_id:registered_agents project_id:projects',
+  agent_work_events: 'thread_id:agent_work_threads',
+  agent_work_checkpoints: 'thread_id:agent_work_threads',
   project_agent_bindings: 'project_id:projects agent_id:registered_agents created_by:users',
   agent_derived_sessions: 'principal_id:users device_id:devices device_session_id:device_sessions agent_id:registered_agents',
   a2a_threads: 'owner_principal_id:users project_id:projects task_id:tasks topic_id:requirement_topics source_private_thread_id:a2a_threads excerpt_published_thread_id:a2a_threads',
@@ -151,6 +155,8 @@ const scopeRules = [
   sameScope('remote_mcp_grants', 'agent_id', 'registered_agents', 'principal_id'),
   sameScope('remote_mcp_oauth_requests', 'agent_id', 'registered_agents', 'principal_id'),
   sameScope('agent_derived_sessions', 'agent_id', 'registered_agents', 'principal_id'),
+  sameScope('agent_work_threads', 'agent_id', 'registered_agents', 'principal_id'),
+  sameScope('agent_identity_history', 'agent_id', 'registered_agents', 'principal_id'),
   sameScope('agent_derived_sessions', 'device_id', 'devices', 'principal_id'),
   sameScope('agent_derived_sessions', 'device_session_id', 'device_sessions', 'device_id'),
   sameScope('a2a_tasks', 'requester_agent_id', 'registered_agents', 'requester_principal_id', 'principal_id'),

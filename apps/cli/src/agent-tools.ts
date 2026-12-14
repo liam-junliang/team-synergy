@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { AgentToolInputError, type AgentToolOptions } from './agent-capabilities.js';
 import { experienceWriteFlags, experienceWriteScopes } from './agent-experience-options.js';
 import { createAgentConnection } from './agent-connection.js';
+import { registerPersonaCommands } from './agent-persona-tools.js';
 import { deviceLoginExample, deviceLoginStep } from './browser-auth.js';
 import { createAgentToolSession, localAgentCatalog, serveMemoryMcp } from './memory-mcp.js';
 
@@ -69,7 +70,8 @@ async function call(name: string, input: unknown, print: Print, options: AgentTo
 }
 export function registerAgentToolCommands(program: Command, print: Print) {
   program.description(program.description() + '\n\n' + firstReadHelp);
-  const agent = program.command('agent').description('配置成员自带 Agent 的平台 MCP');
+  const agent = program.command('agent').description('选择工作区 Agent、接入宿主、记录和恢复工作');
+  registerPersonaCommands(agent, print);
   experienceWriteFlags(agent.command('connect')).requiredOption('--harness <name>', 'codex / dsh / opencode / claudecode')
     .requiredOption('--project <code>', '固定项目编号').option('--capture', '显式注册已验证的原生会话采集')
     .option('--read-only', '仅开放查询工具，与 --capture 互斥')
@@ -107,6 +109,7 @@ export function registerAgentToolCommands(program: Command, print: Print) {
     .addHelpText('after', [
       '\n默认由 Agent 宿主启动。普通连接先调用 get_connection_context，确认项目后调用 list_project_materials。',
       '项目交付简报可通过 HTTP Connector 或 tsp tools call get_project_delivery_brief --project CODE 查看。',
+      '在当前工作区用 tsp agent use HANDLE 选择人格，重启普通连接即可同时使用本机工具、工作记录和协作能力。',
       '使用 --agent 时仅提供分身协作工具。先用 tsp project list 确认项目，将分身共享到该项目，再以 --project CODE 启动或向 list_project_agents 传入 projectCode。',
       '加上 --read-only 时仅列出项目分身。核对关联任务可在已登录的 CLI 运行 tsp task status <task_code>。',
     ].join('\n'))

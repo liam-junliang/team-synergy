@@ -272,7 +272,8 @@ test('WikiKnowledgeGraph and PersonalMemoryGraph render PG-first badges, drift a
         user: { code: 'ALICE', account: 'alice', display_name: 'Alice' },
       }),
     ));
-    assert.match(workspaceHtml, /Agent 中心 · 记忆与知识图谱/);
+    assert.match(workspaceHtml, /<h1[^>]*>记忆中心<\/h1>/);
+    assert.match(workspaceHtml, /<button[^>]*aria-pressed="true"[^>]*>项目记忆<\/button>/);
   } finally {
     client.clear();
   }
@@ -319,7 +320,7 @@ test('workspaceNavigation guard blocks in-app navigation and popstate when perso
     // Allowing navigation proceeds cleanly
     allow = true;
     assert.equal(navigation.navigateWorkspace('/agent/skills?project=P2', {}, browser), true);
-    assert.equal(currentPath, '/agent/skills?project=P2');
+    assert.equal(currentPath, '/library/skills?project=P2');
     assert.equal(routes.length, 2);
   } finally {
     unregister();

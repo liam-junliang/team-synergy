@@ -1,0 +1,331 @@
+.collab-workbench {
+  --ink: #192842;
+  --muted: #607089;
+  --line: #e2e8f2;
+  --blue: #315ac3;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  background: #f8fafd;
+  color: var(--ink);
+  scroll-padding-top: 3rem;
+  overflow-wrap: anywhere;
+}
+.collab-page {
+  width: min(100%, 80rem);
+  margin-inline: auto;
+  padding: 24px 24px 28px;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.collab-head, .collab-heading, .collab-header-actions, .collab-hint, .collab-task,
+.collab-search, .collab-tabs, .collab-empty-actions, .collab-receipt, .collab-thread-top,
+.collab-thread-actions, .collab-thread-meta, .collab-thread-refs, .collab-author, .collab-byline, .collab-time {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.collab-head { justify-content: space-between; gap: 7px 24px }
+.collab-heading { gap: 14px; min-width: 0 }
+.collab-heading h1 { font-size: 26px; font-weight: 750; line-height: 1.35; letter-spacing: -.025em }
+.collab-heading span {
+  min-width: 0;
+  max-width: min(270px, 42vw);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-left: 14px;
+  border-left: 1px solid #ccd5e5;
+  font-size: 13px;
+  color: var(--muted);
+}
+.collab-header-actions { gap: 12px }
+.collab-icon { flex-shrink: 0 }
+.collab-search {
+  width: clamp(242px, 24vw, 320px);
+  height: 39px;
+  gap: 0;
+  border: 1px solid #d9e0ec;
+  background: #fff;
+  border-radius: 12px;
+  color: var(--muted);
+  padding: 0 7px;
+}
+.collab-search:focus-within { border-color: #8aaafa; box-shadow: 0 0 0 3px #e7edff }
+.collab-search :is(button,a), .collab-hint button, .collab-list-heading button {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  font-size: 18px;
+  color: var(--muted);
+}
+.collab-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px;
+  font-size: 13px;
+  color: var(--ink);
+  border: 0;
+  outline: none;
+  box-shadow: none;
+}
+.collab-search input::placeholder { color: #77849d }
+.collab-search input::-webkit-search-cancel-button { display: none }
+.collab-hint { gap: 4px; color: var(--muted); font-size: 13px; line-height: 1.7; width: 100%; flex-wrap: nowrap }
+.collab-hint button { width: 22px; height: 22px; font-size: 15px; color: #75849f; flex-shrink: 0 }
+.collab-search :is(button,a):hover, .collab-hint button:hover, .collab-list-heading button:hover { color: var(--blue); background: #edf2ff }
+.collab-tabs { gap: 28px; margin: 20px 0 16px; border-bottom: 1px solid var(--line) }
+.collab-tabs > * {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 2px 13px;
+  border-bottom: 2px solid transparent;
+  color: #50617b;
+  font-weight: 500;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.collab-tabs > [aria-disabled] { color: #8693aa; cursor: help }
+.collab-tabs a:hover { color: var(--blue) }
+.collab-tabs > [aria-current] { color: var(--ink); border-color: #3867d9; font-weight: 700 }
+.collab-tabs [aria-current] svg { color: var(--blue) }
+.collab-tabs b { padding: 1px 6px; background: #ffe5d0; font-size: 11px; color: #94441a; border-radius: 8px }
+.collab-task, .collab-receipt { margin-bottom: 12px; font-size: 12px; color: var(--muted) }
+.collab-task a, .collab-receipt a { color: var(--blue); font-weight: 600 }
+.collab-board {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  background: #fff;
+  border-radius: 19px;
+  border: 1px solid #dee5f0;
+  overflow: clip;
+}
+.collab-placeholder, .collab-empty {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  padding: 36px 24px 58px;
+  overflow-y: auto;
+}
+.collab-placeholder { gap: 12px; font-size: 14px; color: var(--muted) }
+.collab-empty {
+  background: radial-gradient(ellipse 38% 52% at 44% 39%, #eaf2ff 0%, #f3f7ff88 60%, transparent 100%),
+    linear-gradient(160deg, #fff 25%, #fafbff 72%, #fff 100%);
+  justify-content: safe center;
+}
+.collab-empty h2 { font-size: clamp(24px, 2.1vw, 32px); font-weight: 750; line-height: 1.4; letter-spacing: -.025em; margin-top: 16px }
+.collab-empty p { font-size: 14px; line-height: 1.8; margin-top: 9px; color: #596b86; max-width: 32rem; text-wrap: pretty }
+.collab-empty-actions { justify-content: center; gap: 20px; margin-top: 25px }
+.collab-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: #192741;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 99px;
+  padding: 11px 21px;
+}
+.collab-cta:hover { background: #2f466d }
+.collab-header-actions .collab-cta { padding: 9px 16px; font-size: 13px }
+.collab-fleet-link { color: #425776; font-size: 14px; font-weight: 600; padding: 10px 3px }
+.collab-fleet-link span { margin-left: 3px }
+.collab-fleet-link:hover { color: var(--blue) }
+.collab-pair {
+  position: relative;
+  width: min(100%, 430px, 53vh);
+  aspect-ratio: 420/228;
+  flex-shrink: 0;
+  isolation: isolate;
+  user-select: none;
+}
+.collab-pair > svg { position: absolute; width: 100%; top: 0; left: 0; z-index: -1 }
+.collab-pair img { height: auto; position: absolute }
+.collab-pair::before, .collab-pair::after {
+  content: "";
+  position: absolute;
+  width: 32%;
+  height: 10%;
+  border-radius: 50%;
+  background: radial-gradient(ellipse closest-side, #91afe879, transparent);
+  filter: blur(4px);
+  bottom: 3%;
+  left: 15%;
+}
+.collab-pair::after { left: auto; right: 14%; bottom: 7%; background: radial-gradient(ellipse closest-side, #ffb78170, transparent) }
+.collab-pair .collab-blue { width: 44%; bottom: 3%; left: 9%; transform: rotate(8deg) }
+.collab-pair .collab-orange { width: 39%; bottom: 8%; right: 10%; transform: scaleX(-1) rotate(9deg) }
+.collab-bubble {
+  position: absolute;
+  top: 1%;
+  left: 43%;
+  width: 17%;
+  aspect-ratio: 1.42;
+  display: grid;
+  place-items: center;
+  color: #688fe8;
+  background: white;
+  border: 1px solid #fff;
+  border-radius: 50%;
+  filter: drop-shadow(0 5px 8px #5776ae22);
+}
+.collab-bubble::after { content: ""; position: absolute; left: 19%; bottom: -11%; width: 22%; height: 24%; background: white; clip-path: polygon(0 100%, 15% 0, 100% 0) }
+.collab-bubble i { width: 9%; aspect-ratio: 1; background: #789ff8; border-radius: 50%; box-shadow: -12px 0 #b3c8ff, 12px 0 #5179da }
+.collab-bubble svg { width: 41%; height: auto; stroke-width: 2.3 }
+.collab-list, .collab-side { flex-shrink: 0; min-height: 0; min-width: 0 }
+.collab-list { display: flex; flex-direction: column; width: clamp(250px, 25%, 318px); border-right: 1px solid var(--line) }
+.collab-list-heading { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 10px 20px }
+.collab-list-heading h2 { font-size: 15px; font-weight: 700 }
+.collab-list-heading h2 span { color: var(--muted); font-size: 12px; font-weight: 500; margin-left: 5px }
+.collab-list ul { min-height: 0; overflow-y: auto; padding: 0 10px 12px }
+.collab-list li + li { margin-top: 4px }
+.collab-list-item { display: grid; gap: 7px; padding: 14px; border-radius: 12px; border: 1px solid transparent }
+.collab-list-item:hover { background: #f6f8fe }
+.collab-list-item[aria-current] { border-color: #d2ddff; background: #f0f4ff }
+.collab-list-item > div { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted) }
+.collab-list-item h3 { font-size: 15px; line-height: 1.45; font-weight: 650 }
+.collab-list-item p { font-size: 13px; line-height: 1.6; color: #536481 }
+.collab-list-item b { color: #a45518; font-weight: 600 }
+.collab-status, .collab-visibility { display: inline-flex; gap: 5px; align-items: center; font-size: 12px }
+.collab-visibility svg { width: 15px; height: 15px }
+.collab-status { color: #4469b5; font-weight: 600 }
+.collab-status::before { content: ""; flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: currentColor }
+.collab-status:is([data-state="awaiting_gate"],[data-state="awaiting_ruling"]) { color: #a45518 }
+.collab-status[data-state="completed"] { color: #16825c }
+.collab-status:is([data-state="rejected"],[data-state="expired"]) { color: #65738c }
+.collab-timeline { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column }
+.collab-thread-header { flex-shrink: 0; padding: 18px 24px; border-bottom: 1px solid var(--line) }
+.collab-thread-top { color: var(--muted); gap: 8px 14px }
+.collab-thread-actions { gap: 6px; margin-left: auto }
+.collab-thread-actions button, .collab-thread-meta button {
+  color: #506381;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  gap: 4px;
+}
+.collab-thread-actions button { padding: 6px 8px; border: 1px solid var(--line); border-radius: 9px; min-height: 32px; font-weight: 600 }
+.collab-thread-actions button:hover, .collab-thread-actions button:is([aria-pressed="true"],[aria-expanded="true"]) { background: #eef3ff; color: #315ac3; border-color: #dae5ff }
+.collab-thread-actions .collab-mobile { display: none }
+.collab-thread-header h2 { margin-top: 8px; font-size: 20px; font-weight: 700; line-height: 1.45 }
+.collab-thread-meta, .collab-thread-refs { color: var(--muted); font-size: 12px; gap: 6px 14px; margin-top: 8px }
+.collab-thread-meta button { color: var(--blue); margin-left: auto }
+.collab-thread-meta button:hover { text-decoration: underline }
+.collab-thread-refs:empty { display: none }
+.collab-thread-refs { word-break: break-all }
+.collab-stream { min-height: 0; overflow-y: auto; scroll-padding-block: 4rem; flex: 1 }
+.collab-stream-items { padding: 20px 24px 48px; max-width: 56rem; margin-inline: auto }
+.collab-privacy { padding: 8px 12px; border-radius: 9px; background: #f3f6ff; line-height: 1.7; font-size: 12px; color: #455d8c }
+.collab-privacy + .collab-privacy { margin-top: 6px }
+.collab-day { display: flex; align-items: center; gap: 14px; font-size: 11px; color: var(--muted); margin-block: 20px 4px }
+.collab-day:first-child { margin-top: 0 }
+.collab-day::before, .collab-day::after { content: ""; height: 1px; flex: 1; background: #e9edf5 }
+.collab-message { padding: 18px 10px 18px 54px; margin-inline: -10px; min-width: 0; border-radius: 12px; scroll-margin-top: 8px }
+.collab-message + .collab-message { margin-top: 4px }
+.collab-message:is([data-kind="human_ruling"],[data-kind="human_note"]) { background: #fffbf1 }
+.collab-message[data-highlighted="true"] { background: #f2f5ff; box-shadow: inset 0 0 0 1px #b6caff }
+.collab-author { position: relative; min-height: 28px; align-items: baseline; gap: 4px 10px }
+.collab-avatar {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 12px;
+  left: -44px;
+  top: -3px;
+  background: #e6edff;
+  color: #3454aa;
+  font-size: 15px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.collab-avatar:has(img) { background: transparent }
+.collab-avatar img { width: 100%; height: auto; transform: scale(1.15) }
+.collab-message:is([data-kind="human_ruling"],[data-kind="human_note"]) .collab-avatar { color: #925117; background: #ffedd0 }
+.collab-message[data-kind="system_event"] .collab-avatar { color: #65748f; background: #f1f4fa }
+.collab-byline { min-width: 0; font-size: 12px; gap: 3px 8px; color: var(--muted) }
+.collab-byline strong { font-size: 14px; font-weight: 700; color: var(--ink) }
+.collab-handle { color: var(--blue) }
+.collab-profile { background: #f3f5fa; border-radius: 6px; padding: 2px 6px; font-size: 11px }
+.collab-time { margin-left: auto; font-size: 11px; color: var(--muted) }
+.collab-text { white-space: pre-wrap; font-size: 14px; line-height: 1.8; color: #2d405f; margin-top: 5px }
+.collab-message[data-kind="system_event"] .collab-text { color: #546781; font-size: 13px }
+.collab-gate { margin-top: 14px; line-height: 1.65 }
+.collab-side { border-left: 1px solid var(--line); width: clamp(225px, 23%, 284px); padding: 0 18px 32px; overflow-y: auto; background: #fbfcff }
+.collab-side-section { padding: 20px 0; display: grid; gap: 11px; grid-template-columns: minmax(0, 1fr) }
+.collab-side-section + .collab-side-section { border-top: 1px solid var(--line) }
+.collab-side-section h3 { font-size: 14px; font-weight: 700 }
+.collab-side-action, .collab-directory-row { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+.collab-side-action { font-weight: 600; font-size: 12px; color: #405579; text-align: left; width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; background: #fff }
+.collab-side-action:hover { background: #eef4ff; border-color: #b9ceff; color: var(--blue) }
+.collab-topology { max-height: 17rem; overflow-y: auto; border-radius: 12px; border: 1px solid #e3eafa; padding-block: 4px; background: radial-gradient(#dbe4f9 .8px, transparent .9px) 0 0/13px 13px, #f2f6ff }
+.collab-directory-list { display: grid; gap: 8px }
+.collab-directory-row { flex-wrap: wrap; padding: 14px; border-radius: 13px; border: 1px solid #e0e6f0 }
+.collab-directory-row:hover { border-color: #bfcfee }
+.collab-directory-identity { min-width: 0; display: grid; align-items: center; grid-template-columns: 48px minmax(0, 1fr); gap: 12px; overflow-wrap: anywhere; font-size: 14px; line-height: 1.5 }
+.collab-directory-identity > span { display: grid; width: 48px; height: 48px; place-items: center; border-radius: 50%; background: #ecf2ff; font-weight: 700; font-size: 19px; color: #375aaf }
+.collab-directory-identity code { display: block; font-size: 11px; color: #65758f; margin-block: 3px }
+.collab-directory-target, .collab-directory-hint { background: #f5f8ff; padding: 15px; border-radius: 14px; color: #3b4a66; font-size: 14px; line-height: 1.75 }
+
+@media (min-width: 64rem) {
+  .collab-page { height: 100%; min-height: 520px }
+}
+@media (max-width: 72rem) {
+  .collab-side { padding-inline: 14px }
+  .collab-stream-items, .collab-thread-header { padding-inline: 16px }
+  .collab-thread-actions button span { display: none }
+}
+@media (width < 64rem) {
+  .collab-page { padding: 20px }
+  .collab-list, .collab-side { width: auto; overflow: visible; border-inline: none }
+  .collab-list ul, .collab-stream { overflow: visible }
+  .collab-list li + li { border-top: 1px solid var(--line) }
+  .collab-timeline { flex: 0 0 auto }
+  .collab-side { border-top: 1px solid var(--line); padding-inline: 20px }
+  .collab-topology { max-width: 380px; width: 100%; margin-inline: auto }
+  .collab-back { font-size: 14px; font-weight: 600; color: var(--blue); padding-block: 6px 16px }
+  .collab-thread-actions .collab-desktop { display: none }
+  .collab-thread-actions .collab-mobile { display: inline-flex }
+  .collab-workbench[data-selected="true"] :is(.collab-head, .collab-tabs, .collab-task, .collab-list) { display: none }
+  .collab-status, .collab-visibility { font-size: 12px }
+}
+@media (width < 42rem) {
+  .collab-page { padding: 16px 14px 24px }
+  .collab-heading h1 { font-size: 23px }
+  .collab-hint { font-size: 12px; align-items: start }
+  .collab-header-actions { width: 100%; flex-wrap: nowrap; gap: 8px; margin-top: 6px }
+  .collab-header-actions .collab-cta { padding: 10px 12px; flex-shrink: 0; font-size: 12px }
+  .collab-search { width: auto; min-width: 0; flex: 1 }
+  .collab-tabs { margin: 14px 0; gap: 16px; flex-wrap: nowrap; overflow-x: auto; justify-content: space-between }
+  .collab-tabs > * { font-size: 13px; padding-inline: 0 }
+  .collab-tabs svg, .collab-header-actions .collab-cta svg { display: none }
+  .collab-board { border-radius: 15px }
+  .collab-empty { padding: 30px 16px 42px }
+  .collab-empty h2 { font-size: 22px; letter-spacing: 0 }
+  .collab-empty p { font-size: 13px }
+  .collab-empty-actions { margin-top: 20px; gap: 14px }
+  .collab-bubble i { box-shadow: -8px 0 #b3c8ff, 8px 0 #5179da }
+  .collab-message { padding-inline: 48px 8px; margin-inline: -8px }
+  .collab-gate { margin-left: -40px }
+  .collab-avatar { width: 30px; height: 30px; left: -40px }
+  .collab-thread-header h2 { font-size: 18px }
+  .collab-thread-top { gap: 8px }
+  .collab-thread-actions { gap: 4px }
+  .collab-thread-actions button { padding-inline: 6px }
+  .collab-side { padding-inline: 16px }
+}

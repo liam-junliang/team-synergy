@@ -37,7 +37,8 @@ test('overview counts an index once and the tabs include the experiences view', 
   assert.deepEqual(targets, ['projects', 'projects', 'personal', 'processing', 'processing']);
   const tabs = ui.MemoryCenterTabs({ selected: 'personal', onSelect: tab => targets.push(tab), disabled: true });
   const buttons = elements(tabs).filter(node => node.type === 'button');
-  assert.equal(buttons.length, 5); assert.equal(buttons.filter(node => node.props.disabled).length, 4);
+  assert.equal(buttons.length, 6); assert.equal(buttons.filter(node => node.props.disabled).length, 5);
+  assert.ok(buttons.some(node => node.props.children === 'Agent 经历'));
   assert.ok(buttons.some(node => node.props.children === '经验'));
 });
 

@@ -14,6 +14,16 @@ const projects = [
 ];
 const teams = [{ code: 'TEAM-A', name: 'Engineering' }, { code: 'TEAM-B', name: '产品团队' }];
 
+test('a library revision follows the first project choice but is dropped when leaving its project', () => {
+  const skill = 'S'.repeat(20);
+  const first = parseWorkspacePath(projectSwitchPath({ view: 'agent', agentTab: 'fleet', agentPanel: 'equipment',
+    skillCode: skill, skillRevision: 3, teamCode: 'A' }, 'P'));
+  assert.deepEqual(first, { view: 'agent', agentTab: 'fleet', agentPanel: 'equipment', projectCode: 'P',
+    skillCode: skill, skillRevision: 3 });
+  assert.deepEqual(parseWorkspacePath(projectSwitchPath(first, 'Q')), { view: 'agent', agentTab: 'fleet',
+    agentPanel: 'equipment', projectCode: 'Q' });
+});
+
 test('switching project preserves every project menu and clears previous-project detail state', () => {
   for (const view of PROJECT_SECTIONS) {
     const target = parseWorkspacePath(projectSwitchPath({ view, projectCode: 'OLD', documentCode: 'OLD-DOC', folderCode: 'OLD-FOLDER', createDocument: true, handoverCode: 'OLD-HANDOVER' }, 'NEW'));
