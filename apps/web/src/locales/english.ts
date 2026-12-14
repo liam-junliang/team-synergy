@@ -11,7 +11,6 @@ import agentGuide from './agentGuide.ts';
 import admin from './admin.ts';
 import intake from './intake.ts';
 import documentQuality from './documentQuality.ts';
-import systemAgent from './systemAgent.ts';
 import codeUnderstanding from './codeUnderstanding.ts';
 import memory from './memory.ts';
 import plugins from './plugins.ts';
@@ -20,4 +19,4 @@ import agentFleet from './agentFleet.ts';
 import agentCollab from './agentCollab.ts';
 import gettingStarted from './gettingStarted.ts';
 
-export default { ...plugins, ...documentQuality, ...workspace, ...knowledge, ...execution, ...projectSwitcher, ...permissions, ...testing, ...skills, ...core, ...agentConnection, ...agentGuide, ...admin, ...intake, ...systemAgent, ...codeUnderstanding, ...memory, ...agentCenter, ...agentFleet, ...agentCollab, ...gettingStarted };
+export default { ...plugins, ...documentQuality, ...workspace, ...knowledge, ...execution, ...projectSwitcher, ...permissions, ...testing, ...skills, ...core, ...agentConnection, ...agentGuide, ...admin, ...intake, ...codeUnderstanding, ...memory, ...agentCenter, ...agentFleet, ...agentCollab, ...gettingStarted };

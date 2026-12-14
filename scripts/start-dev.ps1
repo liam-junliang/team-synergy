@@ -168,26 +168,6 @@ $env:TSP_CORE_API_URL = "http://127.0.0.1:$ApiPort"
 $env:NO_PROXY = '127.0.0.1,localhost'
 $env:no_proxy = '127.0.0.1,localhost'
 
-# Deployment configuration contains paths/settings only. Secret contents stay in the selected credential store.
-$agentConfigPath = $env:TSP_SYSTEM_AGENT_CONFIG_FILE
-if ([string]::IsNullOrWhiteSpace($agentConfigPath)) {
-  $agentConfigPath = Join-Path (Split-Path $repoRoot -Parent) 'system-agent.config.json'
-}
-if (Test-Path -LiteralPath $agentConfigPath -PathType Leaf) {
-  $agentConfig = Get-Content -LiteralPath $agentConfigPath -Raw | ConvertFrom-Json
-  $agentSettingNames = @(
-    'TSP_SYSTEM_AGENT_ENABLED', 'TSP_SYSTEM_AGENT_DSH_BIN', 'TSP_SYSTEM_AGENT_WORKSPACE_ROOT',
-    'TSP_SYSTEM_AGENT_DSH_CREDENTIALS_FILE', 'TSP_SYSTEM_AGENT_API_KEY_FILE',
-    'TSP_SYSTEM_AGENT_MODEL', 'TSP_SYSTEM_AGENT_TIMEOUT_MS', 'TSP_SYSTEM_AGENT_MAX_TOKENS'
-  )
-  foreach ($agentSetting in $agentConfig.PSObject.Properties) {
-    if ($agentSettingNames -notcontains $agentSetting.Name -or $agentSetting.Value -isnot [string]) {
-      throw 'System Agent deployment configuration contains an unsupported setting.'
-    }
-    [System.Environment]::SetEnvironmentVariable($agentSetting.Name, $agentSetting.Value, 'Process')
-  }
-  Write-Step 'Loaded System Agent deployment settings'
-}
 $previousState = Get-PreviousState
 
 $apiUrl = "http://127.0.0.1:$ApiPort/health"

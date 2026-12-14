@@ -32,8 +32,6 @@ import { ProjectMemoryPanel } from './ProjectMemoryPanel';
 import { isDocumentLibraryTestAsset } from '../../../packages/contracts/src/testing';
 import { navigateWorkspace, readWorkspaceRoute } from './workspaceNavigation';
 import { projectMemoryQueryKey } from './memoryManagementApi';
-import { SystemAgentAnnotation } from './SystemAgentPanel';
-import { systemAgentDocumentEligible } from './systemAgentApi';
 import { projectDocumentWorkspacePath, projectFolderWorkspacePath, projectHomeWorkspacePath, requirementWorkspacePath, testingWorkspacePath } from './workspaceRouting';
 export { MarkdownDocument } from './MarkdownDocument';
 export { DocumentVersionHistory as ProjectDocumentHistory } from './DocumentVersionHistory';
@@ -341,7 +339,7 @@ export function ProjectDocumentsWorkbench({ projectCode, projectId, documentCode
                     authorName={memberName(historical?.created_by_user_code ?? document.updated_by_user_code ?? '')}
                     onToggleHistory={() => setHistoryOpen(open => !open)} onReturnCurrent={() => setViewRevision(null)} onEdit={() => openDocumentDialog(document)}
                     notice={<DocumentQualityPanel key={`${document.document_code}:${historical?.revision ?? document.current_revision}`} projectCode={document.project_code} documentCode={document.document_code} revision={historical?.revision ?? document.current_revision} onLocate={line => locateDocumentQualityLine(documentPaneRef.current, line)} />} />
-                  <div className="mx-auto max-w-[920px] px-4 py-3 sm:px-6 sm:py-4 lg:px-8">{!historical && systemAgentDocumentEligible(document) ? <SystemAgentAnnotation key={`${document.document_code}:${document.current_revision}`} target={{ project_code: document.project_code, document_code: document.document_code, title: document.title, base_revision: document.current_revision }} content={shownContent}><MarkdownDocument content={shownContent} outline={document.outline} /></SystemAgentAnnotation> : <MarkdownDocument content={shownContent} outline={historical ? undefined : document.outline} />}</div>
+                  <div className="mx-auto max-w-[920px] px-4 py-3 sm:px-6 sm:py-4 lg:px-8"><MarkdownDocument content={shownContent} outline={historical ? undefined : document.outline} /></div>
                 </article>;
               };
               return viewRevision === null ? renderVersion(null) : <DocumentVersionContent kind="library" document={document}

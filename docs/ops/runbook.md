@@ -27,7 +27,7 @@
 
 本机可执行 `tsp db:migrate`（源码安装需含 persistence 包与迁移目录），或 `node apps/core-api/dist/migrate.js`；二者复用 persistence 路径规则。首次管理员密码只在 stderr 显示一次，应当场录入秘密管理器。
 
-镜像不含 Codex 程序；系统 Agent 需另行受控安装配置，未配置时报告不可用。认证配置：TSP_AUTH_FAILURE_LIMIT 默认 5，TSP_AUTH_LOCK_SECONDS 默认 900。
+镜像不含 Codex 程序。认证配置：TSP_AUTH_FAILURE_LIMIT 默认 5，TSP_AUTH_LOCK_SECONDS 默认 900。
 
 ## 恢复到空库
 
@@ -72,11 +72,9 @@ tsp audit:export --since 2026-10-23T00:00:00Z > audit.ndjson
 
 输出每行一个事件，不混入进度或 envelope；按包含起点的时间过滤，使用固定高水位 ID、升序游标分页，高水位限制新分配 ID，不将跨页读取宣称为数据库事务快照；增量采集应重叠时间窗并按事件 code 去重，以覆盖并发事务的延迟提交。导出返回非 0 表示文件可能不完整，不可当作成功归档。新审计入库及历史事件导出均做凭据字段、Bearer、私钥和带口令 URL 脱敏；未结构化的历史坏 payload 以脱敏占位符表示。导出文件仍含业务审计信息，限制访问与保留期限。可选 webhook 和 OTel 未启用。
 
-## 系统 Agent 临时目录
+## 旧版文档助手
 
-`TSP_SYSTEM_AGENT_WORKSPACE_ROOT` 必须是独立绝对目录，不能位于源码/服务工作目录内，不能为链接或经过链接祖先。成功、失败、取消与超时均回收子进程并删除工作文件；启动时清理超过 24 小时的已识别目录，跳过仍有活动父/子进程的目录、陌生目录和符号链接。
-
-`TSP_SYSTEM_AGENT_RETAIN_FAILED_RUNS` 为 0..20，默认 0。非 0 时仅保留最近 N 次失败的固定格式 failure.json（失败码和时间），不会保留 prompt、stderr、session、home、workspace 或凭据。关闭 Agent 后仍进行安全的启动清理。
+新版不再启动文档助手或接受相关作业。升级前核对旧版在途作业，保留原数据库记录与文档修订。旧版独立运行目录按原数据保留策略管理。
 
 ## 管理员初始口令过期后的本机恢复
 

@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sql } from 'drizzle-orm';
 import { checkDatabaseIntegrity } from '@team-synergy/persistence';
-import { createProjectDocumentUseCases, createProjectUseCasesProject, createSystemAgentUseCases } from '../dist/index.js';
+import { createProjectDocumentUseCases, createProjectUseCasesProject } from '../dist/index.js';
 import { enqueueProjectDocumentMemory } from '../dist/project-document-memory.js';
 import { lockAggregate } from '../dist/aggregate-lock.js';
 import { withIntegrityFixture } from '../../../scripts/orphan-fixture.mjs';
@@ -105,27 +105,18 @@ test('native create waits for the project fence and rechecks a concurrent archiv
     }
   }));
 
-test('legacy overview writes and exact system-agent adoption use the same derived material index outbox', { skip: !baseUrl }, async () =>
+test('legacy overview writes queue each revision for material indexing', { skip: !baseUrl }, async () =>
   withIntegrityFixture(baseUrl, 'docmemorywriters', async db => {
     const { q, docs, actor } = await setup(db);
     const legacy = createProjectUseCasesProject(db);
     const overview = unwrap(await legacy.saveProjectDocument({ ...actor, title: 'Overview', content: '# Overview\n\nOriginal source.' }));
     unwrap(await legacy.saveProjectDocument({ ...actor, title: 'Overview', content: '# Overview\n\nLatest source.' }));
-    const uc = createSystemAgentUseCases(db);
-    const job = unwrap(await uc.createJob({ ...actor, documentCode: overview.document_code, baseRevision: 2,
-      instruction: 'Clarify the existing source.', quote: 'Latest source.', requestKey: 'source-adoption' }));
-    const execution = unwrap(await uc.claimNextJob({ executorId: 'document-memory-test' }));
-    assert.equal(execution.job_code, job.job_code);
-    const drafted = unwrap(await uc.completeJob({ jobCode: execution.job_code, executorId: 'document-memory-test', executionToken: execution.execution_token,
-      proposal: { title: 'Overview', summary: 'Revised source', content: '# Overview\n\nClarified source.', rationale: 'Clarify the existing source.', evidence: ['Native revision 2'], warnings: [] } }));
-    const adopt = { jobCode: job.job_code, principalCode: actor.principalCode, proposalHash: drafted.proposal_hash, baseRevision: 2 };
-    await Promise.all([uc.applyJob(adopt), uc.applyJob(adopt)]).then(results => results.forEach(unwrap));
     const current = unwrap(await docs.getDocument(overview.document_code, actor.principalCode));
-    assert.equal(current.current_revision, 3);
+    assert.equal(current.current_revision, 2);
     const rows = await q(`select r.revision,count(j.id)::int as jobs from project_document_revisions r
       join project_documents d on d.id=r.document_id left join project_material_index_versions v on v.revision_code=r.code left join memory_projection_jobs j on j.material_index_id=v.id
       where d.code=$1 group by r.revision order by r.revision`, [overview.document_code]);
-    assert.deepEqual(rows, [{ revision: 1, jobs: 1 }, { revision: 2, jobs: 1 }, { revision: 3, jobs: 1 }]);
+    assert.deepEqual(rows, [{ revision: 1, jobs: 1 }, { revision: 2, jobs: 1 }]);
   }));
 
 test('document backfill is bounded to existing active current revisions and enforces a single Tencent source', { skip: !baseUrl }, async () =>

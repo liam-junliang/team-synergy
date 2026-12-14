@@ -40,8 +40,6 @@ services:
       TSP_WEB_ORIGIN: ${TSP_WEB_ORIGIN:?Set the exact browser origin}
       TSP_MEMORY_ENABLED: ${TSP_MEMORY_ENABLED:-0}
       TSP_CODE_ANALYSIS_ENABLED: ${TSP_CODE_ANALYSIS_ENABLED:-0}
-      TSP_SYSTEM_AGENT_ENABLED: ${TSP_SYSTEM_AGENT_ENABLED:-0}
-      TSP_SYSTEM_AGENT_WORKSPACE_ROOT: /var/lib/team-synergy/system-agent
       TSP_CODE_ANALYSIS_ROOT: /var/lib/team-synergy/code-analysis
       TSP_CLI_DIST_DIR: /opt/team-synergy/cli-distribution
     secrets: [db-password]

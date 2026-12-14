@@ -193,7 +193,7 @@ SQL
   swr_run_business_checks "$rehearsal_db" 5432 "$db_password_file"
   docker run -d "${app_args[@]}" "${label[@]}" --memory 180m --name "$rehearsal_api" \
     --env PORT=18081 --env TSP_WEB_ORIGIN=http://localhost:18088 --env TSP_MEMORY_ENABLED=0 \
-    --env TSP_SYSTEM_AGENT_ENABLED=0 --env TSP_CODE_ANALYSIS_ENABLED=0 "$next_api" >/dev/null
+    --env TSP_CODE_ANALYSIS_ENABLED=0 "$next_api" >/dev/null
   for attempt in {1..25}; do
     if docker exec "$rehearsal_api" node --input-type=module -e 'const r=await fetch("http://127.0.0.1:18081/ready"); if(!r.ok||(await r.json()).status!=="ready")process.exit(1);' >/dev/null 2>&1; then
       return 0

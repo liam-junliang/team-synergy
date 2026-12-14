@@ -27,7 +27,7 @@ test('an owned test server ignores inherited hosted-analysis settings before tou
     TSP_CODE_ANALYSIS_GIT_ALLOWED_HOSTS: 'github.com', TSP_CODE_ANALYSIS_GIT_ALLOWED_REPOSITORIES: '',
     TSP_CODE_ANALYSIS_API_KEY: '', TSP_CODE_ANALYSIS_API_KEY_FILE: '',
     TSP_CODE_ANALYSIS_GIT_TOKEN: '', TSP_CODE_ANALYSIS_GIT_TOKEN_FILE: '', TSP_CODE_ANALYSIS_ALLOW_HTTP: '0',
-    TSP_MEMORY_ENABLED: '0', TSP_SYSTEM_AGENT_ENABLED: 'false', TSP_SYSTEM_AGENT_WORKSPACE_ROOT: '',
+    TSP_MEMORY_ENABLED: '0',
   };
   const original = new Map(Object.keys(environment).map(key => [key, process.env[key]]));
   let db, app;

@@ -300,3 +300,11 @@ test('选中版本后仅收起盖住正文的浮层，桌面并排版本可继�
   versions[1].props.onClick();
   assert.deepEqual(events, [1, 'closed', null, 1]);
 });
+
+test('manual document and homepage editing send the revision being edited for atomic conflict protection', async () => {
+  const [library, overview] = await Promise.all(['ProjectDocumentsWorkbench.tsx', 'ProjectOverviewWorkbench.tsx'].map(file => vite.ssrLoadModule(`/src/${file}`)));
+  const document = { current_revision: 3, kind: 'doc', folder_code: 'F', status: 'active' };
+  const draft = { title: 'edited', content: 'draft', kind: 'doc', base_revision: 999 };
+  assert.equal(library.handoffRevisionInput(document, draft).base_revision, 3);
+  assert.equal(overview.homeDocumentRevision(document, draft).base_revision, 3);
+});

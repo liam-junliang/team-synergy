@@ -37,7 +37,6 @@ flowchart LR
   subgraph Shared["共享项目"]
     Web["Web 工作台"] --> API["Core API"]
     API --> DB[("PostgreSQL")]
-    API --> Worker["可选文档助手"]
   end
   subgraph Local["成员设备"]
     CLI["tsp CLI"] --> Tspd["tspd"]
@@ -105,16 +104,6 @@ tsp tools search 待办 --access read
 代码任务先在 Web 登记仓库，再按仓库页面指引在本机检出或关联。执行前核对分派和验收标准。用 `tsp task claim --help` 或 `tsp task attach --help` 查看工作树操作。`tsp workspace init` 可从项目规范生成 `AGENTS.md` 和 `CLAUDE.md`，用 `tsp workspace guidance --check` 检查是否需要刷新。
 
 推送 `cli-v*` 标签后，发布工作流会构建自带 Node 运行时的安装包。
-
-## 系统 Agent
-
-项目导航中的文档助手可根据批注生成项目原生文档的修订草稿。采用前会检查当前权限、原文版本和草稿摘要。使用者对照差异并明确采用后，才会保存正式修订。该入口暂不编辑关联的需求、架构和测试资料。
-
-执行引擎固定为 `@deepseek-ai/dsh@0.2.1-rc.2`，需单独安装。将 `TSP_SYSTEM_AGENT_DSH_BIN` 指向绝对路径 `lib/bin.js`，为 `TSP_SYSTEM_AGENT_WORKSPACE_ROOT` 指定独立目录，配置模型凭据文件路径。可通过 `TSP_SYSTEM_AGENT_DSH_CREDENTIALS_FILE` 读取现有 DSH 凭据中的 `DEEPSEEK_API_KEY`。密钥请保存在仓库外。
-
-Windows 启动器接受 `TSP_SYSTEM_AGENT_CONFIG_FILE` 指定的 JSON，默认查找源码或服务目录上级的 `system-agent.config.json`。仅接受路径、模型、启用与限额设置。引擎未就绪时不接收新任务，可继续手工编辑有权修改的文档。
-
-服务向模型提供授权版本的资料快照，禁用文件、Shell 和 MCP 工具。候选预览不自动加载图片或执行图表。构建打包 `spec-production` 指导，执行记录包含引擎、模型和技能版本与摘要。取消、超时和失效租约不会自动重跑付费任务。部署者负责管理运行目录与留存。正式验收仍由独立审阅人负责。
 
 ## 测试
 
