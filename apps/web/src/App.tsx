@@ -28,7 +28,6 @@ import { PersonSearchSelect } from './PersonSearchSelect';
 import { createWebQueryClient, TASK_BOARD_REFRESH_INTERVAL_MS } from './queryPolicy';
 import { EXECUTION_HEALTH_LABELS, getProjectTaskWorkflow, matchesTaskSnapshot, taskWorkflowQuery, type TaskWebWorkflowSummary } from './taskWebWorkflow';
 
-const SystemAgentPanel = lazy(() => import('./SystemAgentPanel').then(module => ({ default: module.SystemAgentPanel })));
 const ProjectRepositoriesDialog = lazy(() => import('./ProjectRepositoriesDialog').then(module => ({ default: module.ProjectRepositoriesDialog })));
 const TaskDraftDialog = lazy(() => import('./TaskDraftDialog').then(module => ({ default: module.TaskDraftDialog })));
 const TaskManagementForm = lazy(() => import('./TaskManagementForm').then(module => ({ default: module.TaskManagementForm })));
@@ -470,7 +469,6 @@ export function AuthenticatedWorkspace({ route, session, onLogout, onSwitchAccou
               </>}
             </WorkspaceNavLinks>
           </nav>
-          {projectCode && !inAdminConsole && <Suspense fallback={null}><SystemAgentPanel key={`${session.code}:${projectCode}`} projectCode={projectCode} projectName={projectQuery.data?.name ?? projectCode} userCode={session.code} /></Suspense>}
         </div>
         <div className="col-start-2 row-start-1 flex min-w-0 max-w-full items-center justify-end gap-1.5 text-xs sm:gap-2 xl:col-start-3">
           {!inAdminConsole && <a href={agentCollabWorkspacePath(

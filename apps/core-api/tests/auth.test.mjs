@@ -539,3 +539,13 @@ test('x-principal-code legacy identity is rejected when the environment switch i
     await app.close();
   }
 });
+
+test('the application no longer registers document assistant endpoints', async t => {
+  const db = await openTestDb();
+  t.after(() => closeTestDb(db));
+  const app = await buildServer({ db, logger: false });
+  t.after(() => app.close());
+  await app.ready();
+  assert.equal(app.hasRoute({ method: 'GET', url: '/system-agent/status' }), false);
+  assert.doesNotMatch(app.printRoutes({ commonPrefix: false }), /system-agent/);
+});

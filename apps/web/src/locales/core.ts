@@ -1,4 +1,11 @@
 const messages: Record<string, string> = {
+  "已取消": "Cancelled",
+  "取消任务": "Cancel task",
+  "重新检查": "Check again",
+  "正在读取文档…": "Loading document…",
+  "选择一份项目文档": "Select a project document",
+  "正在提交…": "Submitting…",
+  "图片预览已禁用": "Image preview disabled",
   '退出失败，请检查网络并刷新后重试。': 'Sign-out failed. Check your connection, refresh and try again.',
   "项目协作工作台": "Project workspace",
   "语言": "Language",

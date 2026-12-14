@@ -13,7 +13,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import swagger from '@fastify/swagger';
 import { ProfileSchema, TaskStatusSchema, type SkillPackage } from '@team-synergy/contracts';
 import { canTransition } from '@team-synergy/domain';
-import { createHostedCodeAnalysisUseCases, createMemoryExperienceUseCases, createSystemAgentUseCases, ensurePlatformSkillReleases, ensureSystemAdmin, platformSkillReleaseRegistry } from '@team-synergy/application';
+import { createHostedCodeAnalysisUseCases, createMemoryExperienceUseCases, ensurePlatformSkillReleases, ensureSystemAdmin, platformSkillReleaseRegistry } from '@team-synergy/application';
 import { closeDb, openDb, databaseReady, resolveMigrationsFolder, type Db } from '@team-synergy/persistence';
 import { registerTaskRoutes } from './routes/tasks.js';
 import { registerDefectRoutes } from './routes/defects.js';
@@ -50,10 +50,6 @@ import { registerSystemSettingsRoutes } from './routes/system-settings.js';
 import { registerAdminGovernanceRoutes } from './routes/admin-governance.js';
 import { registerIntakeRoutes } from './routes/intake.js';
 import { registerCodeUnderstandingRoutes } from './routes/code-understanding.js';
-import { registerSystemAgentRoutes } from './routes/system-agent.js';
-import { createSystemAgentRuntime } from './system-agent-runtime.js';
-import { loadSystemAgentGuidance } from './system-agent-guidance.js';
-import { createSystemAgentWorker } from './system-agent-worker.js';
 import { createCodeAnalysisRuntime } from './code-analysis-runtime.js';
 import { createCodeAnalysisWorker } from './code-analysis-worker.js';
 import { registerBackgroundDrain, registerBackgroundLoop } from './background-loop.js';
@@ -202,28 +198,6 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   if (ownsDb && codeAnalysisStatus().configured) {
     const worker = createCodeAnalysisWorker({ store: createHostedCodeAnalysisUseCases(db), runtime: codeAnalysisRuntime,
       onError: code => app.log.warn({ code }, 'Hosted code analysis worker event') });
-    registerBackgroundDrain(app, worker);
-  }
-
-  const systemAgentRuntime = createSystemAgentRuntime();
-  if (ownsDb) app.addHook('onReady', async () => { await systemAgentRuntime.cleanup(); });
-  let systemAgentGuidance: ReturnType<typeof loadSystemAgentGuidance> | null = null;
-  try { systemAgentGuidance = loadSystemAgentGuidance(); } catch { /* Explicitly unavailable until the packaged Skill is restored. */ }
-  const systemAgentStatus = () => {
-    const status = systemAgentRuntime.status();
-    return systemAgentGuidance ? status : { ...status, configured: false, message: '系统 Agent 的 Skill 包缺失或校验失败，请重新构建服务' };
-  };
-  app.get('/system-agent/status', async () => ({ ok: true, data: systemAgentStatus() }));
-  registerSystemAgentRoutes(app, db, { isConfigured: () => systemAgentStatus().configured });
-  // Inject-based tests borrow a DB and never start a paid inference/background worker.
-  if (ownsDb && systemAgentStatus().configured && systemAgentGuidance) {
-    const status = systemAgentRuntime.status();
-    const worker = createSystemAgentWorker({
-      store: createSystemAgentUseCases(db), runtime: systemAgentRuntime, guidance: systemAgentGuidance.guidance,
-      executionMetadata: { engine: status.engine, engine_version: status.version, model: status.model,
-        skill_version: systemAgentGuidance.version, skill_sha256: systemAgentGuidance.sha256 },
-      onError: code => app.log.warn({ code }, 'System Agent worker event'),
-    });
     registerBackgroundDrain(app, worker);
   }
 

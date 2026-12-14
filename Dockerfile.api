@@ -19,7 +19,7 @@ COPY --from=build --chown=node:node /release/package.json ./package.json
 COPY --from=build --chown=node:node /release/node_modules ./node_modules
 COPY --from=build --chown=node:node /release/dist ./dist
 COPY --chown=node:node deploy/containers/api-entrypoint.mjs ./container-entrypoint.mjs
-RUN mkdir -p /var/lib/team-synergy/system-agent /var/lib/team-synergy/code-analysis /opt/team-synergy/cli-distribution \
+RUN mkdir -p /var/lib/team-synergy/code-analysis /opt/team-synergy/cli-distribution \
     && chown -R node:node /var/lib/team-synergy
 USER node
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=6 \

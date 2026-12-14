@@ -13,7 +13,6 @@ export * from './intake-production.js';
 export * from './document-quality.js';
 export * from './intake-quality.js';
 export * from './intake-quality-catalog.js';
-export * from './system-agent.js';
 export * from './code-understanding.js';
 export * from './project-materials.js';
 export * from './wiki-graph.js';

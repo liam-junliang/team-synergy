@@ -37,7 +37,6 @@ flowchart LR
   subgraph Shared["Shared project"]
     Web["Web workspace"] --> API["Core API"]
     API --> DB[("PostgreSQL")]
-    API --> Worker["Optional document assistant"]
   end
   subgraph Local["Member device"]
     CLI["tsp CLI"] --> Tspd["tspd"]
@@ -105,16 +104,6 @@ Use `--project` for a single call. To save a default project, check `tsp project
 For code work, register the repository in the web workspace and follow the repository dialog to clone or attach it locally. Verify the assignment and criteria first. Inspect `tsp task claim --help` or `tsp task attach --help` for worktree options. `tsp workspace init` generates `AGENTS.md` and `CLAUDE.md` from project standards. Use `tsp workspace guidance --check` to detect stale snapshots.
 
 Pushing a `cli-v*` tag triggers the CLI release workflow, which bundles a Node runtime in each installation package.
-
-## System Agent
-
-Open the document assistant from project navigation to draft changes to native project documents. Review the title, summary and body before adopting a revision. Adoption checks current permissions, the base revision and the exact proposal hash. Retries preserve the saved revision. Linked requirements, architecture and test documents are outside this editor.
-
-Install `@deepseek-ai/dsh@0.2.1-rc.2` separately. Point `TSP_SYSTEM_AGENT_DSH_BIN` to its absolute `lib/bin.js` path, set an independent `TSP_SYSTEM_AGENT_WORKSPACE_ROOT`, and configure the model credential file. An explicit `TSP_SYSTEM_AGENT_DSH_CREDENTIALS_FILE` can read `DEEPSEEK_API_KEY` from an existing DSH credential store. Keep secrets outside the repository.
-
-The Windows launcher reads the JSON file at `TSP_SYSTEM_AGENT_CONFIG_FILE` or looks for `system-agent.config.json` in the parent of the source or service directory. It accepts paths, model settings, enablement and limits. An unavailable engine rejects new jobs. Authorized users can still edit their documents manually.
-
-The model receives authorized snapshots with file, shell and MCP tools disabled. Candidate previews do not automatically load images or render diagrams. The build bundles pinned `spec-production` guidance. Jobs record the engine, model and skill version and hash. Cancellation, timeouts and expired leases end jobs without automatic paid retries. Operators manage retained runtime records. Independent reviewers make the final acceptance decision.
 
 ## Testing
 

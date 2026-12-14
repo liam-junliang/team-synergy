@@ -18,7 +18,7 @@ sudo chown 0:0 "$root/config/db-admin-password"
 export TSP_CONFIG_DIR="$root/config" TSP_CLI_DIST_DIR="$root/cli-distribution"
 export TSP_API_IMAGE="${TSP_API_IMAGE:-tsp-api:$revision}" TSP_WEB_IMAGE="${TSP_WEB_IMAGE:-tsp-web:$revision}" TSP_POSTGRES_IMAGE="${TSP_POSTGRES_IMAGE:-tsp-postgres:$revision}"
 export TSP_PULL_POLICY=never TSP_DB_PORT=15433 TSP_API_PORT=18081 TSP_WEB_PORT=18082 TSP_WEB_ORIGIN=http://localhost:18082
-export TSP_MEMORY_ENABLED=0 TSP_CODE_ANALYSIS_ENABLED=0 TSP_SYSTEM_AGENT_ENABLED=0
+export TSP_MEMORY_ENABLED=0 TSP_CODE_ANALYSIS_ENABLED=0
 project="tsp-smoke-${GITHUB_RUN_ID:-$$}"
 compose() { docker compose -p "$project" -f deploy/containers/compose.yaml "$@"; }
 finish() { result=$?; trap - EXIT; compose ps --all; compose down --remove-orphans >/dev/null 2>&1 || true; exit "$result"; }
