@@ -14,7 +14,8 @@ test('customer inventory catalog reviews every schema table exactly once', () =>
   const names = TENANT_INVENTORY_CATALOG.flatMap(group => group.tables.split(' '));
   assert.equal(new Set(names).size, names.length);
   assert.deepEqual(names.sort(), Object.values(schema).map(table => getTableConfig(table).name).sort());
-  assert.equal(names.length, 119);
+  assert.equal(names.length, 120);
+  assert.ok(TENANT_INVENTORY_CATALOG.some(group => group.category === 'connector_authorization' && group.tables === 'agent_executors'));
   const privateAgents = TENANT_INVENTORY_CATALOG.filter(group => group.category === 'personal_agents').flatMap(group => group.tables.split(' '));
   for (const table of ['agent_identity_history', 'agent_work_threads', 'agent_work_events', 'agent_work_checkpoints']) assert.ok(privateAgents.includes(table));
 });

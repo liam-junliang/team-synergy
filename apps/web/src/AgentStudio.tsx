@@ -58,7 +58,7 @@ export function AgentStudio({ agent, roster, select, project, projects, children
   const look = portrait(agent);
   const bound = !!projectCode && !!agent.shared_in_current_project && agent.shared_project_codes.includes(projectCode) && !!profile?.project_bound;
   const pins = (profile?.equipped_skills ?? []).filter(skill => skill.scope_type === 'platform' || (bound && skill.project_code === projectCode));
-  const openPanel = (tab: 'history' | 'equipment') => {
+  const openPanel = (tab: 'history' | 'equipment' | 'sharing') => {
     setSection(tab);
     if (tab === 'history') setDay('yesterday');
     panel.current?.focus({ preventScroll: true });
@@ -128,6 +128,9 @@ export function AgentStudio({ agent, roster, select, project, projects, children
           <div className="min-w-0 flex-1 basis-72">
             <h3 className="ui-section-title [overflow-wrap:anywhere]">{t('在本机使用 {agent}', { agent: agent.display_name })}</h3>
             <p className="ui-help mt-2">{t('选择 Codex、DSH、OpenCode 或 Claude Code，复制一条命令接入当前项目。')}</p>
+            {Array.isArray(agent.executors) && <button type="button" className="ui-next-action mt-2" onClick={() => openPanel('sharing')}>
+              {t('查看后台执行器')} <span aria-hidden="true">→</span>
+            </button>}
           </div>
           <a className="ui-button ui-button-primary" href={agentFleetWorkspacePath(context, {
             drawer: 'connect', setup: 'local', agentCode: agent.agent_code,

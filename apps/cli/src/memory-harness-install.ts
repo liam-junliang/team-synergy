@@ -67,6 +67,10 @@ export function harnessRuntimePath(name: CaptureHarness | 'claudecode', explicit
   for (const directory of directories) {
     const candidate = path.join(directory, 'node_modules', ...packages[name]);
     if (existsSync(candidate)) return realpathSync.native(candidate);
+    if (name === 'claudecode') {
+      const native = path.join(directory, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+      if (existsSync(native)) return realpathSync.native(native);
+    }
     const executable = path.join(directory, executableName + (process.platform === 'win32' ? '.exe' : ''));
     if (existsSync(executable)) return realpathSync.native(executable);
   }

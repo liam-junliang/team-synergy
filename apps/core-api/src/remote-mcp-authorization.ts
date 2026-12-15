@@ -113,6 +113,7 @@ export interface RemoteMcpGrant {
   harnessKind?: AgentHarnessKind | null;
   credentialKind?: 'derived' | 'inbound' | 'grant';
   managedScope?: AgentSessionScope;
+  backgroundExecutor?: boolean;
   principalCode: string;
   projectCode: string | null;
   allowPersonalMemory: boolean;
@@ -214,6 +215,7 @@ export async function resolveAgentToolGrant(db: Db, token: string, resourceUrl?:
     if (!current || current.connectionCode !== expected.connectionCode || current.principalCode !== expected.principalCode ||
         current.agentCode !== agentCode || current.credentialKind !== expected.credentialKind ||
         current.projectCode !== expected.projectCode || current.allowTaskWrite !== expected.allowTaskWrite ||
+        current.backgroundExecutor !== expected.backgroundExecutor ||
         current.managedScope?.private_chat !== expected.managedScope?.private_chat ||
         current.managedScope?.read_only !== expected.managedScope?.read_only) throw denied();
   } };

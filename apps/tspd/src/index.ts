@@ -107,6 +107,17 @@ async function stop(options: { session?: string; run?: string }) {
 }
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version as string;
 const program = new Command().name('tspd').description('通过设备鉴权 HTTP 管理本机 Agent Session').version(version).exitOverride();
+program.command('collab').description('管理独立于 Run 的本机协作进程').command('serve')
+  .option('--home <directory>', '设备登录目录的绝对路径')
+  .description('在前台运行本机后台协作服务，由 tsp service 管理').action(async options => {
+    if (options.home !== undefined) {
+      if (!path.isAbsolute(options.home)) throw new AgentdError('invalid_home', '请使用设备登录目录的绝对路径。');
+      process.env.TSP_HOME = options.home;
+    }
+    // The distribution ships tsp and tspd side by side. Use the same profile, session and adapter code as tsp.
+    const { serveCollaboration } = await import(new URL('../../cli/dist/collab-service.js', import.meta.url).href);
+    await serveCollaboration();
+  });
 function launchOptions(command: Command): Command { return command.requiredOption('--run <run_code>', 'Run 编码').option('--agent <handle>', '使用注册分身派生短期协作会话').option('--prompt <file>', '本机 Prompt 文件').option('--agent-command <cmd>', '自定义本机 Agent 命令').option('--workspace <path>', '本机 Workspace 路径').option('--lease-token <token>', '执行租约，建议使用 TSP_RUN_LEASE_TOKEN').option('--execution-epoch <epoch>', '执行代数').option('--start-key <key>', '幂等启动 key'); }
 launchOptions(program.command('start')).action(async options => { try { print(await start(options)); } catch (error) { failure(error); } });
 launchOptions(program.command('resume')).action(async (options: StartOptions) => {

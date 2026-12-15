@@ -3,6 +3,7 @@ export const TENANT_INVENTORY_CATALOG = [
   { category: 'personal_agents', route: 'private_agent_owner_is_the_principal', tables: 'registered_agents agent_identity_history' },
   { category: 'personal_agents', route: 'private_agent_owner_and_any_bound_project_must_remain_authorized', tables: 'agent_work_threads agent_work_events agent_work_checkpoints' },
   { category: 'project_resources', route: 'shared_agent_binding_requires_project_and_agent_owner_review', tables: 'project_agent_bindings' },
+  { category: 'connector_authorization', route: 'agent_manager_must_own_device_and_remain_in_project', tables: 'agent_executors' },
   { category: 'connector_ephemeral', route: 'device_and_agent_owner_must_match_never_backfill_credentials', tables: 'agent_derived_sessions' },
   { category: 'agent_collaboration', route: 'private_thread_owner_or_public_thread_project', tables: 'a2a_threads a2a_tasks a2a_messages' },
   { category: 'project_descendants', route: 'all_structural_parents_must_agree_before_backfill', tables: 'memory_capture_jobs memory_capture_receipts memory_fragments memory_projection_jobs memory_revocations project_memory_bindings project_memory_digests project_material_index_versions project_material_index_events project_material_wiki_extractions project_wiki_links code_hosted_analysis_jobs' },

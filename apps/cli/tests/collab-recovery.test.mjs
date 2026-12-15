@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { test } from 'node:test';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
+import { startConsultationWake } from '../dist/codex-wake.js';
+
+const task = 'T'.repeat(20), message = 'M'.repeat(20);
+const item = { a2a_task_code: task, task_kind: 'readonly_consult', state: 'working', gate_status: 'not_required',
+  inbound_policy: 'auto_readonly', messages: [{ message_code: message, kind: 'agent_message', role: 'requester', content: 'hello' }] };
+const page = { capabilities: { automatic_only: true, conditional_auto_reply: true, reply_idempotency: true }, items: [item], has_more: false };
+for (const acquired of [false, true]) test('retry an ambiguous reply without another claim or generation, human takeover = ' + acquired, async t => {
+  const attempts = [];
+  let modelCalls = 0, claims = 0;
+  const listener = startConsultationWake({
+    background: {
+      enabled: () => modelCalls < 1,
+      canFinish: () => true,
+      respond: async () => { modelCalls++; return 'answer'; },
+    },
+    automaticOnly: true,
+    call: async (name, input) => {
+      if (name === 'reply_agent_task') {
+        attempts.push(input);
+        if (attempts.length <= 2) throw Object.assign(new Error(), { code: 'api_unreachable' });
+        return { structuredContent: { state: 'completed', a2a_task_code: task, message_code: 'R'.repeat(20) } };
+      }
+      if (input.automatic_only) claims++;
+      if (attempts.length >= 2 && acquired) return { structuredContent: { ...page, items: [{ ...item, state: 'completed' }] } };
+      return { structuredContent: page };
+    },
+  });
+  t.after(() => listener.close());
+  await listener.poll();
+  assert.equal(attempts.length, 2);
+  await listener.poll();
+  assert.equal(attempts.length, acquired ? 2 : 3);
+  if (!acquired) {
+    assert.equal(listener.status(), 'replied');
+    assert.deepEqual(attempts[0], attempts[2]);
+  } else assert.equal(listener.status(), 'listening');
+  assert.equal(claims, 1);
+  assert.equal(modelCalls, 1);
+});
+
+test('a stale commit after a human reply does not move a healthy primary to manual mode', async t => {
+  const states = [];
+  const listener = startConsultationWake({
+    background: { enabled: () => true, canFinish: () => true, respond: async () => 'answer' },
+    automaticOnly: true, notify: state => states.push(state),
+    call: async name => {
+      if (name === 'reply_agent_task') throw Object.assign(new Error(), { code: 'auto_reply_stale' });
+      return { structuredContent: page };
+    },
+  });
+  t.after(() => listener.close());
+  await listener.poll();
+  assert.deepEqual(states, ['responding', 'listening']);
+});
+
+test('background polling is single-flight from acquisition, including the history and commit stages', async t => {
+  let release;
+  const gate = new Promise(done => { release = done; });
+  const listener = startConsultationWake({ background: { enabled: () => true, canFinish: () => true, respond: async () => 'answer' },
+    automaticOnly: true, call: async () => { await gate; return { structuredContent: { ...page, items: [] } }; } });
+  t.after(() => { release(); listener.close(); });
+  const current = listener.poll();
+  assert.equal(listener.poll(), current);
+  assert.equal(listener.busy(), true);
+  release();
+  await current;
+  assert.equal(listener.busy(), false);
+});
+
+test('only positive authenticated inbox events trigger a check, including split event frames', async t => {
+  const { listenForInbox } = await import('../dist/collab-events.js');
+  const server = createServer(async (req, res) => {
+    assert.equal(req.headers.authorization, 'Bearer fixture-only');
+    assert.equal(req.url, '/api/a2a/agents/' + task + '/inbox/events');
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    res.write(': keepalive\n\nevent: inbox\ndata: {"unread_count":0}\n\nevent: other\ndata: {"unread_count":10}\n\n');
+    res.write('event: in');
+    await delay(10);
+    res.write('box\r\ndata: {"unread_count":2}\r\n\r\n');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const abort = new AbortController();
+  t.after(() => { abort.abort(); server.closeAllConnections(); server.close(); });
+  let hits = 0;
+  const timeout = setTimeout(() => abort.abort(), 3000);
+  await listenForInbox('http://127.0.0.1:' + server.address().port + '/api/', task, 'fixture-only', abort.signal, () => {
+    hits++;
+    abort.abort();
+  });
+  clearTimeout(timeout);
+  assert.equal(hits, 1);
+});
+
+test('an idle inbox stream releases its TCP socket on shutdown after garbage collection', async t => {
+  let closed = false;
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('event: inbox\ndata: {"unread_count":1}\n\n');
+    res.on('close', () => { closed = true; });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const entry = new URL('../dist/collab-events.js', import.meta.url).href;
+  const url = 'http://127.0.0.1:' + server.address().port;
+  // Let the original fetch settle before forcing a collection. Shutdown must
+  // work even without another SSE frame, server close, or heartbeat.
+  await promisify(execFile)(process.execPath, ['--expose-gc', '--input-type=module', '-e', [
+    "import { setTimeout as delay } from 'node:timers/promises';",
+    "const {listenForInbox} = await import(process.argv[1]);",
+    "const abort = new AbortController();",
+    "let signalReady;",
+    "const ready = new Promise(resolve => { signalReady = resolve; });",
+    "const done = listenForInbox(process.argv[2], 'T'.repeat(20), 'fixture', abort.signal, signalReady);",
+    "await ready;",
+    "for (let i = 0; i < 4; i++) { await delay(20); globalThis.gc(); }",
+    "abort.abort();",
+    "setTimeout(() => process.exit(2), 2000).unref();",
+    "await done;",
+  ].join('\n'), entry, url], { timeout: 10_000, windowsHide: true });
+  assert.equal(closed, true);
+});

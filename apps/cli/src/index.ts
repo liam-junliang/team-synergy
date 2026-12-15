@@ -99,7 +99,7 @@ program.command('update')
 program.hook('preAction', async (rootProgram, command) => {
   if (rootProgram.opts<{ timing?: boolean }>().timing) enableCliTiming(true);
   // Rejected drafts and local recovery must not trigger an unrelated update check.
-  if (command.parent?.name() === 'task' && ['create', 'recover'].includes(command.name())) return;
+  if (command.parent?.name() === 'service' || command.parent?.name() === 'task' && ['create', 'recover'].includes(command.name())) return;
   if (!['update', 'version', 'mcp', 'tspd', 'doctor', 'codex-hook'].includes(command.name())) await notifyCliUpdate();
 });
 

@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import { AgentHandleSchema, PublicCodeSchema, type AgentHarnessKind, type AgentWakeStatus } from '@team-synergy/contracts';
+import { AgentExecutorRoleSchema, AgentHandleSchema, PublicCodeSchema, type AgentExecutorRole, type AgentExecutorState,
+  type AgentHarnessKind, type AgentWakeStatus } from '@team-synergy/contracts';
 import { collaborationTools, DomainError, inboxGuidance, type CollaborationToolName } from '@team-synergy/domain';
 import { z } from 'zod';
 import { createApiClient, type ApiResult } from './api-client.js';
@@ -7,6 +8,7 @@ import { readAuthConfig } from './auth-store.js';
 import { configuredApiUrl } from './env.js';
 import { AgentToolInputError, type AgentToolOptions } from './agent-capabilities.js';
 import type { SelectedAgent } from './agent-persona.js';
+import { listenForInbox } from './collab-events.js';
 
 const projectHelp = '查看项目分身前，请让操作者用 tsp project list 确认项目编码，确保当前分身已共享到该项目，再传入 projectCode 或以 --project CODE 启动。';
 const taskHelp = '要核对项目任务，请让操作者在已登录的 CLI 运行 tsp task status <task_code>，核实返回的项目编码。';
@@ -32,7 +34,8 @@ export function validateCollaborationOptions(handle: string, options: AgentToolO
 }
 
 export async function createCollaborationSession(handle: string, options: AgentToolOptions, selected?: SelectedAgent,
-  lifecycle?: { harness?: AgentHarnessKind; wake?: AgentWakeStatus; health?: (state: 'online' | 'offline') => void }) {
+  lifecycle?: { harness?: AgentHarnessKind; wake?: AgentWakeStatus; health?: (state: 'online' | 'offline') => void;
+    route?: (state: AgentExecutorState, role: AgentExecutorRole) => void; revoked?: () => void; inbox?: () => void }) {
   validateCollaborationOptions(handle, options);
   selected?.check();
   const api = selected?.scope.auth.api_url || configuredApiUrl() || readAuthConfig()?.api_url;
@@ -40,6 +43,8 @@ export async function createCollaborationSession(handle: string, options: AgentT
   let token = process.env.TSP_AGENT_SESSION_TOKEN;
   let code = process.env.TSP_AGENT_CODE;
   const host = selected?.choice.instance;
+  const background = host?.background ? selected?.scope.instanceId : undefined;
+  if (background && token) throw new DomainError('agent_credentials_scoped', '后台协作必须使用设备登录。');
   const harness = host?.harness ?? lifecycle?.harness;
   const privateChat = Boolean(host?.privateChat && options.lockProject && options.projectCode);
   const scope = host && selected ? { agent_code: selected.choice.agent_code, project_code: selected.choice.project_code,
@@ -49,24 +54,31 @@ export async function createCollaborationSession(handle: string, options: AgentT
   let wakeStatus = lifecycle?.wake;
   let expires = Infinity;
   let closed = false;
+  let stream: AbortController | undefined;
+  function stopStream() {
+    stream?.abort();
+    stream = undefined;
+  }
   async function issue() {
     const device = selected?.scope.client ?? createApiClient({ baseUrl: api, redirect: 'error', requestTimeoutMs: 10_000 });
     const result = data(await device.permissionsRequest('POST', '/agents/sessions/derive', {
-      handle, ...(harness && { harness_kind: harness }), ...(scope && { scope }),
+      handle, ...(harness && { harness_kind: harness }), ...(scope && { scope }), ...(background && { background_instance: background }),
     }));
     const parsed = z.object({ session_token: z.string().min(1), expires_at: z.iso.datetime().optional(),
-      agent: z.object({ agent_code: PublicCodeSchema }), scope: z.unknown().optional(),
+      agent: z.object({ agent_code: PublicCodeSchema }), scope: z.unknown().optional(), background_instance: z.string().optional(),
       capabilities: z.object({ automatic_only: z.boolean().optional(), include_private: z.boolean().optional(),
         wake_status: z.boolean().optional() }).optional() }).safeParse(result);
     if (!parsed.success) throw new DomainError('invalid_agent_session', '服务端返回了无效分身会话');
     selected?.check();
     if (selected && selected.choice.agent_code !== parsed.data.agent.agent_code)
       throw new DomainError('agent_mismatch', '派生会话与当前工作区 Agent 不一致');
-    if (scope && !isDeepStrictEqual(parsed.data.scope, scope))
+    if (scope && !isDeepStrictEqual(parsed.data.scope, scope) || background &&
+        (parsed.data.background_instance !== background || !parsed.data.capabilities?.automatic_only || !parsed.data.capabilities.wake_status))
       throw new DomainError('agent_scope_unverified', '平台未确认所选分身、项目和权限，请核对服务端版本后重试。');
     if (privateChat && !parsed.data.capabilities?.include_private) throw new DomainError('agent_private_unsupported', '请先升级服务端以支持指定项目及本人私聊。');
     automaticOnly = parsed.data.capabilities?.automatic_only === true;
     reportWake = parsed.data.capabilities?.wake_status === true;
+    stopStream();
     token = parsed.data.session_token;
     code = parsed.data.agent.agent_code;
     expires = parsed.data.expires_at ? Date.parse(parsed.data.expires_at) : Infinity;
@@ -96,11 +108,19 @@ export async function createCollaborationSession(handle: string, options: AgentT
     if (closed) throw new DomainError('agent_session_closed', '此分身会话已停止。');
     return client;
   }
+  let timer: NodeJS.Timeout | undefined;
+  function stopHeartbeat() {
+    clearInterval(timer);
+    timer = undefined;
+    stopStream();
+  }
   function verify(result: ApiResult<unknown>) {
     selected?.check();
     if (!result.ok && result.error.code === 'unauthorized') {
       closed = true;
+      stopHeartbeat();
       lifecycle?.health?.('offline');
+      lifecycle?.revoked?.();
     }
     return data(result);
   }
@@ -108,6 +128,19 @@ export async function createCollaborationSession(handle: string, options: AgentT
     const current = await active();
     const receipt = verify(await current.permissionsRequest('POST', '/agents/' + code + '/heartbeat',
       reportWake && wakeStatus ? { wake_status: wakeStatus } : {}));
+    if (background && !closed && current === client) {
+      const route = z.object({ executor_state: z.enum(['ready', 'standby', 'paused']), executor_role: AgentExecutorRoleSchema }).safeParse(receipt);
+      if (!route.success) throw new DomainError('agent_scope_unverified', '服务端未确认执行器状态，请升级平台后再试。');
+      lifecycle?.route?.(route.data.executor_state, route.data.executor_role);
+      if (route.data.executor_state !== 'ready' || !['listening', 'responding'].includes(wakeStatus ?? '')) stopStream();
+      else if (!stream && lifecycle?.inbox && token && code && api) {
+        const activeStream = new AbortController();
+        stream = activeStream;
+        void listenForInbox(api, code, token, activeStream.signal, lifecycle.inbox).finally(() => {
+          if (stream === activeStream) stream = undefined;
+        });
+      }
+    }
     const expiry = z.object({ expires_at: z.iso.datetime() }).safeParse(receipt);
     if (current === client && expiry.success) expires = Date.parse(expiry.data.expires_at);
     if (!closed) lifecycle?.health?.('online');
@@ -118,11 +151,12 @@ export async function createCollaborationSession(handle: string, options: AgentT
     scheduled = scheduled.then(async () => {
       if (!closed) await heartbeat();
     }).catch(() => {
+      stopStream();
       if (!closed) lifecycle?.health?.('offline');
-      try { selected?.check(); } catch { clearInterval(timer); }
+      try { selected?.check(); } catch { stopHeartbeat(); }
     });
   }
-  const timer = setInterval(refresh, 30_000).unref();
+  timer = setInterval(refresh, 30_000).unref();
   const tools = collaborationDefinitions(options);
   return {
     tools, automaticOnly,
@@ -167,6 +201,17 @@ export async function createCollaborationSession(handle: string, options: AgentT
       return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: result };
     },
     resource() { throw new DomainError('resource_not_found', '分身连接没有此资源'); },
-    close() { closed = true; clearInterval(timer); lifecycle?.health?.('offline'); },
+    async retire() {
+      stopHeartbeat();
+      if (closed) return;
+      closed = true;
+      lifecycle?.health?.('offline');
+      // Finish any outstanding refresh first so a delayed heartbeat cannot undo the stop.
+      if (background) {
+        await scheduled;
+        await client.permissionsRequest('POST', '/agents/' + code + '/heartbeat', { wake_status: 'stopped' });
+      }
+    },
+    close() { closed = true; stopHeartbeat(); lifecycle?.health?.('offline'); },
   };
 }
