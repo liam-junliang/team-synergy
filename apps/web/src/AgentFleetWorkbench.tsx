@@ -1,12 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import type { AgentInboundPolicy, RegisteredAgentSummary } from '../../../packages/contracts/src/agent-network';
+import type { AgentHarnessKind, AgentWakeStatus, RegisteredAgentSummary, UpdateRegisteredAgentInput } from '../../../packages/contracts/src/agent-network';
 import {
   agentCollabKey, agentFleetKey, createRegisteredAgent, getAgentProtocolCard, listRegisteredAgents,
   setAgentProjectBinding, updateRegisteredAgent,
 } from './agentNetworkApi';
 import {
-  agentFieldClass, agentHarnessLabels, AgentInboundPolicyOptions, AgentPolicyHint, agentProfileLabels, AgentRegistrationFields,
+  agentHarnessLabels, AgentHarnessOptions, AgentRequestPolicies, agentProfileLabels, AgentRegistrationFields, type AgentPolicySource,
   readAgentRegistration,
 } from './AgentRegistrationFields';
 import type { AuthUser, ProjectSummary } from './api';
@@ -180,6 +180,32 @@ function AgentFleet({ user, project, projects, discovery, retryProjects, route, 
   </main>;
 }
 
+const wakeLabels: Record<AgentWakeStatus, string> = {
+  disabled: '未启用唤醒', starting: '正在启动监听', listening: '监听中', responding: '正在应答',
+  manual: '手动应答', unsupported: '不支持唤醒', unavailable: '监听不可用', model_required: '需配置模型', stopped: '监听已停止',
+};
+
+function WakeStatus({ agent }: { agent: RegisteredAgentSummary }) {
+  if (agent.revoked_at) return null;
+  const clients = agent.online && Array.isArray(agent.wake_clients) ? agent.wake_clients.filter(client =>
+    client && Object.hasOwn(agentHarnessLabels, client.harness_kind) && Number.isFinite(Date.parse(client.last_heartbeat_at))) : [];
+  if (!clients.length) return <p className="basis-full text-slate-500">{t('唤醒状态未知')}</p>;
+  return <ul className="basis-full space-y-1 border-t border-slate-200 pt-1">
+    {clients.map(({ harness_kind, status, last_heartbeat_at, last_auto_reply_at }, index) => {
+      const label = Object.hasOwn(wakeLabels, status) ? wakeLabels[status] : '唤醒状态未知';
+      return <li key={index} className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <strong>{t(agentHarnessLabels[harness_kind])} · {t(label)}</strong>
+        <span>{t('最后心跳')} <time dateTime={last_heartbeat_at} title={formatDateTime(last_heartbeat_at)}>
+          {formatDateTime(last_heartbeat_at, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+        </time></span>
+        {last_auto_reply_at && Number.isFinite(Date.parse(last_auto_reply_at))
+          ? <span>{t('最近自动应答')} <time dateTime={last_auto_reply_at}>{formatDateTime(last_auto_reply_at)}</time></span>
+          : <span className="text-slate-500">{t('暂无自动应答记录')}</span>}
+      </li>;
+    })}
+  </ul>;
+}
+
 function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview, onOpen }: {
   justCreated: boolean;
   agent: RegisteredAgentSummary;
@@ -193,11 +219,13 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
   useEffect(() => {
     if (justCreated) notice.current?.focus();
   }, [justCreated]);
-  const policy = useMutation({
-    mutationFn: (inboundPolicy: AgentInboundPolicy) => updateRegisteredAgent(agent.agent_code, { inbound_policy: inboundPolicy }),
+  const settings = useMutation({
+    mutationFn: (patch: Pick<UpdateRegisteredAgentInput, 'harness_kind' | AgentPolicySource>) => updateRegisteredAgent(agent.agent_code, patch),
     onSuccess: refresh,
     gcTime: 0,
   });
+  const current = settings.isPending ? { ...agent, ...settings.variables } : agent;
+  const locked = settings.isPending || !!agent.revoked_at;
   const binding = useMutation({
     mutationFn: async (enabled: boolean) => {
       if (project) await setAgentProjectBinding(project.code, agent.agent_code, enabled);
@@ -226,7 +254,14 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
           <code className="break-all rounded bg-cyan-50 px-2 py-0.5 text-xs text-cyan-900">{agent.handle}</code>
           <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{t(agentProfileLabels[agent.default_profile])}</span>
         </div>
-        <p className="mt-1 text-xs text-slate-600">{t('Agent 客户端')} · {t(agentHarnessLabels[agent.harness_kind])}</p>
+        <label className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-slate-600" title={t('协作记录优先显示发送消息时使用的客户端。无法识别时显示默认客户端。')}>
+          {t('默认客户端')}
+          <select className="max-w-full rounded-md border border-slate-200 bg-white px-1 py-1 text-xs text-slate-800"
+            name="agent_harness_kind" value={current.harness_kind} disabled={locked}
+            onChange={event => settings.mutate({ harness_kind: event.target.value as AgentHarnessKind })}>
+            <AgentHarnessOptions />
+          </select>
+        </label>
       </div>
       <div className="flex flex-wrap items-center gap-2 text-xs font-semibold" title={agent.last_heartbeat_at ? `${t('最后心跳')} · ${formatDateTime(agent.last_heartbeat_at)}` : undefined}>
         <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-1 ${agent.online ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-100 text-slate-700'}`}>
@@ -251,19 +286,14 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
         <span>{t('{count} 个绑定连接', { count: agent.bound_grant_count })}</span>
         {agent.active_session_count > 0 && <span>{t('{count} 个活跃会话', { count: agent.active_session_count })}</span>}
       </div>
+      <WakeStatus agent={agent} />
     </div>
     {agent.skills.length > 0 && <ul className="flex flex-wrap gap-1.5">
       {agent.skills.map((skill, index) => <li key={`${skill}:${index}`} className="rounded-md border border-cyan-100 bg-cyan-50 px-2 py-0.5 text-xs text-cyan-900"># {skill}</li>)}
     </ul>}
-    <div className="flex flex-wrap items-end justify-between gap-3 border-t border-slate-200 pt-3">
-      <label className="min-w-48 flex-1 text-sm font-medium text-slate-700">
-        {t('如何接收请求')}
-        <select className={agentFieldClass} value={policy.isPending ? policy.variables : agent.inbound_policy}
-          disabled={policy.isPending || !!agent.revoked_at} onChange={event => policy.mutate(event.target.value as AgentInboundPolicy)}>
-          <AgentInboundPolicyOptions />
-        </select>
-      </label>
-      <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+    <div className="space-y-3 border-t border-slate-200 pt-3">
+      <AgentRequestPolicies agent={current} disabled={locked} onChange={(source, value) => settings.mutate({ [source]: value })} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
         {project ? <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-700">
           <input type="checkbox" className="size-4 accent-cyan-700" aria-label={t('共享给当前项目')} checked={shared}
             disabled={binding.isPending || project.status === 'archived' || !!agent.revoked_at} onChange={event => binding.mutate(event.target.checked)} />
@@ -272,13 +302,15 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
         <button type="button" className="ui-button ui-button-secondary" disabled={!!agent.revoked_at} onClick={onPreview}>{t('查看 A2A AgentCard')}</button>
       </div>
     </div>
-    <SkillError error={policy.error ?? binding.error} />
-    {!agent.revoked_at && <AgentPolicyHint />}
+    <SkillError error={settings.error ?? binding.error} />
     {!agent.revoked_at && <div className="mt-auto flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-slate-100 pt-3 empty:hidden">
       {project?.status === 'active' && !agent.shared_in_current_project && !binding.isPending &&
         <p className="ui-help">{t('共享后，项目成员可找到此分身。分身可在你的授权范围内读取项目、收发协作消息。')}</p>}
       {onOpen && <button type="button" className="ui-next-action" onClick={() => onOpen(true)}>{t('配置技能')}</button>}
       {!binding.isPending && <>
+        {inProject && !localSession && <a className="ui-next-action" href={agentFleetWorkspacePath(route, {
+          drawer: 'connect', setup: 'local', agentCode: agent.agent_code,
+        })}>{t('本机接入')} <span aria-hidden="true">→</span></a>}
         <a className="ui-next-action" href={connect}>
           {t(localSession ? '核对本机分身' : inProject ? agent.bound_grant_count > 0 ? '查看分身连接' : '接入此分身'
             : agent.shared_project_codes.length ? '接入此分身' : '以私人分身接入')} <span aria-hidden="true">→</span>

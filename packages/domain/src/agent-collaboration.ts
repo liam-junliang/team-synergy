@@ -33,6 +33,8 @@ export const collaborationTools = {
     description: inboxGuidance + '核对项目任务时，将 project_code 作为 projectCode，与 task_code 一起传给 get_task。',
     schema: z.strictObject({
       ...project, limit: z.int().min(1).max(50).default(10),
+      automatic_only: z.boolean().optional().describe('仅领取允许自动答复的未读只读咨询或到期重试，与历史回读互斥。'),
+      include_private: z.boolean().optional().describe('仅限设备派生会话，在指定项目外同时接收本账号的私聊。'),
       recover_open: z.boolean().optional().describe('只列出当前分身可接续的收件任务，包含已领取的任务。'),
       a2a_task_code: PublicCodeSchema.optional().describe('按发送或领取回执回读单项协作历史，与 recover_open 互斥。'),
       cursor: PublicCodeSchema.optional().describe('仅用于回读，保留上次查询条件。'),
@@ -43,6 +45,7 @@ export const collaborationTools = {
     description: '答复当前 Agent 收到的协作任务。每次答复使用独立的 idempotency_key，超时重试时复用原键和内容。',
     schema: z.strictObject({
       ...project, ...attachment, a2a_task_code: PublicCodeSchema, content,
+      include_private: z.boolean().optional().describe('仅限设备派生会话，在指定项目外同时允许答复本账号的私聊。'),
       auto_reply_to: PublicCodeSchema.optional().describe('仅自动答复只读咨询时填写，传入最新请求的 message_code。收到 auto_reply_stale 后停止重试并回读，不能改为手动提交原答复。'),
       idempotency_key: idempotencyKey,
       state: z.enum(['working', 'input-required', 'completed', 'failed']).default('completed'),

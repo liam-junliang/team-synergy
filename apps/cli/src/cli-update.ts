@@ -68,6 +68,16 @@ function managedInstallation(fallbackOrigin?: string): ManagedInstallation | und
   return { directory, current, previous: pointer?.[1] || undefined, origin: pointer?.[2] || legacy.origin || fallbackOrigin };
 }
 
+// Only the active installed CLI may recognize the installer's immediately
+// preceding release. Do not infer ownership from arbitrary sibling paths.
+export function previousCliLauncher() {
+  const install = managedInstallation();
+  if (!install?.previous || !slotPattern.test(install.previous) ||
+      install.current !== path.basename(releaseRoot) || install.current === install.previous) return;
+  const root = path.join(install.directory, 'versions', install.previous);
+  return { node: path.join(root, 'runtime', windows ? 'node.exe' : 'node'), cli: path.join(root, 'apps', 'cli', 'dist', 'index.js') };
+}
+
 function error(code: string, message: string): never { throw new DomainError(code, message); }
 
 function normalizedOrigin(installation: ManagedInstallation): string {

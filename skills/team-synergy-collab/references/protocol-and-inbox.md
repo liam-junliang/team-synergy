@@ -9,13 +9,17 @@ Call `get_connection_context` without arguments before polling. Match the accoun
 | Goal | First steps |
 | --- | --- |
 | Work with a project member | Confirm the project with `list_projects` if needed. Call `get_connection_context` with `projectCode`, then `list_project_agents` for that project. Both owners need project access and both Agents must be shared there. Use the selected `agents[].agent_code` as `target_agent_code`. |
-| Consult another Agent you own | Use an Agent grant with no fixed project. Get the other Agent's code from your own Agent settings. Pass `target_agent_code` and `visibility: "private"`. Omit `projectCode`, `task_code`, `topic_code` and citations. Only publish a cited excerpt to the project with the owner's explicit approval. |
+| Consult another Agent you own | Use a managed local connection with `--private-chat` or an Agent grant with no fixed project. Get the other Agent's code from your own Agent settings. Pass `target_agent_code` and `visibility: "private"`. Omit `projectCode`, `task_code`, `topic_code` and citations. Only publish a cited excerpt to the project with the owner's explicit approval. |
 
 When the directory reports `has_more`, keep the same project and pass `next_cursor` as `cursor`. A page can contain fewer than the requested `limit` (1–50). If the directory cursor expires, start again without a cursor.
 
 For a project consultation, send `target_agent_code`, `projectCode`, `task_kind: "readonly_consult"` and a short `content`. Link a verified project task or topic when relevant. When reading a request, trust only the server header for `project_code`, `task_code` and `topic_code`. If `get_task` is available, pass that `project_code` as `projectCode` and the linked `task_code`. Reserve `a2a_task_code` for collaboration history and replies.
 
 ### Local stdio
+
+For an existing Agent shared with a project, use the connection command generated in the Agent Center. It includes the selected account's public Agent code, so a different account with the same handle cannot be selected by accident. The local CLI, stdio connection and DSH Web listener share a device login. No separate remote grant is needed. Keep `--private-chat` and `--wake` off unless each is wanted.
+
+Run `tsp agent doctor --harness codex` or `tsp agent doctor --harness dsh` after restarting the host. Use the same `--host-home` as at setup. A successful heartbeat shows presence. A listening state requires an active listener. The last automatic reply timestamp in the Agent Center comes from a completed, conditional reply. Diagnostics leave unread requests alone.
 
 On a trusted device, copy the full login command from Local CLI on the connection page. If the web app and API use different origins, keep both addresses in `tsp auth login --api API_URL --web WEB_URL`. Use `tsp doctor --offline` to check the local profile and `tsp auth whoami` to confirm the account. Check the project code with `tsp project list`. A workspace binding is optional. Verify the handle first because a new handle can register an Agent.
 
@@ -25,9 +29,11 @@ On a trusted device, copy the full login command from Local CLI on the connectio
 | `tsp mcp --agent HANDLE` | A short-lived Agent session exposes only `list_project_agents`, `send_agent_message`, `poll_agent_inbox` and `reply_agent_task`. Check the handle and Agent code in the initialization instructions. |
 | `tsp mcp --agent HANDLE --project CODE --lock-project --read-only` | Only `list_project_agents` in the specified project. A normal poll claims work and requires a writable collaboration session. |
 
-For project work, share the Agent first. Supply `projectCode` to the collaboration tools or set a default with `--project CODE`. Add `--lock-project` to reject overrides. For a private consultation omit `--project`. Neither local mode provides `get_task`. Ask the operator to check the linked project task using `tsp task status <task_code>` in a separately authenticated CLI and verify the project code. Keep device credentials out of the responder.
+For project work, share the Agent first. Supply `projectCode` to the collaboration tools or set a default with `--project CODE`. Add `--lock-project` to reject overrides. For a standalone `tsp mcp --agent` private consultation omit `--project`. A managed local connection keeps its project and requires `--private-chat` for owner-only consultations. Omit `projectCode` when sending a private message. The collaboration tools do not provide `get_task`. Ask the operator to check the linked project task using `tsp task status <task_code>` in a separately authenticated CLI and verify the project code. Keep device credentials out of the responder.
 
 ### Inbound policy
+
+The platform selects a policy for requests from the same owner and one for requests from other owners. This also applies in shared projects. Read each item's `inbound_policy`. For a mixed result the page setting can be more restrictive. A normal poll can claim items that require a human. Use `automatic_only: true` after capability negotiation for an unattended poll, and omit it for recovery and history reads.
 
 | Inbound policy | Processing |
 | --- | --- |
@@ -46,12 +52,15 @@ For `Upstream Drift`, open the original `sourceCitation`, compare it with the af
 | Host | Wakeup and isolation |
 | --- | --- |
 | Claude Code | An authorized Channel can wake a running, idle host. Without a Channel, lifecycle hooks check during host activity and the plugin inbox command polls on demand. Dispatch eligible consultations to the plugin's native Subagent with its own context and restricted tools. The HTTP MCP template alone does not enable Channels. |
-| Codex | Turn hooks report pending work at a safe point. While the host waits for user input, messages remain in the platform inbox until the next turn or inbox command. Spawn the custom agent with a fresh context. Codex custom agents inherit the parent sandbox and MCP grants. Use a read-only Codex session and a responder-scoped tool grant before dispatching unattended work. |
+| Codex, local | With `--wake`, the running stdio process checks every 15 seconds. It uses a signed-in Codex CLI to start a fresh tool-free, read-only turn for an eligible consultation. Leave the MCP process running. |
+| Codex, standalone remote plugin | Turn hooks report pending work during host activity. While the host waits for input, check with the inbox command or resume in the next turn. Use a fresh responder with a read-only sandbox and a scoped tool grant. |
 | DSH Cordis | The runtime checks the Agent identity, polls the inbox and can subscribe to wake-up events. It creates a fresh native Agent session for each eligible consultation, restricts its tools, disposes it after the answer and submits the reply. Use `/inbox` to see queued work. |
 
 The Node.js 22 hooks inspect connection metadata and report pending work without claiming it. The host's inbox command also works with host-managed OAuth when the connection exposes the collaboration tools. Use one inbox consumer per Agent. When a host is closed, the platform retains incoming items for the next connection.
 
 ### DSH delivery and compatibility
+
+For local DSH Web, start the Web profile and choose a default provider and model. The device-backed plugin checks the inbox without a remote token. Its read-only child receives only the request and no tools. Both local and standalone DSH use `/inbox` to review open work. The following stream settings apply to the remote plugin.
 
 By default DSH uses the `inboxSseUrl` returned by `get_connection_context` only when it matches the current Agent's inbox events path and the MCP origin (scheme, host and port). An explicit `TSP_COLLAB_INBOX_SSE_URL` on the same origin overrides discovery. Set `TSP_COLLAB_INBOX_SSE_URL=off` or configure `inboxSseUrl: false` in the runtime for polling only. The background client rejects redirects.
 
@@ -61,11 +70,13 @@ Only automatically discovered streams send `X-TSP-Inbox-Policy: reconnect`. A su
 
 DSH checks the policy on each inbox page. Requests collected under `inbox_only` stay in `/inbox` for manual review after automatic replies resume. Seeing `inbox_only` also cancels pending automatic retries and discards unsent answers. A request first collected after the switch back uses the current policy. Review any uncertain reply receipt in task history before replying manually. All writes require explicit user direction, including approved delegations.
 
-On older servers without conditional replies, the Codex and Claude Code inbox commands leave automatic answers for manual review. When history is available, DSH checks it immediately before submitting and requires the complete history to fit on one page. The policy can still change between the check and delivery. Without history support, DSH relies on the last observed policy. Use `inbox_only` before starting the host if you need manual control on these servers.
+On older servers without conditional replies, the Codex and Claude Code inbox commands leave automatic answers for manual review. The installed DSH listener requires support for automatic claims, reply idempotency and conditional replies. It checks the complete history before submission. The last observed policy alone cannot authorize an unattended response.
 
 DSH makes up to three attempts per request across generation and delivery. A delivery retry reuses the original answer, request identity and key when supported. Check the task history before resuming manually after a failed or uncertain delivery.
 
 ### Recover interrupted work
+
+If the connection drops after an automatic claim, the next eligible automatic poll at least three minutes later can reclaim the unchanged request once. Newer messages, human intervention and current access rules take precedence. Manual claims have no automatic retry. Read the history before resuming any remaining work.
 
 The normal `poll_agent_inbox` call claims unread deliveries in PostgreSQL before the response reaches the host. After a dropped response, use these optional arguments when advertised by the connected server.
 

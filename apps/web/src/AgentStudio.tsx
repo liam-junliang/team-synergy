@@ -11,7 +11,7 @@ import { safeCode } from './AgentStarter';
 import type { ProjectSummary } from './api';
 import { t } from './i18n';
 import { CopyCommand, SkillError } from './SkillShared';
-import type { WorkspaceRoute } from './workspaceRouting';
+import { agentFleetWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 import './agentStudio.css';
 
 function Companion({ look }: { look: number }) {
@@ -36,7 +36,7 @@ export function FirstCompanion({ create }: { create: () => void }) {
 }
 
 type Section = 'history' | 'equipment' | 'local' | 'sharing' | 'revisions';
-const sections: Record<Section, string> = { history: '工作经历', equipment: '已装备技能', local: '本地 Codex', sharing: '连接与共享', revisions: '成长史' };
+const sections: Record<Section, string> = { history: '工作经历', equipment: '已装备技能', local: '本机接入', sharing: '连接与共享', revisions: '成长史' };
 
 export function AgentStudio({ agent, roster, select, project, projects, children, refresh, justCreated, context, onFork }: {
   context: WorkspaceRoute; onFork: (code: string) => void;
@@ -123,8 +123,21 @@ export function AgentStudio({ agent, roster, select, project, projects, children
         context={context} refresh={refresh} />}
       {section === 'revisions' && profile && <AgentIdentityHistory owner={agent.owner_user_code} identity={profile}
         edit={setEditing} refresh={refresh} />}
-      {section === 'local' && profile && <LocalCodex key={[context.projectCode, bound].join(':')} agent={agent}
-        project={bound ? projectCode : undefined} unbound={!!context.projectCode && !bound} />}
+      {section === 'local' && profile && <div className="space-y-4">
+        {bound && <div className="ui-surface flex flex-wrap items-center justify-between gap-4 p-5">
+          <div className="min-w-0 flex-1 basis-72">
+            <h3 className="ui-section-title [overflow-wrap:anywhere]">{t('在本机使用 {agent}', { agent: agent.display_name })}</h3>
+            <p className="ui-help mt-2">{t('选择 Codex、DSH、OpenCode 或 Claude Code，复制一条命令接入当前项目。')}</p>
+          </div>
+          <a className="ui-button ui-button-primary" href={agentFleetWorkspacePath(context, {
+            drawer: 'connect', setup: 'local', agentCode: agent.agent_code,
+          })}>{t('选择客户端并接入')}</a>
+        </div>}
+        <details key={[context.projectCode, bound].join(':')} open={!bound}>
+          <summary className="mb-2 cursor-pointer text-sm font-semibold text-slate-700">{t('在 Codex 工作区使用人格、技能和记忆')}</summary>
+          <LocalCodex agent={agent} project={bound ? projectCode : undefined} unbound={!!context.projectCode && !bound} />
+        </details>
+      </div>}
       <div hidden={section !== 'sharing'}>{children}</div>
     </div>
     {editing && profile && <AgentPersonality identity={profile} {...editing} onFork={onFork} refresh={refresh} onClose={() => setEditing(undefined)} />}

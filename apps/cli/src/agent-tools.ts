@@ -10,7 +10,8 @@ import { experienceWriteFlags, experienceWriteScopes } from './agent-experience-
 import { createAgentConnection } from './agent-connection.js';
 import { registerPersonaCommands } from './agent-persona-tools.js';
 import { deviceLoginExample, deviceLoginStep } from './browser-auth.js';
-import { createAgentToolSession, localAgentCatalog, serveMemoryMcp } from './memory-mcp.js';
+import { createAgentToolSession, localAgentCatalog, selectedWorkspaceSession, serveMemoryMcp } from './memory-mcp.js';
+import { hostAgent, instanceOptions } from './agent-instance.js';
 
 type Print = (result: { ok: true; data: unknown }) => void;
 const projectHelp = '请执行 tsp project list 核对 project_code，再用 --project CODE 指定项目，或在 --input 中提供 projectCode。';
@@ -72,7 +73,24 @@ export function registerAgentToolCommands(program: Command, print: Print) {
   program.description(program.description() + '\n\n' + firstReadHelp);
   const agent = program.command('agent').description('选择工作区 Agent、接入宿主、记录和恢复工作');
   registerPersonaCommands(agent, print);
+  for (const command of ['doctor', 'disconnect']) {
+    agent.command(command).description(command === 'doctor' ? '核对分身、宿主配置、心跳和应答状态' : '断开指定客户端，保留设备登录和其他连接')
+      .requiredOption('--harness <name>', 'codex / dsh / opencode / claudecode')
+      .option('--host-home <directory>', '指定宿主配置目录的绝对路径')
+      .action(async opts => {
+        const { manageInstance } = await import('./agent-connect.js');
+        print({ ok: true, data: await manageInstance(opts, command === 'disconnect') });
+      });
+  }
   experienceWriteFlags(agent.command('connect')).requiredOption('--harness <name>', 'codex / dsh / opencode / claudecode')
+    .option('--agent <handle>', '绑定当前设备下该客户端的专属分身，例如 @mia')
+    .option('--agent-code <code>', '核对网页所选分身，避免接入其他账号的同名分身')
+    .option('--api <url>', '平台 API 地址，未登录时打开浏览器授权')
+    .option('--web <url>', '浏览器授权页面的站点地址')
+    .option('--no-browser', '首次接入时仅打印设备授权地址，不自动打开浏览器')
+    .option('--wake', '开启 Codex 或 DSH Web 只读咨询自动应答')
+    .option('--private-chat', '允许该客户端协作工具处理本人分身私聊')
+    .option('--switch', '确认切换该客户端的分身或接入选项')
     .requiredOption('--project <code>', '固定项目编号').option('--capture', '显式注册已验证的原生会话采集')
     .option('--read-only', '仅开放查询工具，与 --capture 互斥')
     .option('--require-memory-turn', '为该连接安装严格记忆轮次协议')
@@ -104,7 +122,22 @@ export function registerAgentToolCommands(program: Command, print: Print) {
     .option('--input <json>', '参数对象，用 tsp tools search 工具名 --schema 核对字段', '{}')
     .option('--project <code>', '本次调用的项目编号，不要求本机工作区绑定')
     .option('--allow-personal-management', '显式开放本次本人记忆管理调用')
-    .action((name, opts) => call(name, inputJson(opts.input), print, { ...opts, personalManagement: !!opts.allowPersonalManagement }, opts.project));
+    .option('--harness <name>', '调用该客户端已启用的工具，沿用专属分身和项目范围')
+    .option('--host-home <directory>', '指定宿主配置目录的绝对路径')
+    .action(async (name, opts) => {
+      const input = inputJson(opts.input);
+      if (opts.hostHome && !opts.harness) throw new DomainError('agent_options_conflict', '--host-home 需要指定 --harness。');
+      if (!opts.harness) return call(name, input, print, { ...opts, personalManagement: !!opts.allowPersonalManagement }, opts.project);
+      const selected = hostAgent(opts);
+      if (opts.project && opts.project !== selected.choice.project_code || opts.allowPersonalManagement || experienceWriteScopes(opts).length)
+        throw new DomainError('agent_options_conflict', '本次调用不能覆盖该客户端的固定项目和权限。');
+      const session = selectedWorkspaceSession(selected, instanceOptions(selected));
+      try { print({ ok: true, data: await session.call(name, input) }); }
+      catch (error) {
+        if (error instanceof AgentToolInputError) throw new DomainError('agent_invalid_input', error.message);
+        throw error;
+      } finally { await session.close(); }
+    });
   experienceWriteFlags(program.command('mcp')).description('启动项目记忆、资料和代码检索 MCP stdio 服务')
     .addHelpText('after', [
       '\n默认由 Agent 宿主启动。普通连接先调用 get_connection_context，确认项目后调用 list_project_materials。',
@@ -114,6 +147,7 @@ export function registerAgentToolCommands(program: Command, print: Print) {
       '加上 --read-only 时仅列出项目分身。核对关联任务可在已登录的 CLI 运行 tsp task status <task_code>。',
     ].join('\n'))
     .option('--agent <handle>', '使用设备派生短期分身会话，提供协作工具')
+    .option('--instance <id>', '从设备档案读取已接入客户端的固定分身和授权范围')
     .option('--project <code>', '默认项目编号；可由各工具的 projectCode 覆盖，不要求本机绑定')
     .option('--allow-personal-management', '额外开放本人记忆编辑/撤回；不扩大平台权限')
     .option('--read-only', '只开放读取工具')

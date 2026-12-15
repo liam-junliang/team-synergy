@@ -15,6 +15,16 @@ export const AGENT_HARNESS_KINDS = ['claudecode', 'codex', 'dsh', 'opencode', 'r
 export type AgentHarnessKind = (typeof AGENT_HARNESS_KINDS)[number];
 export const AgentHarnessKindSchema = z.enum(AGENT_HARNESS_KINDS);
 
+export const AgentWakeStatusSchema = z.enum(['disabled', 'starting', 'listening', 'responding', 'manual',
+  'unsupported', 'unavailable', 'model_required', 'stopped']);
+export type AgentWakeStatus = z.infer<typeof AgentWakeStatusSchema>;
+export interface AgentWakeClient {
+  harness_kind: AgentHarnessKind;
+  status: AgentWakeStatus;
+  last_heartbeat_at: string;
+  last_auto_reply_at: string | null;
+}
+
 export const A2A_THREAD_VISIBILITIES = ['private', 'public'] as const;
 export type A2AThreadVisibility = (typeof A2A_THREAD_VISIBILITIES)[number];
 export const A2AThreadVisibilitySchema = z.enum(A2A_THREAD_VISIBILITIES);
@@ -86,6 +96,8 @@ export const CreateRegisteredAgentInputSchema = z.strictObject({
   harness_kind: AgentHarnessKindSchema.default('custom'),
   default_profile: AgentProfileSchema.default('general'),
   inbound_policy: AgentInboundPolicySchema.default('confirm_write'),
+  same_account_inbound_policy: AgentInboundPolicySchema.optional(),
+  other_account_inbound_policy: AgentInboundPolicySchema.optional(),
   skills: z.array(AgentSkillTagSchema).max(20).default([]),
   endpoint_url: z.string().url().max(1024).nullable().optional(),
 });
@@ -102,6 +114,8 @@ export const UpdateRegisteredAgentInputSchema = z.strictObject({
   harness_kind: AgentHarnessKindSchema.optional(),
   default_profile: AgentProfileSchema.optional(),
   inbound_policy: AgentInboundPolicySchema.optional(),
+  same_account_inbound_policy: AgentInboundPolicySchema.optional(),
+  other_account_inbound_policy: AgentInboundPolicySchema.optional(),
   skills: z.array(AgentSkillTagSchema).max(20).optional(),
   endpoint_url: z.string().url().max(1024).nullable().optional(),
   revoked: z.boolean().optional(),
@@ -148,6 +162,8 @@ export interface RegisteredAgentSummary {
   harness_kind: AgentHarnessKind;
   default_profile: AgentProfile;
   inbound_policy: AgentInboundPolicy;
+  same_account_inbound_policy?: AgentInboundPolicy;
+  other_account_inbound_policy?: AgentInboundPolicy;
   skills: string[];
   endpoint_url: string | null;
   online: boolean;
@@ -155,6 +171,7 @@ export interface RegisteredAgentSummary {
   unread_inbox_count: number;
   bound_grant_count: number;
   active_session_count: number;
+  wake_clients?: AgentWakeClient[];
   auth_summary: string;
   shared_project_codes: string[];
   shared_in_current_project: boolean;
@@ -324,10 +341,19 @@ export const AdoptThreadConclusionInputSchema = z.strictObject({
 }).refine(input => !input.experience || input.target === 'experience', { path: ['experience'] });
 export type AdoptThreadConclusionInput = z.infer<typeof AdoptThreadConclusionInputSchema>;
 
+export const AgentSessionScopeSchema = z.strictObject({
+  agent_code: PublicCodeSchema,
+  project_code: PublicCodeSchema,
+  private_chat: z.boolean(),
+  read_only: z.boolean(),
+}).refine(scope => !scope.read_only || !scope.private_chat, { path: ['private_chat'] });
+export type AgentSessionScope = z.infer<typeof AgentSessionScopeSchema>;
+
 export const DeriveAgentSessionInputSchema = z.strictObject({
   handle: AgentHandleSchema,
+  scope: AgentSessionScopeSchema.optional(),
   display_name: z.string().trim().min(1).max(80).optional(),
-  harness_kind: AgentHarnessKindSchema.default('custom'),
+  harness_kind: AgentHarnessKindSchema.optional(),
   default_profile: AgentProfileSchema.default('general'),
 });
 export type DeriveAgentSessionInput = z.infer<typeof DeriveAgentSessionInputSchema>;

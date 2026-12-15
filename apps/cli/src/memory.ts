@@ -45,8 +45,8 @@ function resolveMemoryContext(auth: AuthConfig | null, requestTimeoutMs: number,
   return { actor, root, owner, legacyOwner, client, projectCode: code, route: '/projects/' + encodeURIComponent(code) + '/memory' };
 }
 
-export function memoryContext(requestTimeoutMs = 12000, explicitProjectCode?: string, auth = readAuthConfig()) {
-  return resolveMemoryContext(auth, requestTimeoutMs, explicitProjectCode);
+export function memoryContext(requestTimeoutMs = 12000, explicitProjectCode?: string, auth = readAuthConfig(), useDeviceSession = false) {
+  return resolveMemoryContext(auth, requestTimeoutMs, explicitProjectCode, useDeviceSession ? {} : undefined);
 }
 
 /** A new native registration is scoped to the stored login session, not its rotating access token. */
@@ -64,7 +64,7 @@ export function personalMemoryContext(requestTimeoutMs = 12000, auth = readInter
   if (envApi && normalizeApiUrl(envApi) !== api) {
     throw new DomainError('memory_api_mismatch', 'API 地址与本机登录地址不一致');
   }
-  const client = createApiClient({ baseUrl: api, deviceToken: auth.device_token, redirect: 'error', requestTimeoutMs });
+  const client = createApiClient({ baseUrl: api, storedDeviceProfile: auth, redirect: 'error', requestTimeoutMs });
   return { actor: auth.user_code, client, route: '/memory/personal' };
 }
 

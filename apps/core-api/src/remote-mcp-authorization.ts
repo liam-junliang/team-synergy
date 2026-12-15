@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { and, desc, eq, gt, isNull, or, sql } from 'drizzle-orm';
 import { createPublicCode, generateToken, hashToken, insertAudit, lockProjectByCode, resolveProjectAccess, type TaskWriteScope } from '@team-synergy/application';
 import { DomainError } from '@team-synergy/domain';
-import { PublicCodeSchema, type AgentProfile } from '@team-synergy/contracts';
+import { PublicCodeSchema, type AgentHarnessKind, type AgentProfile, type AgentSessionScope } from '@team-synergy/contracts';
 import { toAuditEvent } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { unauthorized } from './auth.js';
@@ -109,7 +109,10 @@ export interface RemoteMcpGrant {
   connectionCode: string;
   agentCode?: string;
   agentProfile?: AgentProfile;
+  /** Display metadata only. Never use a client label for authorization. */
+  harnessKind?: AgentHarnessKind | null;
   credentialKind?: 'derived' | 'inbound' | 'grant';
+  managedScope?: AgentSessionScope;
   principalCode: string;
   projectCode: string | null;
   allowPersonalMemory: boolean;
@@ -210,7 +213,9 @@ export async function resolveAgentToolGrant(db: Db, token: string, resourceUrl?:
     const current = await resolveRemoteMcpGrant(tx, token, resourceUrl);
     if (!current || current.connectionCode !== expected.connectionCode || current.principalCode !== expected.principalCode ||
         current.agentCode !== agentCode || current.credentialKind !== expected.credentialKind ||
-        current.projectCode !== expected.projectCode || current.allowTaskWrite !== expected.allowTaskWrite) throw denied();
+        current.projectCode !== expected.projectCode || current.allowTaskWrite !== expected.allowTaskWrite ||
+        current.managedScope?.private_chat !== expected.managedScope?.private_chat ||
+        current.managedScope?.read_only !== expected.managedScope?.read_only) throw denied();
   } };
 }
 

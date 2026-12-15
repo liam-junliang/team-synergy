@@ -42,9 +42,10 @@ export function writeAuthConfig(config: AuthConfig): void {
   writeDeviceProfile(authDirectory(), config);
 }
 
-export function saveAuthConfig(config: AuthConfig, expected?: AuthConfig): Promise<void> {
+export function saveAuthConfig(config: AuthConfig, expected?: AuthConfig | null): Promise<void> {
   return withDeviceProfileLock(authDirectory(), () => {
     const current = readAuthConfig();
+    if (expected === null && current) throw new DomainError('memory_binding_changed', '授权期间设备登录已变化，请重新核对账号。');
     if (!expected || current && sameDeviceProfile(expected, current)) writeAuthConfig(config);
   });
 }

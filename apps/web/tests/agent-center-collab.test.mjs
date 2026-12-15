@@ -191,7 +191,8 @@ test('collaboration renders a filter list, timeline and context with inline gate
     client.setQueryData(listKey, [thread]);
     client.setQueryData(detailKey, thread);
     render(client, collab.AgentCollabWorkbench, props);
-    client.setQueryData(policyKey, [registeredAgent]);
+    const scoped = { ...registeredAgent, same_account_inbound_policy: 'auto_readonly', other_account_inbound_policy: 'inbox_only' };
+    client.setQueryData(policyKey, [scoped]);
     client.setQueryData(fleetKey, [registeredAgent]);
     const html = render(client, collab.AgentCollabWorkbench, props);
     assert.match(html, /\blg:flex-row\b/);
@@ -206,6 +207,24 @@ test('collaboration renders a filter list, timeline and context with inline gate
     const card = html.match(/<article id="collab-message-MSG-1"[^>]*>(.*?)<\/article>/s)?.[1];
     assert.ok(card);
     for (const label of [message.content, '@bob/plan', '批准放行', '拒绝', '当前规则', '调整默认规则']) assert.ok(card.includes(label), label);
+    assert.match(card, /@bob\/plan · Claude Code/);
+    assert.match(card, /其他用户的 Agent · 仅存入收件箱/);
+    // One sender can use multiple clients. A project conversation can also be between the owner's own agents.
+    const sharedThread = { ...thread, visibility: 'public', message_count: 2,
+      topology: { ...thread.topology, nodes: thread.topology.nodes.map(node => ({ ...node, owner_user_code: user.code })) },
+      messages: [
+        { ...message, sender_user_code: user.code, sender_harness_kind: 'codex' },
+        { ...message, message_code: 'MSG-2', sender_user_code: user.code, sender_harness_kind: 'dsh', delegation: null },
+      ],
+    };
+    const sharedClient = queryClient();
+    context.after(() => sharedClient.clear());
+    sharedClient.setQueryData([...owner, 'list', 'public', project.code, undefined, undefined], [sharedThread]);
+    sharedClient.setQueryData(detailKey, sharedThread);
+    sharedClient.setQueryData(policyKey, [scoped]);
+    const sameAccount = render(sharedClient, collab.AgentCollabWorkbench, { ...props, route: { ...route, agentCollabScope: 'public' } });
+    assert.match(sameAccount, /@bob\/plan · Codex[\s\S]*@bob\/plan · DSH/);
+    assert.match(sameAccount, /我的其他 Agent · 自动应答只读咨询/);
     assert.doesNotMatch(html, /<textarea\b/);
     const inputs = Array.from(html.matchAll(/<input\b[^>]*>/g), match => match[0]);
     assert.equal(inputs.length, 1);
@@ -214,6 +233,16 @@ test('collaboration renders a filter list, timeline and context with inline gate
     const fleetHtml = render(client, fleet.AgentFleetWorkbench, { ...props, route: fleetRoute });
     assert.match(fleetHtml, /Alice’s build agent/);
     assert.match(fleetHtml, /如何接收请求/);
+    const selection = (page, field) => page.match(new RegExp('name="agent_' + field + '"[^>]*>(.*?)</select>'))?.[1]
+      .match(/<option value="([^"]+)" selected=""/)?.[1];
+    assert.equal(selection(fleetHtml, 'harness_kind'), 'codex');
+    for (const source of ['same_account', 'other_account']) {
+      assert.equal(selection(fleetHtml, source + '_inbound_policy'), 'confirm_write');
+    }
+    client.setQueryData(fleetKey, [scoped]);
+    const scopedHtml = render(client, fleet.AgentFleetWorkbench, { ...props, route: fleetRoute });
+    assert.equal(selection(scopedHtml, 'same_account_inbound_policy'), 'auto_readonly');
+    assert.equal(selection(scopedHtml, 'other_account_inbound_policy'), 'inbox_only');
     for (const key of [listKey, detailKey, policyKey, fleetKey]) assertCacheTime(client, key);
     const bob = { code: 'BOB', account: 'bob', display_name: 'Bob' };
     const bobHtml = render(client, collab.AgentCollabWorkbench, { ...props, user: bob });
@@ -226,6 +255,7 @@ test('collaboration renders a filter list, timeline and context with inline gate
     const fetch = context.mock.method(globalThis, 'fetch', async () => ok(thread));
     let opened = false;
     let approved = false;
+    let savePolicy;
     function OpenPolicyAndApprove() {
       const workspace = collab.AgentCollabWorkbench(props);
       const timelineElement = elements(workspace.type(workspace.props)).find(node => node.props.thread === thread && node.props.contextOpen);
@@ -237,6 +267,7 @@ test('collaboration renders a filter list, timeline and context with inline gate
         controls.find(node => node.type === 'button' && node.props['aria-controls']?.endsWith('-policy')).props.onClick();
       } else if (!approved) {
         approved = true;
+        savePolicy = controls.find(node => node.type === 'form').props.onSubmit;
         controls.find(node => node.type === 'button' && node.props['aria-label'] === '批准放行').props.onClick();
       }
       return gate;
@@ -252,6 +283,15 @@ test('collaboration renders a filter list, timeline and context with inline gate
     assert.equal(init.method, 'POST');
     assert.equal(init.cache, 'no-store');
     assert.deepEqual(JSON.parse(init.body), { decision: 'approve' });
+    const form = new FormData();
+    form.set('policy', 'confirm_write');
+    context.mock.method(globalThis, 'FormData', function () { return form; });
+    savePolicy({ currentTarget: {}, preventDefault: noop });
+    await setImmediate();
+    const [policyUrl, policyInit] = fetch.mock.calls.at(-1).arguments;
+    assert.equal(policyUrl, '/api/agents/' + registeredAgent.agent_code);
+    assert.equal(policyInit.method, 'PATCH');
+    assert.deepEqual(JSON.parse(policyInit.body), { other_account_inbound_policy: 'confirm_write' });
   } finally {
     client.clear();
   }
@@ -267,7 +307,8 @@ test('OAuth consent offers account authorization, active agent binding, and crea
   const fetch = context.mock.method(globalThis, 'fetch', async () => ok({ redirectUrl: `${preview.redirectOrigin}/callback?code=fixture` }));
   const registration = {
     display_name: 'New docs agent', handle: '@alice/docs', harness_kind: 'codex', default_profile: 'verifier',
-    inbound_policy: 'inbox_only', skills: ['docs', 'platform:review'],
+    inbound_policy: 'confirm_write', same_account_inbound_policy: 'auto_readonly', other_account_inbound_policy: 'inbox_only',
+    skills: ['docs', 'platform:review'],
   };
   const form = {};
   const fields = new FormData();
@@ -328,7 +369,8 @@ test('OAuth consent offers account authorization, active agent binding, and crea
         assert.doesNotMatch(html, /允许按当前角色创建团队和项目/);
       } else assert.doesNotMatch(html, /收发协作消息/);
       if (selection === 'new') {
-        assert.match(html, /name="agent_inbound_policy"/);
+        assert.match(html, /name="agent_same_account_inbound_policy"/);
+        assert.match(html, /name="agent_other_account_inbound_policy"/);
         assert.match(html, /@workspace\/ui-agent/);
         assert.match(html, /2 至 64 个字符/);
         assert.match(html, /最多 20 个标签/);

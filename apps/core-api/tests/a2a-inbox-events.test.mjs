@@ -222,6 +222,35 @@ test('native batch retries a failed statement once per active credential without
   assert.equal(f.metrics.checks, 3);
 });
 
+test('stream counts exclude muted origins without disconnecting the other origin', { timeout: 16_000 }, async t => {
+  const f = await fixture(t);
+  const setPolicy = (same, other) => f.db.update(schema.registeredAgents)
+    .set({ same_account_inbound_policy: same, other_account_inbound_policy: other }).where(eq(schema.registeredAgents.id, f.agent.id));
+  await f.setUnread(true);
+  await setPolicy('inbox_only', 'auto_readonly');
+  const stream = await f.connect('split', undefined, '', true);
+  try {
+    assert.equal(await stream.frame(), idle);
+    const peer = await f.peer('external');
+    const created_at = new Date().toISOString();
+    const team = await insertTeam(f.db, { name: 'Team', created_at });
+    const project = await insertProject(f.db, { team_id: team.id, name: 'Shared', created_at });
+    await insertProjectMember(f.db, { principal_id: f.user.id, project_id: project.id, role: 'member', display_name: 'Target', created_at });
+    await f.db.insert(schema.projectAgentBindings).values({ project_id: project.id, agent_id: f.agent.id, created_by: f.user.id });
+    const [thread] = await f.db.insert(schema.a2aThreads).values({ a2a_context_id: randomUUID(), visibility: 'public',
+      owner_principal_id: peer.principal_id, project_id: project.id, title: 'External' }).returning();
+    await f.db.insert(schema.a2aTasks).values({ a2a_task_id: randomUUID(), thread_id: thread.id,
+      requester_principal_id: peer.principal_id, requester_agent_id: peer.id, target_principal_id: f.user.id, target_agent_id: f.agent.id,
+      task_kind: 'readonly_consult', gate_status: 'not_required' });
+    assert.equal(await stream.frame(), unread, 'only the external task should count');
+    await setPolicy('confirm_write', 'inbox_only');
+    await f.setUnread(false);
+    assert.equal(await stream.frame(), idle, 'the external task remains unread but muted');
+    await f.setUnread(true);
+    assert.equal(await stream.frame(), unread, 'only the approved local task should count');
+  } finally { stream.close(); }
+});
+
 test('automatic streams end on inbox_only while existing clients sharing the token stay connected', { timeout: 18_000 }, async t => {
   const f = await fixture(t);
   const setPolicy = policy => f.db.update(schema.registeredAgents).set({ inbound_policy: policy }).where(eq(schema.registeredAgents.id, f.agent.id));

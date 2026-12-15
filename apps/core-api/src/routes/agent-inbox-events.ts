@@ -1,10 +1,11 @@
 import { Readable } from 'node:stream';
-import { and, eq, ne } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { hashToken } from '@team-synergy/application';
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { unreadAgentInboxCount } from '../a2a-messaging.js';
+import { allSourcesMuted, wakeableSource } from '../agent-inbound-policy.js';
 import { heartbeatAgent, probeNativeInboxes, type InboxProbe, type NativeCredential } from '../agent-identity.js';
 import { unauthorized } from '../auth.js';
 import { resolveRemoteMcpGrant } from '../remote-mcp-authorization.js';
@@ -178,11 +179,11 @@ export function registerAgentInboxEvents(app: FastifyInstance, db: Db, resourceU
           }
           // Probe the inbox index before resolving project access. Positive counts always use the full ACL.
           const { registeredAgents: agents, a2aTasks: tasks } = schema;
-          const [snapshot] = await tx.select({ id: tasks.id, policy: agents.inbound_policy }).from(agents)
-            .leftJoin(tasks, and(eq(tasks.target_agent_id, agents.id), ne(agents.inbound_policy, 'inbox_only'), eq(tasks.unread_by_target, true)))
+          const [snapshot] = await tx.select({ id: tasks.id, muted: allSourcesMuted }).from(agents)
+            .leftJoin(tasks, and(eq(tasks.target_agent_id, agents.id), wakeableSource(), eq(tasks.unread_by_target, true)))
             .where(eq(agents.code, code)).limit(1);
-          if (snapshot?.policy === 'inbox_only') return 'inbox_only';
-          return snapshot?.id ? unreadAgentInboxCount(tx, current) : 0;
+          if (snapshot?.muted) return 'inbox_only';
+          return snapshot?.id ? unreadAgentInboxCount(tx, current, true) : 0;
         }) : probe;
         const frame = typeof state === 'number' && state > 0
           ? 'event: inbox\ndata: ' + JSON.stringify({ unread_count: state }) + '\n\n' : ': keepalive\n\n';
@@ -205,6 +206,7 @@ export function registerAgentInboxEvents(app: FastifyInstance, db: Db, resourceU
       const code = request.params.agent_code;
       const token = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization ?? '')?.[1] ?? '';
       if (!request.agentGrant || !token) return unauthorized(reply);
+      if (request.agentGrant.managedScope?.read_only) return reply.code(403).send({ ok: false, error: { code: 'forbidden', message: '只读分身连接仅可查看项目分身目录' } });
       if (request.agentGrant.agentCode !== code) return reply.code(403).send({ ok: false, error: { code: 'forbidden', message: '只能订阅当前分身的收件箱' } });
       if (closing || reply.raw.destroyed) return reply.code(503).send();
       const hash = hashToken(token);

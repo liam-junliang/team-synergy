@@ -18,7 +18,7 @@ import {
   normalizeMemoryReadTurnToolInput, pluginHosts, pluginScopes,
 } from '@team-synergy/contracts';
 import { collaborationTools, DomainError } from '@team-synergy/domain';
-import { agentProjectAccess, listProjectAgents } from './agent-identity.js';
+import { agentProjectAccess, canAccessPrivateChat, listProjectAgents } from './agent-identity.js';
 import { activeAgent, agentProjectIds, sendAgentMessage, replyAgentTask, pollAgentInbox, unreadAgentInboxCount } from './a2a-messaging.js';
 import { schema, type Db } from '@team-synergy/persistence';
 import type { CheckExperienceWrite, CheckTaskWrite, RemoteMcpGrant } from './remote-mcp-authorization.js';
@@ -204,7 +204,7 @@ export function collaborationCapabilities(db: Db, grant: RemoteMcpGrant) {
     capability('tasks', 'send_agent_message', send.description, send.schema, args => sendAgentMessage(db, grant, args), { idempotentHint: false }),
     capability('tasks', 'poll_agent_inbox', poll.description, poll.schema, args => pollAgentInbox(db, grant, args), { idempotentHint: false }),
     capability('tasks', 'reply_agent_task', reply.description, reply.schema, args => replyAgentTask(db, grant, args), { idempotentHint: false }),
-  ];
+  ].filter(tool => !grant.managedScope?.read_only || tool.name === 'list_project_agents');
 }
 
 export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcpRequest, webOrigin: string,
@@ -374,11 +374,15 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       const identity = {
         ...(grant.agentCode ? { agentCode: grant.agentCode, agentProfile: grant.agentProfile,
           collaboration: {
-            privateChat: accountScoped,
+            privateChat: canAccessPrivateChat(grant),
+            automaticOnly: !grant.managedScope?.read_only,
+            includePrivate: grant.credentialKind === 'derived' && canAccessPrivateChat(grant),
             ...(target ? { directory: { name: 'list_project_agents', arguments: { projectCode: target } } } : {}),
           },
-          unreadInboxCount: await unreadAgentInboxCount(db, grant),
-          inboxSseUrl: new URL('/api/a2a/agents/' + grant.agentCode + '/inbox/events', webOrigin).href } : {}),
+          ...(!grant.managedScope?.read_only && {
+            unreadInboxCount: await unreadAgentInboxCount(db, grant),
+            inboxSseUrl: new URL('/api/a2a/agents/' + grant.agentCode + '/inbox/events', webOrigin).href,
+          }) } : {}),
         userCode: principal.code, account: principal.account, displayName: principal.display_name,
         connectionScope: accountScoped ? 'account' : 'project',
         allowPersonalMemory: grant.allowPersonalMemory, allowTaskWrite: grant.allowTaskWrite,
@@ -402,6 +406,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
           : { name: 'list_tasks', arguments: { projectCode: project.code, mine: true, limit: 5 } },
         nextStep: refresh + (canReadBrief ? '调用 get_project_delivery_brief 查看交付进度和我的执行、验收与管理待办。' : '调用 list_tasks 查看分派给我的任务。') +
           (grant.agentCode ? '协作前可用 list_project_agents 查看本项目的分身。' : '') +
+          (grant.managedScope?.private_chat ? '给本人其他分身发私聊时指定 visibility="private" 并省略 projectCode。收取和回复私聊时传 include_private=true。' : '') +
           '如工具不可见，请在本连接用 search_tools 和当前 projectCode 核对权限。',
         role, allowTaskWrite: grant.allowTaskWrite && role !== 'viewer', allowWorkspaceWrite: grant.allowWorkspaceWrite === true && role !== 'viewer',
         allowProjectExperienceWrite: grant.allowProjectExperienceWrite === true && role !== 'viewer',

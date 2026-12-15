@@ -9,7 +9,7 @@ import { renderContextPackFromTask, type RemoteTaskShape } from './pack.js';
 import { createApiClient, apiUrlConfigured, unwrapApiResult } from './api-client.js';
 import { loadTaskMaterials } from './task-materials.js';
 import { createAttachmentCheck, publishAttachedContext, recoverTaskContext } from './task-recovery.js';
-import { authFilePath, clearCurrentAuthConfig, readAuthConfig, readInteractiveAuthConfig, saveAuthConfig } from './auth-store.js';
+import { authFilePath, clearCurrentAuthConfig, readAuthConfig, readInteractiveAuthConfig } from './auth-store.js';
 import { identifyExistingCliDevice, normalizeApiUrl, readOrCreateDeviceIdentity } from './device-identity.js';
 import { registerDoctorCommand } from './doctor.js';
 import {
@@ -20,7 +20,7 @@ import {
   configuredWorkspacesDir,
 } from './env.js';
 import { enableCliTiming, flushCliTimingReport } from './timing.js';
-import { deviceLoginHelp, loginThroughBrowser, type CliLoginResult } from './browser-auth.js';
+import { deviceLoginHelp, loginThroughBrowser, saveLogin } from './browser-auth.js';
 import { DeviceSessionError, localDeviceSession, secureDeviceRenewalEndpoint } from '@team-synergy/contracts/device-session';
 import { collectHandoffUploadPlan } from './handoff-upload.js';
 import { registerHandoverCommands } from './handover.js';
@@ -326,14 +326,6 @@ function compactTaskSummary(item: Record<string, unknown>): Record<string, unkno
 
 // ---- auth 命令族（docs/23：一次性绑定 token → 本机设备凭据） ----
 const auth = program.command('auth').description('CLI 设备认证：login / logout / whoami / status');
-
-async function saveLogin(apiUrl: string, result: CliLoginResult) {
-  await saveAuthConfig({
-    api_url: apiUrl, device_token: result.device_token, user_code: result.user_code,
-    device_name: result.device_name, device_code: result.device_code, session_code: result.session_code,
-    session_expires_at: result.session_expires_at, access_expires_at: result.access_expires_at, refresh_token: result.refresh_token,
-  });
-}
 
 auth
   .command('login')

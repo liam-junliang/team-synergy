@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { visibleProjectIds } from '@team-synergy/application';
 import { collaborationTools, DomainError } from '@team-synergy/domain';
 import type { Db } from '@team-synergy/persistence';
-import { agentOwner } from '../agent-identity.js';
+import { agentOwner, canAccessPrivateChat } from '../agent-identity.js';
 import { activeAgent, agentProjectIds, checkTextBudget, continueAgentTask, sendAgentMessage } from '../a2a-messaging.js';
 import { PgAgentTaskStore } from '../a2a-task-store.js';
 import { requestMetadata } from '../a2a-task-projection.js';
@@ -50,7 +50,7 @@ export function registerA2aRoutes(app: FastifyInstance, db: Db) {
         const principal = await agentOwner(db, request.principal);
         const target = await activeAgent(db, request.params.agent_code);
         const grant = request.agentGrant;
-        if (target.principal_id !== principal.id || grant?.projectCode) {
+        if (target.principal_id !== principal.id || (grant && !canAccessPrivateChat(grant))) {
           const allowed = grant?.agentCode ? await agentProjectIds(db, await activeAgent(db, grant.agentCode, grant.principalCode), grant.projectCode) :
             await visibleProjectIds(db, principal.id, grant?.projectCode ?? undefined);
           if (!(await agentProjectIds(db, target)).some(id => allowed.includes(id))) throw new DomainError('forbidden', '名片不可见');
@@ -64,8 +64,8 @@ export function registerA2aRoutes(app: FastifyInstance, db: Db) {
     for (const path of ['/a2a', '/a2a/agents/:agent_code']) {
       app.post<{ Params: { agent_code?: string } }>(prefix + path, async (request, reply) => {
         reply.header('Cache-Control', 'no-store');
-        const grant = request.agentGrant;
-        if (!grant?.agentCode) return unauthorized(reply);
+        if (!request.agentGrant?.agentCode) return unauthorized(reply);
+        const grant = { ...request.agentGrant, harnessKind: request.agentGrant.harnessKind ?? 'remote_a2a' as const };
         const parsed = rpc.safeParse(request.body);
         if (!parsed.success) return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } };
         const { id, method, params } = parsed.data;

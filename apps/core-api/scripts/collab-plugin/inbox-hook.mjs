@@ -13,7 +13,7 @@ try {
       !/__(?:poll_agent_inbox|reply_agent_task)$/.test(input.tool_name ?? '')) {
     // A normal inbox poll claims unread items. Check connection metadata here
     // and leave delivery to the host's explicit inbox command.
-    const context = await agentContext(createToolCaller({ url, token }));
+    const context = await agentContext(createToolCaller({ url, token, harness: process.argv[2] }));
     const unread = context.unreadInboxCount ?? context.unread_inbox_count;
     if (unread > 0 || (unread === undefined && context.agentCode && event === 'SessionStart')) {
       const hint = unread > 0

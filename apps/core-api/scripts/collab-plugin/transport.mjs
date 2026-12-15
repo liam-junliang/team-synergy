@@ -20,27 +20,32 @@ export async function agentContext(callTool, signal) {
 
 // The Agent grant is fixed for the lifetime of the host. Discover once before claiming anything.
 export function createAgentTransport({ url, token, stream, notify = () => {} }) {
-  const call = createToolCaller({ url, token });
+  const call = createToolCaller({ url, token, harness: 'dsh' });
   const automatic = stream === undefined;
-  let connected = false;
+  let discovery;
   let subscribe;
+  async function discover(signal) {
+    const { agentCode, inboxSseUrl, collaboration } = await agentContext(call, signal);
+    const expected = remoteMcpUrl(url).origin + '/api/a2a/agents/' + agentCode + '/inbox/events';
+    const selected = automatic ? (/^[A-Za-z0-9_-]+$/u.test(agentCode) && inboxSseUrl === expected && expected) : stream;
+    if (selected && selected !== 'off') {
+      try {
+        subscribe = createInboxStream({ url: selected, endpoint: url, token, reconnectOnPolicyChange: automatic });
+      } catch (error) {
+        if (!(error instanceof AgentSetupError)) throw error;
+        notify(error.message + ' Using inbox polling.');
+      }
+    }
+    return collaboration?.automaticOnly === true;
+  }
+  function supportsAutomaticOnly(signal) {
+    return discovery ??= discover(signal).catch(error => { discovery = undefined; throw error; });
+  }
   return {
     automaticInboxStream: automatic,
+    supportsAutomaticOnly,
     async callTool(tool, args, signal) {
-      if (!connected) {
-        const { agentCode, inboxSseUrl } = await agentContext(call, signal);
-        const expected = remoteMcpUrl(url).origin + '/api/a2a/agents/' + agentCode + '/inbox/events';
-        const selected = automatic ? (/^[A-Za-z0-9_-]+$/u.test(agentCode) && inboxSseUrl === expected && expected) : stream;
-        if (selected && selected !== 'off') {
-          try {
-            subscribe = createInboxStream({ url: selected, endpoint: url, token, reconnectOnPolicyChange: automatic });
-          } catch (error) {
-            if (!(error instanceof AgentSetupError)) throw error;
-            notify(error.message + ' Using inbox polling.');
-          }
-        }
-        connected = true;
-      }
+      await supportsAutomaticOnly(signal);
       return call(tool, args, signal);
     },
     connectInboxStream(options) {
@@ -63,7 +68,7 @@ export function remoteMcpUrl(value) {
 }
 
 // The Team Synergy remote MCP route uses stateless Streamable HTTP.
-export function createToolCaller({ url, token, fetcher = fetch }) {
+export function createToolCaller({ url, token, harness, fetcher = fetch }) {
   const endpoint = remoteMcpUrl(url);
   if (!token || invalidAgentToken.test(token)) throw new AgentSetupError(agentSetup);
   return async (name, args, signal) => {
@@ -76,6 +81,7 @@ export function createToolCaller({ url, token, fetcher = fetch }) {
         Accept: 'application/json, text/event-stream',
         Authorization: `Bearer ${token}`,
         'MCP-Protocol-Version': '2025-11-25',
+        ...(['dsh', 'codex', 'claudecode'].includes(harness) && { 'X-TSP-Harness-Kind': harness }),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
       signal: AbortSignal.any([AbortSignal.timeout(5_000), ...(signal ? [signal] : [])]),
@@ -159,6 +165,7 @@ export function createInboxStream({ url, token, endpoint, fetcher = fetch, recon
         redirect: 'error', signal: signal ? AbortSignal.any([signal, handshake.signal]) : handshake.signal,
         headers: {
           Accept: 'text/event-stream',
+          'X-TSP-Harness-Kind': 'dsh',
           Authorization: `Bearer ${token}`,
           ...(reconnectOnPolicyChange ? { 'X-TSP-Inbox-Policy': 'reconnect' } : {}),
           ...(cursor ? { 'Last-Event-ID': cursor } : {}),

@@ -51,9 +51,9 @@ async function fixture(t) {
     return { ...agent, token, user };
   }
   const sender = await agent(await user('sender'), 'build'), receiver = await agent(await user('receiver'), 'verify');
-  async function mcp(token, method, params) {
+  async function mcp(token, method, params, headers = {}) {
     const res = await fetch(address + '/api/mcp', { method: 'POST',
-      headers: { authorization: 'Bearer ' + token, accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
+      headers: { authorization: 'Bearer ' + token, accept: 'application/json, text/event-stream', 'content-type': 'application/json', ...headers },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
     const raw = await res.text();
     const json = res.headers.get('content-type')?.includes('text/event-stream') ? raw.split(/\r?\n/).find(line => line.startsWith('data: '))?.slice(6) : raw;
@@ -94,6 +94,8 @@ test('MCP distinguishes private identity checks from a read-only project directo
   const selected = await f.call(f.sender, 'get_connection_context', { projectCode: f.project.code });
   assert.equal(selected.agentCode, f.sender.code);
   assert.equal(selected.collaboration.privateChat, true);
+  assert.equal(selected.collaboration.automaticOnly, true);
+  assert.equal(selected.collaboration.includePrivate, false);
   assert.deepEqual(selected.collaboration.directory, { name: 'list_project_agents', arguments: { projectCode: f.project.code } });
   const directory = await f.call(f.sender, selected.collaboration.directory.name, selected.collaboration.directory.arguments);
   assert.equal(directory.agents.length, 2);
@@ -125,6 +127,281 @@ function consultationGrant(f, who) {
     name: 'Consult only', allowTaskWrite: false, allowPersonalMemory: false, allowWorkspaceWrite: false,
   }));
 }
+
+test('message origins distinguish simultaneous sessions, remote hosts and historical registration fallback', async t => {
+  const f = await fixture(t);
+  const device = async (method, path, payload, token = f.sender.user.token) => (await f.http(path, { method,
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    body: JSON.stringify(payload) })).json();
+  const derive = async harness_kind => (await device('POST', '/agents/sessions/derive', { handle: 'build', harness_kind })).data;
+  const [codex, dsh] = await Promise.all([derive('codex'), derive('dsh')]);
+  const request = { projectCode: f.project.code, target_agent_code: f.receiver.code, content: 'Review' };
+  const first = (await device('POST', '/agents/tools/send_agent_message', request, codex.session_token)).data;
+  const follow = { ...request, context_id: first.context_id };
+  const second = await f.mcp(dsh.session_token, 'tools/call', { name: 'send_agent_message', arguments: follow },
+    { 'x-tsp-harness-kind': 'codex' });
+  assert.equal(second.rpc.result.isError, false);
+  const account = await consultationGrant(f, f.receiver);
+  const reply = await f.mcp(account.token, 'tools/call', { name: 'reply_agent_task',
+    arguments: { a2a_task_code: first.a2a_task_code, content: 'Done' } }, { 'x-tsp-harness-kind': 'claudecode' });
+  assert.equal(reply.rpc.result.isError, false);
+  // A row with no recorded origin should follow the editable registration fallback.
+  const unknown = await f.mcp(f.sender.token, 'tools/call', { name: 'send_agent_message', arguments: follow },
+    { 'x-tsp-harness-kind': 'unrecognized-client' });
+  assert.equal(unknown.rpc.result.isError, false);
+  const custom = await derive('custom');
+  const unspecified = await f.mcp(custom.session_token, 'tools/call', { name: 'send_agent_message', arguments: follow },
+    { 'x-tsp-harness-kind': 'custom' });
+  assert.equal(unspecified.rpc.result.isError, false);
+  const origins = async () => {
+    const detail = await device('GET', '/agent-collab/threads/' + first.thread_code);
+    return detail.data.messages.map(item => item.sender_harness_kind);
+  };
+  assert.deepEqual(await origins(), ['codex', 'dsh', 'claudecode', 'custom', 'custom']);
+  assert.equal((await device('PATCH', '/agents/' + f.sender.code, { harness_kind: 'opencode' })).ok, true);
+  assert.deepEqual(await origins(), ['codex', 'dsh', 'claudecode', 'opencode', 'opencode']);
+  const history = await f.call(f.receiver, 'poll_agent_inbox', { a2a_task_code: first.a2a_task_code });
+  assert.deepEqual(history.items[0].messages.map(m => m.sender_harness_kind), ['codex', 'claudecode']);
+});
+
+test('origin policies follow account ownership across public and private tasks, including reversed settings', async t => {
+  const f = await fixture(t);
+  const sibling = await f.agent(f.receiver.user, 'sibling');
+  const settings = async payload => {
+    const result = await f.http('/agents/' + f.receiver.code, { method: 'PATCH',
+      headers: { authorization: 'Bearer ' + f.receiver.user.token, 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+    assert.equal(result.status, 200);
+    return (await result.json()).data;
+  };
+  const projectCode = f.project.code;
+  const poll = args => f.call(f.receiver, 'poll_agent_inbox', args);
+  const send = (who, privateChat = false, task_kind = 'readonly_consult') => f.call(who, 'send_agent_message', {
+    ...(privateChat ? { visibility: 'private' } : { projectCode }), task_kind, target_agent_code: f.receiver.code, content: 'Ask',
+  });
+  const directory = async who => (await f.call(who, 'list_project_agents', { projectCode })).agents.find(a => a.agent_code === f.receiver.code);
+  const policy = { same_account_inbound_policy: 'auto_readonly', other_account_inbound_policy: 'inbox_only' };
+  await poll({});
+  const updated = await settings(policy);
+  assert.equal(updated.inbound_policy, 'inbox_only');
+  assert.equal(updated.same_account_inbound_policy, 'auto_readonly');
+  assert.equal(updated.other_account_inbound_policy, 'inbox_only');
+  assert.equal((await directory(sibling)).inbound_policy, 'auto_readonly');
+  const shared = await directory(f.sender);
+  assert.equal(shared.inbound_policy, 'inbox_only');
+  assert.equal(shared.same_account_inbound_policy, undefined);
+  const other = await send(f.sender);
+  const own = await send(sibling);
+  const ownPrivate = await send(sibling, true);
+  const write = await send(sibling, false, 'write_delegation');
+  await f.gate(write, 'approve', 'Manual only');
+  assert.equal(other.delivery, 'queued_inbox');
+  assert.equal(own.delivery, 'delivered_online');
+  assert.equal(ownPrivate.delivery, 'delivered_online');
+  const auto = await poll({ automatic_only: true, limit: 1 });
+  assert.equal(auto.capabilities.automatic_only, true);
+  assert.equal(auto.inbound_policy, 'auto_readonly');
+  assert.equal(auto.has_more, true);
+  const next = await poll({ automatic_only: true, limit: 1 });
+  assert.equal(next.has_more, false);
+  const claimed = [...auto.items, ...next.items];
+  assert.deepEqual(claimed.map(i => i.a2a_task_code), [own.a2a_task_code, ownPrivate.a2a_task_code]);
+  assert.ok(claimed.every(i => i.inbound_policy === 'auto_readonly'));
+  const idle = await poll({ automatic_only: true });
+  assert.deepEqual(idle.items, []);
+  assert.equal(idle.inbound_policy, 'auto_readonly');
+  const read = await poll({ recover_open: true });
+  assert.deepEqual(read.items.filter(i => i.unread).map(i => i.a2a_task_code), [other.a2a_task_code, write.a2a_task_code]);
+  const manual = await poll({});
+  assert.equal(manual.inbound_policy, 'inbox_only');
+  assert.equal(manual.items.find(i => i.a2a_task_code === other.a2a_task_code).inbound_policy, 'inbox_only');
+  const reply = request => f.invoke(f.receiver, 'reply_agent_task', { a2a_task_code: request.a2a_task_code,
+    auto_reply_to: request.message_code, content: 'Answer' });
+  assert.equal((await reply(other)).structuredContent.error.code, 'auto_reply_stale');
+  await settings({ same_account_inbound_policy: 'inbox_only', other_account_inbound_policy: 'auto_readonly' });
+  assert.equal((await reply(own)).structuredContent.error.code, 'auto_reply_stale');
+  assert.equal((await reply(other)).isError, false);
+  const muted = await send(sibling, true);
+  const allowed = await send(f.sender);
+  assert.equal(muted.delivery, 'queued_inbox');
+  assert.deepEqual((await poll({ automatic_only: true })).items.map(i => i.a2a_task_code), [allowed.a2a_task_code]);
+  const legacy = await settings({ inbound_policy: 'confirm_write' });
+  assert.equal(legacy.same_account_inbound_policy, 'confirm_write');
+  assert.equal(legacy.other_account_inbound_policy, 'confirm_write');
+  assert.equal((await poll({ automatic_only: true })).items[0].a2a_task_code, muted.a2a_task_code);
+});
+
+test('device inbox includes private consultations only on explicit opt-in, without widening project grants', async t => {
+  const f = await fixture(t);
+  const projectCode = f.project.code;
+  const sibling = await f.agent(f.receiver.user, 'sibling');
+  const receipt = await f.call(sibling, 'send_agent_message', {
+    target_agent_code: f.receiver.code, visibility: 'private', content: 'Personal question',
+  });
+  const local = await f.http('/agents/sessions/derive', { method: 'POST',
+    headers: { authorization: 'Bearer ' + f.receiver.user.token, 'content-type': 'application/json' }, body: JSON.stringify({ handle: 'verify' }) });
+  const session = (await local.json()).data;
+  const device = { token: session.session_token };
+  const scoped = await f.db.transaction(tx => createRemoteMcpGrant(tx, { principalId: f.receiver.user.id, agentId: f.receiver.id,
+    agentCode: f.receiver.code, projectCode, projectId: f.project.id, name: 'Project only',
+    allowTaskWrite: false, allowPersonalMemory: false, allowWorkspaceWrite: false }));
+  const both = { projectCode, include_private: true };
+  const reply = { a2a_task_code: receipt.a2a_task_code, content: 'Confirmed' };
+  const created_at = new Date().toISOString();
+  const elsewhere = await insertProject(f.db, { team_id: f.project.team_id, name: 'Another project', created_at });
+  await insertProjectMember(f.db, { principal_id: f.receiver.user.id, project_id: elsewhere.id, role: 'member', display_name: 'Receiver', created_at });
+  await f.db.insert(schema.projectAgentBindings).values([sibling, f.receiver].map(agent =>
+    ({ project_id: elsewhere.id, agent_id: agent.id, created_by: f.receiver.user.id })));
+  const excluded = await f.call(sibling, 'send_agent_message', {
+    target_agent_code: f.receiver.code, projectCode: elsewhere.code, content: 'Another project only',
+  });
+  assert.equal(session.capabilities?.automatic_only, true);
+  assert.equal(session.capabilities?.include_private, true);
+  assert.deepEqual((await f.call(device, 'poll_agent_inbox', { projectCode })).items, []);
+  for (const who of [scoped, f.receiver]) {
+    assert.equal((await f.invoke(who, 'poll_agent_inbox', both)).isError, true);
+    assert.equal((await f.invoke(who, 'reply_agent_task', { ...both, ...reply })).isError, true);
+  }
+  assert.equal((await f.invoke(device, 'poll_agent_inbox', { include_private: true })).isError, true);
+  assert.equal((await f.invoke(device, 'poll_agent_inbox', { ...both, recover_open: true, automatic_only: true })).isError, true);
+  const open = await f.call(device, 'poll_agent_inbox', { ...both, recover_open: true });
+  assert.equal(open.capabilities.automatic_only, true);
+  assert.equal(open.items.length, 1);
+  assert.equal(open.items[0].unread, true);
+  assert.equal((await f.invoke(device, 'poll_agent_inbox', { ...both, a2a_task_code: excluded.a2a_task_code })).isError, true);
+  const claimed = await f.call(device, 'poll_agent_inbox', { ...both, automatic_only: true });
+  assert.deepEqual(claimed.items.map(item => item.a2a_task_code), [receipt.a2a_task_code]);
+  assert.equal(claimed.items[0].project_code, null);
+  const history = await f.call(device, 'poll_agent_inbox', { ...both, a2a_task_code: receipt.a2a_task_code });
+  assert.equal(history.items[0].messages[0].message_code, receipt.message_code);
+  assert.equal((await f.invoke(device, 'reply_agent_task', { ...reply, ...both, a2a_task_code: excluded.a2a_task_code })).isError, true);
+  assert.equal((await f.invoke(device, 'reply_agent_task', { ...reply, projectCode })).isError, true);
+  assert.equal((await f.call(device, 'reply_agent_task', { ...reply, ...both })).state, 'completed');
+  assert.equal((await f.call(device, 'poll_agent_inbox', { projectCode: elsewhere.code })).items[0].a2a_task_code, excluded.a2a_task_code);
+});
+
+async function managedFixture(t) {
+  const f = await fixture(t);
+  const sibling = await f.agent(f.receiver.user, 'sibling');
+  const created_at = new Date().toISOString();
+  const second = await insertProject(f.db, { team_id: f.project.team_id, name: 'Second', created_at });
+  await insertProjectMember(f.db, { principal_id: f.receiver.user.id, project_id: second.id, role: 'member', display_name: 'Receiver', created_at });
+  const scope = { agent_code: f.receiver.code, project_code: f.project.code, private_chat: false, read_only: false };
+  const post = (path, token, body) => f.http(path, { method: 'POST',
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  async function derive(overrides = {}, handle = 'verify', status = 200) {
+    const requested = { ...scope, ...overrides };
+    const response = await post('/agents/sessions/derive', f.receiver.user.token, { handle, harness_kind: 'dsh', scope: requested });
+    const { data, error } = await response.json();
+    assert.equal(response.status, status, JSON.stringify(error));
+    if (status !== 200) return assert.equal(data, undefined);
+    assert.deepEqual(data.scope, requested);
+    assert.deepEqual(data.agent, { agent_code: requested.agent_code, handle: f.receiver.handle, display_name: f.receiver.display_name });
+    assert.equal(data.capabilities.include_private, requested.private_chat);
+    assert.equal(data.capabilities.automatic_only, !requested.read_only);
+    return { token: data.session_token };
+  }
+  return { ...f, sibling, second, derive, post };
+}
+
+test('managed sessions require an exact owned identity and active project sharing without implicit registration', async t => {
+  const f = await managedFixture(t);
+  await f.derive({}, 'unknown-agent', 403);
+  await f.derive({ agent_code: f.sibling.code }, 'verify', 403);
+  await f.derive({ agent_code: f.sender.code }, 'build', 403);
+  await f.derive({ project_code: f.second.code }, 'verify', 403);
+  await f.derive({ private_chat: true, read_only: true }, 'verify', 400);
+  await f.derive({ read_only: 'false' }, 'verify', 400);
+  await f.derive({ extra: true }, 'verify', 400);
+  await f.db.update(schema.projects).set({ status: 'archived' }).where(eq(schema.projects.id, f.project.id));
+  await f.derive({}, 'verify', 403);
+  const { registeredAgents, agentDerivedSessions } = schema;
+  const agents = await f.db.select({ handle: registeredAgents.handle }).from(registeredAgents)
+    .where(eq(registeredAgents.principal_id, f.receiver.user.id));
+  assert.deepEqual(agents.map(a => a.handle).sort(), ['@sibling', '@verify']);
+  assert.deepEqual(await f.db.select({ id: agentDerivedSessions.id }).from(agentDerivedSessions)
+    .where(eq(agentDerivedSessions.principal_id, f.receiver.user.id)), []);
+});
+
+test('managed sessions pin one project and can opt in to owner-private messaging until sharing is disabled', async t => {
+  const f = await managedFixture(t);
+  const bindings = schema.projectAgentBindings;
+  await f.db.insert(bindings).values([f.sibling, f.receiver].map(agent =>
+    ({ project_id: f.second.id, agent_id: agent.id, created_by: f.receiver.user.id })));
+  const project = await f.derive();
+  const personal = await f.derive({ private_chat: true });
+  const projectCode = f.project.code, both = { projectCode, include_private: true };
+  const send = args => f.call(f.sibling, 'send_agent_message', { target_agent_code: f.receiver.code, content: 'Review', ...args });
+  const local = await send({ projectCode });
+  const other = await send({ projectCode: f.second.code });
+  const privateTask = await send({ visibility: 'private' });
+  for (const who of [project, personal]) {
+    const context = await f.call(who, 'get_connection_context', {});
+    assert.equal(context.projectCode, projectCode);
+    assert.equal(context.collaboration.privateChat, who === personal);
+    assert.equal(context.collaboration.includePrivate, who === personal);
+    assert.equal(context.nextStep.includes('include_private=true'), who === personal);
+    assert.equal(context.unreadInboxCount, who === personal ? 2 : 1);
+    assert.deepEqual((await f.call(who, 'list_projects', {})).items.map(item => item.projectCode), [projectCode]);
+    const rpc = await f.post('/api/a2a', who.token, { jsonrpc: '2.0', id: 1, method: 'ListTasks', params: {} });
+    const tasks = (await rpc.json()).result.tasks.map(task => task.id);
+    assert.deepEqual(tasks.sort(), (who === personal ? [local.a2a_task_id, privateTask.a2a_task_id] : [local.a2a_task_id]).sort());
+    assert.equal((await f.invoke(who, 'list_project_agents', { projectCode: f.second.code })).isError, true);
+    assert.equal((await f.invoke(who, 'send_agent_message', {
+      projectCode: f.second.code, target_agent_code: f.sibling.code, content: 'Different project',
+    })).isError, true);
+    assert.equal((await f.invoke(who, 'poll_agent_inbox', { projectCode: f.second.code })).isError, true);
+    assert.equal((await f.invoke(who, 'poll_agent_inbox', { a2a_task_code: other.a2a_task_code })).isError, true);
+  }
+  const outgoing = { visibility: 'private', target_agent_code: f.sibling.code, content: 'Owner only' };
+  assert.equal((await f.invoke(project, 'send_agent_message', outgoing)).isError, true);
+  assert.equal((await f.invoke(personal, 'send_agent_message', { ...outgoing, target_agent_code: f.sender.code })).isError, true);
+  await f.call(personal, 'send_agent_message', outgoing);
+  assert.equal((await f.invoke(project, 'poll_agent_inbox', both)).isError, true);
+  assert.equal((await f.invoke(personal, 'poll_agent_inbox', { ...both, projectCode: f.second.code })).isError, true);
+  assert.deepEqual((await f.call(project, 'poll_agent_inbox', {})).items.map(item => item.a2a_task_code), [local.a2a_task_code]);
+  assert.deepEqual((await f.call(personal, 'poll_agent_inbox', {})).items, []);
+  const claimed = await f.call(personal, 'poll_agent_inbox', { ...both, automatic_only: true });
+  assert.deepEqual(claimed.items.map(item => item.a2a_task_code), [privateTask.a2a_task_code]);
+  const reply = { ...both, a2a_task_code: privateTask.a2a_task_code, content: 'Confirmed' };
+  assert.equal((await f.invoke(project, 'reply_agent_task', reply)).isError, true);
+  assert.equal((await f.invoke(personal, 'reply_agent_task', { ...reply, a2a_task_code: other.a2a_task_code })).isError, true);
+  assert.equal((await f.call(personal, 'reply_agent_task', reply)).state, 'completed');
+  const remaining = await f.call(f.receiver, 'poll_agent_inbox', {});
+  assert.deepEqual(remaining.items.map(item => item.a2a_task_code), [other.a2a_task_code]);
+  await f.db.update(bindings).set({ enabled: false }).where(and(eq(bindings.project_id, f.project.id), eq(bindings.agent_id, f.receiver.id)));
+  assert.equal((await f.post('/agents/tools/send_agent_message', personal.token, outgoing)).status, 401);
+  assert.equal((await f.post('/agents/tools/list_project_agents', project.token, {})).status, 401);
+});
+
+test('managed read-only sessions expose only the project directory for collaboration and leave the inbox intact', async t => {
+  const f = await managedFixture(t);
+  const readOnly = await f.derive({ read_only: true });
+  const receipt = await f.call(f.sender, 'send_agent_message', { projectCode: f.project.code, target_agent_code: f.receiver.code, content: 'Review' });
+  const context = await f.call(readOnly, 'get_connection_context', {});
+  assert.equal(context.allowTaskWrite, false);
+  assert.equal(context.collaboration.automaticOnly, false);
+  assert.equal(context.unreadInboxCount, undefined);
+  assert.equal(context.inboxSseUrl, undefined);
+  const tools = (await f.mcp(readOnly.token, 'tools/list', {})).rpc.result.tools.map(tool => tool.name);
+  assert.ok(tools.includes('list_project_agents'));
+  assert.equal((await f.post('/agents/tools/list_project_agents', readOnly.token, {})).status, 200);
+  for (const [tool, args] of [
+    ['send_agent_message', { target_agent_code: f.sender.code, content: 'Reply' }],
+    ['poll_agent_inbox', {}],
+    ['reply_agent_task', { a2a_task_code: receipt.a2a_task_code, content: 'Reply' }],
+  ]) {
+    assert.equal(tools.includes(tool), false);
+    assert.equal((await f.post('/agents/tools/' + tool, readOnly.token, args)).status, 404);
+  }
+  const stream = await f.http('/api/a2a/agents/' + f.receiver.code + '/inbox/events', {
+    headers: { authorization: 'Bearer ' + readOnly.token }, signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(stream.status, 403);
+  const rpc = await f.post('/api/a2a', readOnly.token, { jsonrpc: '2.0', id: 1, method: 'ListTasks', params: {} });
+  assert.equal((await rpc.json()).error?.data.code, 'forbidden');
+  const remaining = await f.call(f.receiver, 'poll_agent_inbox', {});
+  assert.deepEqual(remaining.items.map(item => item.a2a_task_code), [receipt.a2a_task_code]);
+});
 
 test('a revoked account grant cannot send after waiting on its message key, but a valid consultation still retries once', async t => {
   const f = await fixture(t);
@@ -853,6 +1130,8 @@ test('conditional automatic replies match the latest requester update and return
   assert.equal(await error({ ...next, idempotency_key: randomUUID() }), 'auto_reply_stale');
   const [history] = (await f.call(f.sender, 'poll_agent_inbox', { a2a_task_code: code })).items;
   assert.deepEqual(history.messages.map(m => m.content), ['Which version?', 'For which module?', 'Storage', 'Version 3']);
+  const origins = await f.db.select({ host: schema.a2aMessages.sender_harness_kind }).from(schema.a2aMessages).orderBy(schema.a2aMessages.id);
+  assert.deepEqual(origins.map(item => item.host), ['remote_a2a', null, 'remote_a2a', null]);
 });
 
 test('conditional automatic replies stop on human intervention, a self-reply or an approved write', async t => {
@@ -880,6 +1159,8 @@ test('conditional automatic replies stop on human intervention, a self-reply or 
   const write = await f.call(f.sender, 'send_agent_message', { ...common, task_kind: 'write_delegation' });
   await f.gate(write, 'approve');
   await stale(write);
+  assert.deepEqual((await f.call(f.receiver, 'poll_agent_inbox', { automatic_only: true })).items, []);
+  assert.equal((await f.call(f.receiver, 'poll_agent_inbox', {})).items.length, 4);
   const messages = await f.db.select().from(schema.a2aMessages);
   assert.equal(messages.some(message => message.content === 'Do not send'), false);
 });

@@ -83,7 +83,7 @@ test('archives and signed release manifest rebuild byte for byte and pass the up
   assert.equal(verify(null, signedBytes({ ...signed, version: '1.0.1' }), keys.publicKey, signatureBytes), false);
   assert.equal(signed.schema_version, 1);
   assert.equal(signed.plugin, plugin);
-  assert.equal(signed.version, '1.1.0');
+  assert.equal(signed.version, '1.2.0');
   assert.deepEqual(signed.artifacts.map(({ host }) => host), ['codex', 'claudecode', 'dsh']);
   for (const { host, format, filename, sha256, size_bytes: size, installation_instructions: install } of signed.artifacts) {
     const { bytes } = archives.get(host);
@@ -134,6 +134,7 @@ test('native archives contain compatible manifests, restricted responders, hooks
     const guide = body(entries, `${content}skills/${plugin}/references/protocol-and-inbox.md`);
     assert.ok(skill.startsWith(`---\nname: team-synergy-collab\nversion: ${manifest.version}\ndescription:`));
     assert.match(skill, /get_connection_context[\s\S]+agentCode[\s\S]+list_project_agents/);
+    for (const term of ['team_synergy_local', '--private-chat', 'automatic_only']) assert.ok(skill.includes(term));
     assert.match(skill, /target_agent_code/);
     assert.match(skill, /conditional_auto_reply[\s\S]+auto_reply_to[\s\S]+auto_reply_stale/);
     assert.match(guide, /auto_reply_to[\s\S]+auto_reply_stale[\s\S]+last observed policy/);
@@ -155,6 +156,7 @@ test('native archives contain compatible manifests, restricted responders, hooks
         assert.ok(patch.includes(required));
       }
       assert.match(patch, /disabled: .*authorization:.*bearer/i);
+      assert.match(patch, /X-TSP-Harness-Kind: dsh/);
       continue;
     }
     const codex = host === 'codex';
@@ -166,6 +168,7 @@ test('native archives contain compatible manifests, restricted responders, hooks
     const { team_synergy_collab: mcp } = json(entries, `${content}.mcp.json`).mcpServers;
     assert.equal(mcp.type, codex ? 'streamable-http' : 'http');
     assert.equal(mcp.url, '${TSP_REMOTE_MCP_URL}');
+    assert.equal((codex ? mcp.http_headers : mcp.headers)['X-TSP-Harness-Kind'], host);
     const { hooks } = json(entries, `${content}hooks/hooks.json`);
     assert.deepEqual(Object.keys(hooks), ['SessionStart', 'PostToolUse', 'Stop']);
     assert.equal(hooks.PostToolUse[0].hooks[0].async, codex ? true : undefined);
@@ -201,6 +204,14 @@ function writeDelegation(gateStatus) {
 }
 
 const conditionalReplies = { recover_open: true, reply_idempotency: true, conditional_auto_reply: true };
+const wakeCaps = { ...conditionalReplies, automatic_only: true };
+const model = { provider: 'fixture', model: 'selected', reasoningEffort: 'high' };
+const agentDefaultModel = { currentSelection: () => model };
+const eligible = id => ({ ...consultation(id), inbound_policy: 'auto_readonly' });
+const automaticPage = (items, overrides = {}) => ({ items, capabilities: wakeCaps, has_more: false,
+  inbound_policy: 'auto_readonly', ...overrides });
+const collaboration = { automaticOnly: true };
+const completed = args => ({ a2a_task_code: args.a2a_task_code, state: 'completed', message_code: 'receipt' });
 const requestFor = (code, id = 'review') => ({ ...consultation(id),
   messages: [{ kind: 'agent_message', role: 'requester', message_code: code, content: 'Check ' + code }] });
 
@@ -894,21 +905,383 @@ test('DSH never claims an inbox with a copied header or account grant and return
   });
   for (const token of ['Authorization: Bearer private', 'Bearer private', 'private\nextra', 'account-token', 'expired']) {
     const notes = [];
-    let command;
+    let command, dispose;
     process.env.TSP_REMOTE_MCP_TOKEN = token;
     const runtime = await dsh.apply({
       skills: { registerProvider() {} }, commands: { register: value => { command = value; } },
-      logger: { info: message => notes.push(message) }, on() {},
+      logger: { info: message => notes.push(message) }, on(event, handler) { if (event === 'dispose') dispose = handler; },
     }, { mcpUrl: origin + '/api/mcp', inboxSseUrl: origin + '/stream' });
     try {
+      assert.equal(runtime, undefined, 'a Cordis effect must resolve void');
       const result = await command.handler({});
       assert.equal(result.kind, 'error');
       const expected = token === 'expired' ? /401.*Agent/ : token === 'account-token' ? /Agent.*get_connection_context.*agentCode/ : /TSP_REMOTE_MCP_TOKEN.*raw.*Bearer/;
       assert.match(result.text, expected);
       assert.doesNotMatch(JSON.stringify({ notes, result }), /private|account-token/);
-    } finally { await runtime?.stop(); }
+    } finally { await dispose?.(); }
   }
   assert.deepEqual(requests, [['get_connection_context', 'Bearer account-token'], ['expired']]);
+});
+
+test('DSH waits for a configured model and negotiated claims while /inbox stays read-only', async t => {
+  assert.ok(dsh.inject.includes('agentDefaultModel'));
+  for (const [selection, supported, wake] of [[undefined, true, true], [{ ...model, provider: '' }, true, true],
+    [{ ...model, model: ' ' }, true, true], [model, false, true], [model, true, false]]) {
+    const calls = [], reports = [];
+    let command;
+    const runtime = await dsh.registerCollab({
+      agentDefaultModel: { currentSelection: () => selection },
+      skills: { registerProvider() {} }, commands: { register: value => { command = value; } },
+      agents: { create: () => assert.fail('no responder allowed') }, logger: { info() {} }, on() {},
+    }, { wake }, {
+      supportsAutomaticOnly: () => supported, report: state => reports.push(state),
+      async callTool(name, args) {
+        calls.push({ name, args });
+        return automaticPage([{ ...eligible('manual'), title: 'Requires review', inbound_policy: 'inbox_only' }]);
+      },
+    });
+    t.after(() => runtime.stop());
+    if (wake) await runtime.poll();
+    assert.deepEqual(calls, [], 'unready listeners must leave unread requests untouched');
+    assert.match((await command.handler({})).text, /Requires review/);
+    assert.deepEqual(calls, [{ name: 'poll_agent_inbox', args: { recover_open: true, limit: 50 } }]);
+    if (wake) assert.ok(reports.includes(supported ? 'model_required' : 'unsupported'));
+  }
+});
+
+test('DSH local transport checks each source, never auto-answers a manual read or uses the local workspace', async t => {
+  const answers = [], reports = [], runs = [], claims = [];
+  const same = eligible('same'), other = { ...eligible('other'), inbound_policy: 'inbox_only' };
+  const queue = [automaticPage([same, other], { inbound_policy: 'inbox_only' })];
+  const runtime = await dsh.registerCollab({
+    agentDefaultModel,
+    skills: { registerProvider() {} }, commands: { register() {} }, logger: { info() {} }, on() {},
+    agents: { async create(options) {
+      runs.push(options.agentOptions);
+      let event;
+      const child = { session: {}, followup(message) {
+        assert.doesNotMatch(message.content[0].text, /projectCode|sourceCitation|private-citation/);
+      }, whenIdle() {
+        event(child.session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'OK' }] } } });
+        event(child.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+      } };
+      options.setup({ tools: { restrict: ({ allow }) => assert.deepEqual(allow, []), guard() {} },
+        on(_, handler) { event = handler; } }, child);
+      return { agent: child, dispose() {} };
+    } },
+  }, {}, {
+    supportsAutomaticOnly: () => true, report: status => reports.push(status),
+    async callTool(name, args) {
+      if (name === 'reply_agent_task') { answers.push(args); return completed(args); }
+      if (args.a2a_task_code) return automaticPage([{ ...same, project_code: 'self',
+        messages: [{ ...same.messages[0], citations: [{ source_citation: 'private-citation' }] }] }]);
+      if (args.recover_open) return automaticPage([other, eligible('manual')], { inbound_policy: 'inbox_only' });
+      claims.push(args);
+      return queue.shift() ?? automaticPage([]);
+    },
+  });
+  t.after(() => runtime.stop());
+  await runtime.poll();
+  assert.deepEqual(runs, [model]);
+  assert.deepEqual(answers.map(a => a.auto_reply_to), ['request-same']);
+  assert.equal(answers[0].idempotency_key, 'dsh:reply:same:request-same');
+  assert.deepEqual((await runtime.inbox()).map(row => row.taskId), ['other', 'manual']);
+  assert.equal(claims.length, 1);
+  assert.equal(claims[0].automatic_only, true);
+  assert.ok(reports.includes('replied'));
+  queue.push(automaticPage([eligible('bad')], { capabilities: conditionalReplies }));
+  await runtime.poll();
+  assert.deepEqual(runs, [model]);
+  assert.equal(reports.at(-1), 'unsupported');
+});
+
+test('mixed /inbox recovery cancels only the source whose policy changed during generation', async () => {
+  for (const quiet of ['current', 'other']) {
+    const started = Promise.withResolvers(), finish = Promise.withResolvers();
+    const replies = [];
+    const runtime = new dsh.CollabDshRuntime({
+      supportsAutomaticOnly: () => true,
+      async callTool(name, args) {
+        if (name === 'reply_agent_task') { replies.push(args.a2a_task_code); return completed(args); }
+        if (args.recover_open) {
+          return automaticPage(['current', 'other'].map(id => ({ ...eligible(id),
+            inbound_policy: id === quiet ? 'inbox_only' : 'auto_readonly' })), { inbound_policy: 'inbox_only' });
+        }
+        return automaticPage([eligible('current')]);
+      },
+      async spawnIsolatedReadonlySession() { started.resolve(); return finish.promise; },
+    });
+    const active = runtime.poll();
+    await started.promise;
+    assert.equal((await runtime.inbox()).length, 2);
+    finish.resolve({ content: 'answer' });
+    await active;
+    assert.deepEqual(replies, quiet === 'current' ? [] : ['current']);
+  }
+});
+
+test('an interrupted automatic claim remains available in /inbox and a lost reply retries only its original receipt key', async () => {
+  for (const interrupted of ['claim', 'reply']) {
+    const task = { ...eligible('review'), title: 'Check manually' };
+    let delivered = false, generated = 0;
+    const attempts = [];
+    const runtime = new dsh.CollabDshRuntime({
+      supportsAutomaticOnly: () => true,
+      async callTool(name, args) {
+        if (name === 'reply_agent_task') {
+          attempts.push(args);
+          if (attempts.length === 1) throw new Error('lost reply');
+          return completed(args);
+        }
+        if (args.recover_open || args.a2a_task_code) return automaticPage([task]);
+        assert.equal(args.automatic_only, true);
+        if (delivered) return automaticPage([]);
+        delivered = true;
+        if (interrupted === 'claim') throw new Error('lost claim');
+        return automaticPage([task]);
+      },
+      async spawnIsolatedReadonlySession() { generated++; return { content: 'one answer' }; },
+    });
+    await assert.rejects(runtime.poll(), new RegExp('lost ' + interrupted));
+    assert.deepEqual((await runtime.inbox()).map(row => row.taskId), ['review']);
+    await runtime.poll();
+    assert.equal(generated, interrupted === 'claim' ? 0 : 1);
+    assert.equal(attempts.length, interrupted === 'claim' ? 0 : 2);
+    if (attempts.length) {
+      assert.deepEqual(attempts[0], attempts[1]);
+      assert.equal(attempts[0].auto_reply_to, 'request-review');
+      assert.ok(attempts[0].idempotency_key);
+    }
+  }
+});
+
+test('DSH finishes a claim before leasing another and follows advancing history pages', async () => {
+  const tasks = [eligible('first'), eligible('second')], marker = 'K'.repeat(20);
+  const trace = [];
+  const runtime = new dsh.CollabDshRuntime({
+    supportsAutomaticOnly: () => true,
+    async callTool(name, args) {
+      const id = args.a2a_task_code;
+      if (name === 'reply_agent_task') { trace.push('reply ' + id); return completed(args); }
+      if (!id) {
+        assert.deepEqual(args, { automatic_only: true, limit: 1 });
+        const task = tasks.shift();
+        trace.push('claim ' + task.a2a_task_code);
+        return automaticPage([task], { has_more: tasks.length > 0 });
+      }
+      if (!args.cursor) return automaticPage([{ ...eligible(id),
+        messages: [{ message_code: marker, kind: 'human_note', content: 'old' }] }], { has_more: true, next_cursor: marker });
+      assert.equal(args.cursor, marker);
+      return automaticPage([eligible(id)]);
+    },
+    async spawnIsolatedReadonlySession(item) {
+      trace.push('generate ' + item.a2a_task_code);
+      assert.deepEqual(item.messages, eligible(item.a2a_task_code).messages);
+      return { content: 'done' };
+    },
+  });
+  await runtime.poll();
+  assert.deepEqual(trace, ['claim first', 'generate first', 'reply first', 'claim second', 'generate second', 'reply second']);
+});
+
+test('DSH refuses missing, unrelated, repeating and excessive history cursors or a newer human note', async () => {
+  for (const reason of ['missing', 'unrelated', 'cycle', 'limit', 'human', 'muted']) {
+    let reads = 0;
+    const task = eligible('review');
+    const runtime = new dsh.CollabDshRuntime({
+      supportsAutomaticOnly: () => true,
+      async callTool(name, args) {
+        assert.equal(name, 'poll_agent_inbox');
+        if (args.automatic_only) return automaticPage([task]);
+        reads++;
+        if (reads > 1 && reason === 'human') return automaticPage([{ ...task, messages: [{ kind: 'human_note' }] }]);
+        if (reads > 1 && reason === 'muted') return automaticPage([{ ...task, inbound_policy: 'inbox_only' }]);
+        const code = reason === 'limit' ? String(reads).repeat(20) : 'K'.repeat(20);
+        return automaticPage([{ ...task, messages: [{ kind: 'system_event', message_code: code }] }],
+          { has_more: true, next_cursor: reason === 'missing' ? undefined : reason === 'unrelated' ? 'J'.repeat(20) : code });
+      },
+      spawnIsolatedReadonlySession: () => assert.fail('history is not confirmed'),
+    });
+    await runtime.poll();
+    assert.equal(reads, reason === 'limit' ? 8 : ['missing', 'unrelated'].includes(reason) ? 1 : 2, reason);
+  }
+});
+
+test('DSH cancels an unresponsive model and bounds disposal before a fresh automatic poll', { timeout: 4000 }, async t => {
+  const timers = [], events = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const controller = new AbortController();
+    timers.push({ ms, expire: () => controller.abort() });
+    return controller.signal;
+  });
+  const entered = Promise.withResolvers(), disposing = Promise.withResolvers(), blocked = Promise.withResolvers();
+  let claimed = false;
+  const runtime = await dsh.registerCollab({
+    agentDefaultModel, skills: { registerProvider() {} }, commands: { register() {} }, on() {},
+    agents: { async create() {
+      return { agent: {
+        followup() { events.push('generate'); }, whenIdle() { entered.resolve(); return blocked.promise; },
+        cancel() { events.push('cancel'); return blocked.promise; },
+      }, dispose() { events.push('dispose'); disposing.resolve(); return blocked.promise; } };
+    } },
+  }, {}, {
+    supportsAutomaticOnly: () => true,
+    async callTool(name, args) {
+      assert.equal(name, 'poll_agent_inbox');
+      if (args.automatic_only && claimed) return automaticPage([]);
+      claimed = true;
+      return automaticPage([eligible('review')]);
+    },
+  });
+  try {
+    const active = runtime.poll();
+    await entered.promise;
+    assert.ok(timers[0]?.ms > 0 && timers[0].ms <= 90_000);
+    timers[0].expire();
+    await disposing.promise;
+    assert.ok(timers[1]?.ms > 0 && timers[1].ms <= 3_000);
+    timers[1].expire();
+    await assert.rejects(active, { name: 'AbortError' });
+    await runtime.poll();
+    assert.deepEqual(events, ['generate', 'cancel', 'dispose']);
+  } finally { blocked.resolve(); await runtime.stop(); }
+});
+
+test('DSH accepts a timed server replay after exhausting transient history or delivery attempts', async () => {
+  for (const stage of ['history', 'delivery', 'policy change']) {
+    const task = eligible('deferred'), replies = [];
+    let offered = true, restored = false, reads = 0, generations = 0;
+    const runtime = new dsh.CollabDshRuntime({
+      supportsAutomaticOnly: () => true,
+      async callTool(name, args) {
+        if (name === 'reply_agent_task') {
+          replies.push(args);
+          if (!restored) throw new Error('lost receipt');
+          return completed(args);
+        }
+        if (args.a2a_task_code) {
+          reads++;
+          if (!restored && stage === 'history') throw new Error('lost history');
+          if (restored && stage === 'policy change') return automaticPage([{ ...task, inbound_policy: 'inbox_only' }]);
+          return automaticPage([task]);
+        }
+        assert.equal(args.automatic_only, true);
+        if (!offered) return automaticPage([]);
+        offered = false;
+        return automaticPage([task]);
+      },
+      async spawnIsolatedReadonlySession() { return { content: 'generation ' + ++generations }; },
+    });
+    for (let i = 0; i < 3; i++) await assert.rejects(runtime.poll(), /lost/);
+    assert.equal(reads, 3, 'every delivery attempt checks the latest full history');
+    await runtime.poll();
+    assert.equal(reads, 3, 'wait for a new claim after the retry limit');
+    offered = restored = true;
+    await runtime.poll();
+    assert.equal(reads, 4);
+    assert.equal(generations, 1);
+    assert.equal(replies.length, stage === 'history' ? 1 : stage === 'policy change' ? 3 : 4);
+    for (const reply of replies) assert.deepEqual(reply, replies[0]);
+    offered = true;
+    await runtime.poll();
+    assert.equal(reads, 4, 'terminal results cannot be replayed twice');
+  }
+});
+
+test('DSH does not submit a cached answer under an old claim after the machine sleeps', async t => {
+  let clock = Date.now(), offered = true, attempts = 0, models = 0;
+  t.mock.method(Date, 'now', () => clock);
+  const runtime = new dsh.CollabDshRuntime({
+    supportsAutomaticOnly: () => true,
+    async callTool(name, args) {
+      if (name === 'reply_agent_task') { attempts++; return completed(args); }
+      if (!args.a2a_task_code && !offered) return automaticPage([]);
+      return automaticPage([eligible('sleep')]);
+    },
+    async spawnIsolatedReadonlySession() {
+      models++;
+      clock += 4 * 60_000;
+      return { content: 'cached' };
+    },
+  });
+  await runtime.poll();
+  offered = false;
+  await runtime.poll();
+  assert.equal(attempts, 0);
+  offered = true;
+  await runtime.poll();
+  assert.equal(models, 1);
+  assert.equal(attempts, 1);
+});
+
+test('expired DSH drafts need a fresh server claim after sleep and oversized replies remain terminal', async t => {
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  for (const oversize of [true, false]) {
+    let generations = 0, attempts = 0, offered = true;
+    const runtime = new dsh.CollabDshRuntime({
+      supportsAutomaticOnly: () => true,
+      async callTool(name, args) {
+        if (name === 'reply_agent_task') {
+          if (++attempts === 1) throw new Error('lost receipt');
+          assert.equal(args.content, 'answer 2');
+          return completed(args);
+        }
+        if (!offered) return automaticPage([]);
+        return automaticPage([eligible('review')]);
+      },
+      async spawnIsolatedReadonlySession() {
+        generations++;
+        return { content: oversize ? '太'.repeat(24_000) : 'answer ' + generations };
+      },
+    });
+    if (oversize) await runtime.poll();
+    else await assert.rejects(runtime.poll(), /lost receipt/);
+    offered = false;
+    clock += 11 * 60_000;
+    await runtime.poll();
+    assert.equal(generations, 1);
+    assert.equal(attempts, oversize ? 0 : 1);
+    offered = true;
+    await runtime.poll();
+    await runtime.poll();
+    assert.equal(generations, oversize ? 1 : 2);
+    assert.equal(attempts, oversize ? 0 : 2);
+  }
+});
+
+test('an idle SSE subscription polls for time-based redelivery without a new unread event', { timeout: 5_000 }, async t => {
+  const { createAgentTransport } = await import(pathToFileURL(path.join(directory, 'dsh/package/transport.mjs')).href);
+  const claims = [];
+  let streams = 0, replies = 0;
+  const origin = await serve(t, (request, response) => {
+    if (request.url === '/api/mcp') return rpc(request, response, (name, args) => {
+      if (name === 'get_connection_context') return { agentCode: 'ALICE', collaboration, inboxSseUrl: origin + '/api/a2a/agents/ALICE/inbox/events' };
+      if (name === 'reply_agent_task') { replies++; return completed(args); }
+      if (args.a2a_task_code) return automaticPage([eligible('delayed')]);
+      assert.equal(args.automatic_only, true);
+      claims.push(performance.now());
+      return automaticPage(claims.length === 3 ? [eligible('delayed')] : []);
+    });
+    streams++;
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    response.write(': connected, no messages\n\n');
+  });
+  const runtime = new dsh.CollabDshRuntime({
+    ...createAgentTransport({ url: origin + '/api/mcp', token: 'fixture' }),
+    pollMs: 80, async spawnIsolatedReadonlySession() { return { content: 'answer' }; },
+  });
+  runtime.start();
+  try {
+    const deadline = Date.now() + 2500;
+    while (!replies && Date.now() < deadline) await delay(10, undefined, { signal: t.signal });
+    assert.equal(replies, 1);
+    assert.equal(streams, 1);
+    assert.ok(claims[2] - claims[1] >= 60, 'idle catch-up must respect the poll interval');
+  } finally { await runtime.stop(); }
+  const before = claims.length;
+  await delay(120);
+  assert.equal(claims.length, before);
 });
 
 test('DSH discovers one stream from its verified Agent and closes it on dispose', { timeout: 8_000 }, async t => {
@@ -916,11 +1289,14 @@ test('DSH discovers one stream from its verified Agent and closes it on dispose'
   const streamPath = '/api/a2a/agents/ALICE/inbox/events';
   const headers = [];
   const calls = [];
+  const polls = [];
   const origin = await serve(t, (request, response) => {
-    if (request.url === '/api/mcp') return rpc(request, response, name => {
+    assert.equal(request.headers['x-tsp-harness-kind'], 'dsh');
+    if (request.url === '/api/mcp') return rpc(request, response, (name, args) => {
       calls.push(name);
-      if (name === 'get_connection_context') return { agentCode: 'ALICE', inboxSseUrl: origin + streamPath };
-      return { items: [], inbound_policy: 'confirm_write' };
+      if (name === 'get_connection_context') return { agentCode: 'ALICE', inboxSseUrl: origin + streamPath, collaboration };
+      polls.push(args);
+      return automaticPage([]);
     });
     headers.push([request.url, request.headers.authorization]);
     response.on('close', () => closed.resolve());
@@ -939,7 +1315,8 @@ test('DSH discovers one stream from its verified Agent and closes it on dispose'
   delete process.env.TSP_COLLAB_INBOX_SSE_URL;
   process.env.TSP_REMOTE_MCP_TOKEN = 'test-token';
   let dispose;
-  const runtime = await dsh.apply({
+  const runtime = await dsh.registerCollab({
+    agentDefaultModel,
     skills: { registerProvider() {} }, commands: { register() {} }, logger: { info() {} },
     on(name, callback) { assert.equal(name, 'dispose'); dispose = callback; },
   }, { mcpUrl: origin + '/api/mcp' });
@@ -951,7 +1328,8 @@ test('DSH discovers one stream from its verified Agent and closes it on dispose'
   response.write('event: inbox\ndata: {"unread_count":1}\n\n');
   while (calls.length < 4) await delay(10, undefined, { signal: t.signal });
   await Promise.all([runtime.inbox(), runtime.inbox()]);
-  assert.equal(calls.length, 5);
+  assert.deepEqual(polls.slice(0, 3), Array(3).fill({ automatic_only: true, limit: 1 }));
+  assert.deepEqual(polls.slice(3), Array(2).fill({ recover_open: true, limit: 50 }));
   assert.deepEqual(headers, [[streamPath, 'Bearer test-token']]);
   await dispose();
   await closed.promise;
@@ -1003,13 +1381,16 @@ test('DSH leaves a newly quiet automatic stream and resumes polling on a server 
   let polls = 0;
   const origin = await serve(t, (request, response) => {
     if (request.url === '/api/mcp') return rpc(request, response, (name, args) => {
-      if (name === 'get_connection_context') return { agentCode: 'ALICE', inboxSseUrl: origin + '/api/a2a/agents/ALICE/inbox/events' };
-      if (name === 'reply_agent_task') return replies.push(args.a2a_task_code);
+      if (name === 'get_connection_context') return { agentCode: 'ALICE', collaboration, inboxSseUrl: origin + '/api/a2a/agents/ALICE/inbox/events' };
+      if (name === 'reply_agent_task') { replies.push(args.a2a_task_code); return completed(args); }
+      if (args.recover_open) return automaticPage([2, 3, 6].map(n => ({ ...eligible('read-' + n), inbound_policy: 'inbox_only' })));
+      if (args.a2a_task_code) return automaticPage([eligible(args.a2a_task_code)]);
+      assert.equal(args.automatic_only, true);
       polls++;
       // The first policy change races the handshake. The second closes an established stream.
       const quiet = [2, 3, 6].includes(polls);
-      return { inbound_policy: quiet ? 'inbox_only' : 'auto_readonly',
-        items: [2, 3, 4, 6, 7].includes(polls) ? [consultation('read-' + polls)] : [] };
+      return automaticPage([4, 7].includes(polls) ? [eligible('read-' + polls)] : [],
+        { inbound_policy: quiet ? 'inbox_only' : 'auto_readonly' });
     });
     headers.push(request.headers['x-tsp-inbox-policy']);
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -1053,7 +1434,7 @@ test('an unavailable event stream falls back to polling, with one reconnect pend
 test('DSH native lifecycle reconnects SSE, resumes the cursor and handles offline backlog once', { timeout: 10_000 }, async t => {
   const main = { transcript: ['Current coding turn'] };
   const replied = [];
-  const pollCursors = [];
+  const pollArgs = [];
   const eventCursors = [];
   const registered = [];
   const prompts = [];
@@ -1061,6 +1442,8 @@ test('DSH native lifecycle reconnects SSE, resumes the cursor and handles offlin
   const restrictions = [];
   const toolNames = [];
   const links = { project_code: 'shared', task_code: 'related', topic_code: 'discussion' };
+  const first = { ...eligible('first'), ...links };
+  const backlog = [first];
   let disposals = 0;
   let offline = false;
   let command;
@@ -1069,18 +1452,17 @@ test('DSH native lifecycle reconnects SSE, resumes the cursor and handles offlin
     if (request.url === '/api/mcp') {
       await rpc(request, response, (name, args) => {
         toolNames.push(name);
-        if (name === 'get_connection_context') return { userCode: 'owner', agentCode: 'destination', projectCode: null };
+        if (name === 'get_connection_context') return { userCode: 'owner', agentCode: 'destination', projectCode: null, collaboration };
         if (name === 'reply_agent_task') {
           replied.push(args);
-          return {};
+          return completed(args);
         }
-        pollCursors.push(args.cursor);
-        if (!args.cursor) return { items: [{ ...consultation('first'), ...links }], nextCursor: 'page-1' };
-        if (offline && args.cursor === 'page-1') {
-          return { items: [consultation('first'), consultation('offline'), writeDelegation('pending'),
-            { ...writeDelegation('approved'), ...links, a2a_task_code: 'limited', gate_note: 'Tests only.\nDo not push.' }], nextCursor: 'page-2' };
-        }
-        return { items: [] };
+        if (args.recover_open) return automaticPage([writeDelegation('pending'),
+          { ...writeDelegation('approved'), ...links, a2a_task_code: 'limited', gate_note: 'Tests only.\nDo not push.' }]);
+        if (args.a2a_task_code) return automaticPage([args.a2a_task_code === 'first' ? first : eligible('offline')]);
+        pollArgs.push(args);
+        if (offline) { backlog.push(first, eligible('offline')); offline = false; }
+        return automaticPage(backlog.splice(0, 1), { has_more: backlog.length > 0 });
       });
       return;
     }
@@ -1097,8 +1479,10 @@ test('DSH native lifecycle reconnects SSE, resumes the cursor and handles offlin
     if (old === undefined) delete process.env.TSP_REMOTE_MCP_TOKEN;
     else process.env.TSP_REMOTE_MCP_TOKEN = old;
   });
-  const runtime = await dsh.apply({
+  const runtime = await dsh.registerCollab({
+    agentDefaultModel,
     agents: { async create(options) {
+      assert.deepEqual(options.agentOptions, model);
       assert.equal(options.seed, undefined);
       assert.equal(options.meta.parentSession, undefined);
       let event;
@@ -1129,7 +1513,7 @@ test('DSH native lifecycle reconnects SSE, resumes the cursor and handles offlin
   assert.deepEqual(eventCursors, [undefined, 'event-1']);
   assert.equal(toolNames[0], 'get_connection_context');
   assert.equal(toolNames.filter(name => name === 'get_connection_context').length, 1);
-  assert.ok(pollCursors.includes('page-1'));
+  assert.ok(pollArgs.length > 1 && pollArgs.every(args => args.automatic_only === true && !args.cursor));
   assert.deepEqual(replied.map(({ a2a_task_code: taskId }) => taskId), ['first', 'offline']);
   assert.equal(new Set(registered).size, 2);
   assert.ok(prompts.every(text => text.includes('What changed?') && !text.includes('Tests only')));
@@ -1165,15 +1549,17 @@ test('DSH native lifecycle reconnects SSE, resumes the cursor and handles offlin
 
 test('turn hook reports a pending inbox without exposing message contents', async t => {
   const names = [];
+  const harnesses = [];
   let ordinary = false;
   const origin = await serve(t, (request, response) => rpc(request, response, name => {
     names.push(name);
+    harnesses.push(request.headers['x-tsp-harness-kind']);
     if (ordinary) return { userCode: 'private account', projectCode: null };
     return { agentCode: 'destination', unreadInboxCount: 1, content: 'private payload' };
   }));
   async function hook(host, event, token = 'fixture-token') {
     const file = path.join(directory, host, `${plugin}-${host}/plugins/${plugin}/hooks/inbox.mjs`);
-    const child = spawn(process.execPath, [file], {
+    const child = spawn(process.execPath, [file, host], {
       env: { ...process.env, TSP_REMOTE_MCP_URL: `${origin}/api/mcp`, TSP_REMOTE_MCP_TOKEN: token },
     });
     const closed = new Promise((resolve, reject) => { child.once('close', resolve); child.once('error', reject); });
@@ -1190,6 +1576,7 @@ test('turn hook reports a pending inbox without exposing message contents', asyn
     assert.equal(Boolean(JSON.parse(output).systemMessage), event === 'Stop');
   }
   assert.deepEqual(names, Array(3).fill('get_connection_context'));
+  assert.deepEqual(harnesses, ['claudecode', 'codex', 'codex']);
   ordinary = true;
   const account = await hook('codex', 'SessionStart');
   const invalid = await hook('claudecode', 'SessionStart', 'Bearer private-token');

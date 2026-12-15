@@ -184,6 +184,13 @@ function directoryView(t, { context = { projectCode: project.code }, mine = [own
   } finally { locale.setLocale('zh-CN', false); }
 }
 
+test('private directory shows the rule for agents owned by the same account', t => {
+  const peer = { ...privatePeer, same_account_inbound_policy: 'inbox_only', other_account_inbound_policy: 'confirm_write' };
+  const page = directoryView(t, { context: {}, mine: [ownAgent, peer] });
+  assert.match(page, /Private peer[\s\S]*仅存入收件箱/);
+  assert.doesNotMatch(page, /写入或耗时委派需确认/);
+});
+
 test('local sessions can be checked without a remote grant or a claim, and a removed session invalidates that check', t => {
   const local = { ...ownAgent, active_session_count: 1, bound_grant_count: 0 };
   const choose = ({ button }) => button('核对身份').props.onClick();

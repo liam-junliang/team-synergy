@@ -104,6 +104,65 @@ test('a name alone starts an independent Agent with optional persona and no inbo
   assert.equal(requests[0].url, '/api/agents?issue_inbound_token=false');
 });
 
+test('fleet separates presence, listener state and actual automatic replies for each client', async t => {
+  const { client, render } = fixture(t);
+  const locale = await vite.ssrLoadModule('/src/i18n.ts');
+  t.after(() => locale.setLocale('zh-CN', false));
+  const show = (wake_clients, online = true) => {
+    client.setQueryData([...network.agentFleetKey(user.code), project.code], [{ ...agent, online, wake_clients }]);
+    return render(fleet.AgentFleetWorkbench, { user, project, route, connection: noop });
+  };
+  const listening = { harness_kind: 'codex', status: 'listening', last_heartbeat_at: when, last_auto_reply_at: null };
+  for (const rows of [undefined, [], [{ ...listening, status: 'legacy' }], [{ ...listening, harness_kind: 'unknown' }],
+    [{ ...listening, last_heartbeat_at: 'invalid' }]]) {
+    const unknown = show(rows);
+    assert.match(unknown, /唤醒状态未知/);
+    assert.doesNotMatch(unknown, /监听中|最近自动应答/);
+  }
+  assert.doesNotMatch(show([listening], false), /监听中/);
+  const active = show([listening]);
+  assert.match(active, /在线[\s\S]*Codex · 监听中/);
+  assert.ok(active.includes('dateTime="' + when + '"'));
+  assert.match(active, /暂无自动应答记录/);
+  assert.doesNotMatch(active, /最近自动应答/);
+  assert.match(show([{ ...listening, status: 'responding' }]), /正在应答[\s\S]*暂无自动应答记录/);
+  const replied = '2026-12-13T04:10:00.000Z';
+  const clients = [listening, { ...listening, harness_kind: 'dsh', status: 'model_required', last_auto_reply_at: replied }];
+  const mixed = show(clients);
+  assert.match(mixed, /DSH · 需配置模型[\s\S]*最近自动应答/);
+  assert.equal(mixed.split('dateTime="' + replied + '"').length, 2);
+  locale.setLocale('en-US', false);
+  assert.match(show(clients), /Codex · Listening[\s\S]*DSH · Model required[\s\S]*Last automatic reply/);
+  assert.match(show([]), /Wake status unknown/);
+});
+
+test('changing the default client or one account policy only patches the selected setting', async t => {
+  const { client, render } = fixture(t);
+  const requests = await mockApi(t, () => agent);
+  client.setQueryData([...network.agentFleetKey(user.code), project.code], [agent]);
+  for (const [name, value] of [['harness_kind', 'dsh'], ['same_account_inbound_policy', 'auto_readonly'], ['other_account_inbound_policy', 'inbox_only']]) {
+    let change;
+    function Settings() {
+      const workbench = fleet.AgentFleetWorkbench({ user, project, route, connection: noop });
+      const card = elements(workbench.type(workbench.props)).find(node => node.props.onPreview);
+      const panel = card.type(card.props);
+      const controls = elements(panel);
+      const policies = controls.find(node => node.type === registration.AgentRequestPolicies);
+      const inputs = [...controls, ...elements(policies.type(policies.props))];
+      change = inputs.find(node => node.props.name === 'agent_' + name).props.onChange;
+      return panel;
+    }
+    render(Settings);
+    change({ target: { value } });
+    await setImmediate();
+    const request = requests.at(-1);
+    assert.equal(request.url, '/api/agents/' + agent.agent_code);
+    assert.equal(request.method, 'PATCH');
+    assert.deepEqual(request.body, { [name]: value });
+  }
+  assert.equal(requests.length, 3);
+});
+
 test('gallery isolates the active owner, responds to revoke and does not render stale runtime after denied refresh', async t => {
   const { client, render, checkPrivate, deny } = fixture(t);
   const fleetKey = [...network.agentFleetKey(user.code), project.code];
@@ -311,13 +370,14 @@ test('local Codex setup defaults to no recording and never infers a project from
       const view = studio.AgentStudio(studioProps);
       if (!opened) {
         opened = true;
-        elements(view).find(node => node.type === 'button' && node.props.children[0] === '本地 Codex').props.onClick();
+        elements(view).find(node => node.type === 'button' && node.props.children[0] === '本机接入').props.onClick();
       }
       return view;
     }
     return render(LocalTab);
   };
   const connected = local(true);
+  assert.match(connected, /drawer=connect&amp;setup=local&amp;agent=/);
   assert.ok(connected.includes('tsp agent use echo --codex --project ' + project.code));
   assert.ok(connected.includes('tsp agent connect --harness codex --project ' + project.code));
   assert.match(connected, /get_agent_runtime/);

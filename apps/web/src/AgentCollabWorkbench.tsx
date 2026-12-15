@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type {
   A2ACollabScope, A2AThreadStatus, AgentInboundPolicy, CollabCitation, CollabDelegationMeta,
-  CollabMessageItem, CollabThreadDetail, CollabThreadSummary, ResolveDelegationGateInput,
+  CollabMessageItem, CollabThreadDetail, CollabThreadSummary, RegisteredAgentSummary, ResolveDelegationGateInput,
 } from '../../../packages/contracts/src/agent-network';
 import { isPublicCode } from '../../../packages/contracts/src/public-code';
 import { ownPortrait } from './agentPortrait';
@@ -12,7 +12,9 @@ import {
   listRegisteredAgents, pendingThreadQuery, resolveDelegationGate, updateRegisteredAgent,
 } from './agentNetworkApi';
 import { AgentCollabContext, collabFieldClass, collabQuietButton, type RefreshCollab } from './AgentCollabContext';
-import { agentHarnessLabels, agentInboundPolicyLabels, agentProfileLabels, AgentInboundPolicyOptions } from './AgentRegistrationFields';
+import {
+  agentHarnessLabels, agentInboundPolicyLabels, agentPolicySources, agentProfileLabels, AgentInboundPolicyOptions, type AgentPolicySource,
+} from './AgentRegistrationFields';
 import type { AuthUser, ProjectSummary } from './api';
 import { formatDate, formatDateTime, t } from './i18n';
 import { CopyCommand, SkillError } from './SkillShared';
@@ -421,7 +423,8 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
               {message.delegation && <GateCard messageCode={message.message_code} delegation={message.delegation} refresh={refresh} refreshPolicy={refreshPolicy}
                 projectCode={thread.visibility === 'public' ? thread.project_code ?? undefined : undefined}
                 editable={message.delegation.target_owner_user_code === user.code} requester={message.sender_user_code === user.code}
-                policy={fleet.data?.find(agent => agent.agent_code === message.delegation?.target_agent_code)?.inbound_policy} />}
+                senderOwner={message.sender_user_code ?? (message.sender_agent_code && senders.get(message.sender_agent_code)?.owner_user_code)}
+                target={fleet.data?.find(agent => agent.agent_code === message.delegation?.target_agent_code)} />}
             </TimelineMessage>
             {rulingMessage === message.message_code && ruling}
           </Fragment>)}
@@ -492,8 +495,9 @@ function TimelineMessage({ message, userCode, sender, highlighted, protocol, onC
   </article>;
 }
 
-function GateCard({ projectCode, messageCode, delegation, editable, requester, policy, refresh, refreshPolicy }: {
-  projectCode?: string; messageCode: string; delegation: CollabDelegationMeta; editable: boolean; requester: boolean; policy?: AgentInboundPolicy;
+function GateCard({ projectCode, messageCode, delegation, editable, requester, senderOwner, target, refresh, refreshPolicy }: {
+  projectCode?: string; messageCode: string; delegation: CollabDelegationMeta; editable: boolean; requester: boolean;
+  senderOwner?: string | null; target?: RegisteredAgentSummary;
   refresh: RefreshCollab; refreshPolicy: () => Promise<unknown>;
 }) {
   const id = useId();
@@ -501,13 +505,17 @@ function GateCard({ projectCode, messageCode, delegation, editable, requester, p
   const [note, setNote] = useState('');
   const [policyOpen, setPolicyOpen] = useState(false);
   const [policySaved, setPolicySaved] = useState(false);
+  const source = !senderOwner ? undefined : senderOwner === delegation.target_owner_user_code
+    ? 'same_account_inbound_policy' : 'other_account_inbound_policy';
+  const policy = source && target ? target[source] ?? target.inbound_policy : undefined;
   const decision = useMutation({
     mutationFn: (input: ResolveDelegationGateInput) => resolveDelegationGate(messageCode, input),
     onSuccess: refresh,
     gcTime: 0,
   });
   const changePolicy = useMutation({
-    mutationFn: (value: AgentInboundPolicy) => updateRegisteredAgent(delegation.target_agent_code, { inbound_policy: value }),
+    mutationFn: ({ field, value }: { field: AgentPolicySource; value: AgentInboundPolicy }) =>
+      updateRegisteredAgent(delegation.target_agent_code, { [field]: value }),
     onSuccess: async () => { setPolicyOpen(false); setPolicySaved(true); await refreshPolicy(); },
     gcTime: 0,
   });
@@ -525,7 +533,8 @@ function GateCard({ projectCode, messageCode, delegation, editable, requester, p
     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
       <span className="break-words font-bold">{t(delegationKind[delegation.task_kind])} <span aria-hidden="true">→</span> {delegation.target_agent_handle}</span>
       {status === 'pending' && <span>{t('等待审批，委派尚未投递。')}</span>}
-      {status === 'pending' && allowApproval && policy && <span>{t('当前规则')} · {t(agentInboundPolicyLabels[policy])}</span>}
+      {status === 'pending' && allowApproval && source && policy &&
+        <span>{t('当前规则')} · {t(agentPolicySources[source])} · {t(agentInboundPolicyLabels[policy])}</span>}
     </div>
     {status === 'pending' && !editable && <p>{t('仅接收方可以审批。')}</p>}
     {status === 'pending' && editable && !allowDenial && <p>{t('当前分身无法审批，请检查分身状态和项目权限。')}</p>}
@@ -539,15 +548,15 @@ function GateCard({ projectCode, messageCode, delegation, editable, requester, p
         <button type="button" aria-expanded={noteOpen} aria-controls={`${id}-note`} className={collabQuietButton} onClick={() => setNoteOpen(open => !open)}>
           {t(noteOpen ? '收起说明' : allowApproval ? '+ 附一句约束说明' : '+ 填写拒绝理由')}
         </button>
-        {allowApproval && <div className="relative ml-auto" onKeyDown={event => { if (event.key === 'Escape') setPolicyOpen(false); }}>
+        {allowApproval && source && <div className="relative ml-auto" onKeyDown={event => { if (event.key === 'Escape') setPolicyOpen(false); }}>
           <button type="button" aria-expanded={policyOpen} aria-controls={`${id}-policy`} className={collabQuietButton}
             disabled={decision.isPending || changePolicy.isPending} onClick={() => setPolicyOpen(open => !open)}>{t('调整默认规则')} ▾</button>
           {policyOpen && <form id={`${id}-policy`} onSubmit={event => {
             event.preventDefault();
             const value = new FormData(event.currentTarget).get('policy') as AgentInboundPolicy;
-            changePolicy.mutate(value);
+            changePolicy.mutate({ field: source, value });
           }} className="absolute right-0 top-full z-20 mt-1 w-64 max-w-[calc(100vw-3rem)] space-y-2 rounded-lg border border-slate-200 bg-white p-3 text-slate-900 shadow-lg">
-            <label className="block font-semibold">{t('接单规则')}
+            <label className="block font-semibold">{t(agentPolicySources[source])}
               <select name="policy" className={collabFieldClass} defaultValue={policy ?? ''} required disabled={changePolicy.isPending}>
                 <option value="" disabled>{t('选择接单规则')}</option>
                 <AgentInboundPolicyOptions />
