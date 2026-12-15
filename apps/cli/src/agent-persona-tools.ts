@@ -23,11 +23,17 @@ export function registerPersonaCommands(agent: Command, print: Print) {
   agent.command('current').description('查看当前 Agent 的人格、约定、已选技能和项目关联')
     .option('--harness <name>', '核对此客户端实际绑定的分身')
     .option('--host-home <directory>', '指定宿主配置目录的绝对路径')
+    .option('--background', '核对后台协作绑定')
+    .option('--agent-code <code>', '选择后台分身')
+    .option('--project <code>', '选择后台项目')
     .action(async options => {
-      if (options.hostHome && !options.harness) throw new DomainError('agent_options_conflict', '--host-home 需要指定 --harness。');
-      const selected = options.harness ? hostAgent(options) : selectedAgent();
+      if ((options.hostHome || options.background) && !options.harness || (options.agentCode !== undefined || options.project !== undefined) && !options.background)
+        throw new DomainError('agent_options_conflict', '请指定 --harness，按分身或项目筛选时还需要 --background。');
+      const selected = options.background ? (await import('./collab-bindings.js')).selectBackground(options)
+        : options.harness ? hostAgent(options) : selectedAgent();
       print({ ok: true, data: { ...await selected.runtime(), ...(selected.choice.instance
-        ? { harness: selected.choice.instance.harness } : { codex: Boolean(selected.choice.codex) }), record_work: selected.choice.record_work } });
+        ? { harness: selected.choice.instance.harness, ...(options.background && { background: true }) }
+        : { codex: Boolean(selected.choice.codex) }), record_work: selected.choice.record_work } });
     });
   agent.command('skill <code>').description('按需读取当前 Agent 已选修订的 SKILL.md，不执行文件内容')
     .option('--revision <number>', '核对已选修订号，续页时必填', Number)

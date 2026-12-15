@@ -136,6 +136,99 @@ test('fleet separates presence, listener state and actual automatic replies for 
   assert.match(show([]), /Wake status unknown/);
 });
 
+test('executor cards reflect project routing, distinguish a standby from a takeover and hide out-of-scope devices', async t => {
+  const { client, render } = fixture(t);
+  const locale = await vite.ssrLoadModule('/src/i18n.ts');
+  t.after(() => locale.setLocale('zh-CN', false));
+  function show(executors, patch = {}) {
+    client.setQueryData([...network.agentFleetKey(user.code), project.code], [{ ...agent, executors, ...patch }]);
+    return render(fleet.AgentFleetWorkbench, { user, project, route, connection: noop });
+  }
+  const main = { executor_code: 'E'.repeat(20), project_code: project.code, device_name: 'Liam-Laptop', role: 'fixed',
+    harness_kind: 'dsh', online: false, status: 'listening', state: 'standby', paused: false, last_heartbeat_at: when, last_auto_reply_at: null };
+  const backup = { ...main, executor_code: 'F'.repeat(20), device_name: 'Liam-Studio', role: 'backup', online: true, harness_kind: 'codex' };
+  const fixed = show([main, backup]);
+  assert.match(fixed, /固定执行器离线/);
+  assert.match(fixed, /Liam-Laptop[\s\S]*离线[\s\S]*Liam-Studio[\s\S]*待命/);
+  assert.doesNotMatch(fixed, /备用接管|当前执行器/);
+  assert.match(show([{ ...main, status: 'model_required' }]), /需配置模型/);
+  assert.match(show([{ ...main, status: 'limit_reached' }]), /已达当日上限/);
+  assert.match(show([{ ...main, status: 'unsupported' }]), /不支持唤醒/);
+  assert.doesNotMatch(show([{ ...main, status: 'unavailable' }]), /当前执行器|监听中/);
+  assert.match(show([{ ...main, paused: true, state: 'paused' }]), /已暂停[\s\S]*恢复执行器/);
+  assert.match(show([backup]), /请指定固定或首选执行器/);
+  const failover = [{ ...main, role: 'preferred' }, { ...backup, state: 'ready', last_auto_reply_at: when }];
+  assert.match(show(failover), /备用接管[\s\S]*Liam-Studio[\s\S]*最近自动应答/);
+  assert.doesNotMatch(show([main], { revoked_at: when }), /Liam-Laptop/);
+  assert.doesNotMatch(show([main], { shared_in_current_project: false }), /Liam-Laptop/);
+  assert.doesNotMatch(show([{ ...main, project_code: 'Z'.repeat(20) }, { ...backup, executor_code: '../invalid' }]), /Liam-(Laptop|Studio)/);
+  assert.doesNotMatch(show(undefined), /暂停执行器|设为固定|设为首选/);
+  assert.doesNotMatch(show([], { executor_managed: false }), /恢复客户端自动应答/);
+  assert.doesNotMatch(show([main], { executor_managed: true }), /恢复客户端自动应答/);
+  assert.doesNotMatch(show([main], { executor_managed: true, shared_in_current_project: false }), /Liam-Laptop|恢复客户端自动应答/);
+  assert.match(show([], { executor_managed: true }), /后台协作已停止[\s\S]*恢复客户端自动应答/);
+  assert.doesNotMatch(show([], { executor_managed: true }), /唤醒状态未知/);
+  assert.match(show([], { executor_managed: true, shared_in_current_project: false, shared_project_codes: [] }), /恢复客户端自动应答/);
+  locale.setLocale('en-US', false);
+  assert.match(show(failover), /Backup active[\s\S]*Liam-Studio[\s\S]*Last automatic reply/);
+  assert.match(show([], { executor_managed: true }), /Restore client auto-replies/);
+});
+
+test('executor management sends only the confirmed change to the selected agent and device', async t => {
+  const requests = await mockApi(t);
+  const device = 'E'.repeat(20);
+  await network.updateAgentExecutor(code, device, { paused: true });
+  await network.updateAgentExecutor(code, device, { paused: false });
+  await network.updateAgentExecutor(code, device, { role: 'fixed' });
+  await network.updateAgentExecutor(code, device, { role: 'preferred' });
+  await network.disconnectAgentExecutor(code, device);
+  assert.deepEqual(requests.map(r => [r.method, r.body]), [
+    ['PATCH', { paused: true }], ['PATCH', { paused: false }], ['PATCH', { role: 'fixed' }],
+    ['PATCH', { role: 'preferred' }], ['DELETE', undefined],
+  ]);
+  for (const request of requests) {
+    assert.equal(request.url, '/api/agents/' + code + '/executors/' + device);
+    assert.equal(request.init.cache, 'no-store');
+  }
+  await network.releaseAgentExecutors(code, project.code);
+  assert.equal(requests.at(-1).url, '/api/agents/' + code + '/executors/release');
+  assert.equal(requests.at(-1).method, 'POST');
+  assert.deepEqual(requests.at(-1).body, { project_code: project.code });
+});
+
+test('removing project visibility warns about losing executor bindings before writing', async t => {
+  const { client, render } = fixture(t);
+  const requests = await mockApi(t, () => agent);
+  client.setQueryData([...network.agentFleetKey(user.code), project.code],
+    [{ ...agent, executors: [{ executor_code: 'E'.repeat(20), project_code: project.code }] }]);
+  let confirm, cancel;
+  function Unshare() {
+    const [opened, setOpened] = useState(false);
+    const workbench = fleet.AgentFleetWorkbench({ user, project, route, connection: noop });
+    const card = elements(workbench.type(workbench.props)).find(node => node.props.onPreview);
+    const panel = card.type(card.props);
+    if (!opened) {
+      setOpened(true);
+      elements(panel).find(node => node.props['aria-label'] === '共享给当前项目').props.onChange({ target: { checked: false } });
+    }
+    const dialog = elements(panel).find(node => node.props.title === '取消项目共享？');
+    if (dialog) {
+      cancel = dialog.props.onClose;
+      confirm = elements(dialog.props.footer).find(node => node.props.children === '确认取消共享').props.onClick;
+    }
+    return panel;
+  }
+  assert.match(render(Unshare), /断开此分身在当前项目的所有后台执行器/);
+  cancel();
+  await setImmediate();
+  assert.equal(requests.length, 0);
+  render(Unshare);
+  confirm();
+  await setImmediate();
+  assert.deepEqual(requests.map(({ url, body }) => [url, body]),
+    [['/api/projects/' + project.code + '/agents/' + code + '/binding', { enabled: false }]]);
+});
+
 test('changing the default client or one account policy only patches the selected setting', async t => {
   const { client, render } = fixture(t);
   const requests = await mockApi(t, () => agent);

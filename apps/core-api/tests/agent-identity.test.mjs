@@ -220,6 +220,8 @@ test('the fleet resolves project visibility and write access once, retaining eac
     if (handle === 'observer') continue;
     const url = '/projects/' + f.project.code + '/agents/' + agent.agent_code + '/binding';
     assert.equal((await f.call('PUT', url, 'alice-token', { enabled: true })).statusCode, 200);
+    if (handle === 'reviewer') assert.equal((await f.call('POST', '/agents/' + agent.agent_code + '/executors', 'alice-token',
+      { project_code: f.project.code, instance_id: 'b'.repeat(64), harness_kind: 'codex' })).statusCode, 200);
   }
   let reads = 0;
   const count = () => { reads++; };
@@ -228,7 +230,8 @@ test('the fleet resolves project visibility and write access once, retaining eac
     const fleet = await listOwnedAgents(f.db, f.user.code, f.project.code);
     assert.deepEqual(fleet.map(item => item.shared_project_codes), [[f.project.code], [], [f.project.code]]);
     assert.deepEqual(fleet.map(item => item.shared_in_current_project), [true, false, true]);
-    assert.ok(reads <= 4, 'expected fleet + scope + bindings + unread, got ' + reads);
+    assert.deepEqual(fleet.map(item => item.executors.length), [0, 0, 1]);
+    assert.ok(reads <= 4, 'expected fleet + scope + executors + totals, got ' + reads);
   } finally {
     f.db.$client.off('acquire', count);
   }

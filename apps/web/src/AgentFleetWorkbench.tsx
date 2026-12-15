@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import type { AgentHarnessKind, AgentWakeStatus, RegisteredAgentSummary, UpdateRegisteredAgentInput } from '../../../packages/contracts/src/agent-network';
+import type { AgentHarnessKind, RegisteredAgentSummary, UpdateRegisteredAgentInput } from '../../../packages/contracts/src/agent-network';
+import { AgentExecutors, wakeLabels } from './AgentExecutors';
 import {
   agentCollabKey, agentFleetKey, createRegisteredAgent, getAgentProtocolCard, listRegisteredAgents,
   setAgentProjectBinding, updateRegisteredAgent,
@@ -180,16 +181,11 @@ function AgentFleet({ user, project, projects, discovery, retryProjects, route, 
   </main>;
 }
 
-const wakeLabels: Record<AgentWakeStatus, string> = {
-  disabled: '未启用唤醒', starting: '正在启动监听', listening: '监听中', responding: '正在应答',
-  manual: '手动应答', unsupported: '不支持唤醒', unavailable: '监听不可用', model_required: '需配置模型', stopped: '监听已停止',
-};
-
 function WakeStatus({ agent }: { agent: RegisteredAgentSummary }) {
   if (agent.revoked_at) return null;
   const clients = agent.online && Array.isArray(agent.wake_clients) ? agent.wake_clients.filter(client =>
     client && Object.hasOwn(agentHarnessLabels, client.harness_kind) && Number.isFinite(Date.parse(client.last_heartbeat_at))) : [];
-  if (!clients.length) return <p className="basis-full text-slate-500">{t('唤醒状态未知')}</p>;
+  if (!clients.length) return agent.executor_managed || agent.executors?.length ? null : <p className="basis-full text-slate-500">{t('唤醒状态未知')}</p>;
   return <ul className="basis-full space-y-1 border-t border-slate-200 pt-1">
     {clients.map(({ harness_kind, status, last_heartbeat_at, last_auto_reply_at }, index) => {
       const label = Object.hasOwn(wakeLabels, status) ? wakeLabels[status] : '唤醒状态未知';
@@ -235,6 +231,12 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
   });
   const shared = binding.isPending ? binding.variables : agent.shared_in_current_project;
   const inProject = project?.status === 'active' && sharedWith(agent, project);
+  const [unshareProject, setUnshareProject] = useState<string>();
+  function changeSharing(enabled: boolean) {
+    if (!enabled && inProject && Array.isArray(agent.executors) && agent.executors.some(item => item?.project_code === project.code)) {
+      setUnshareProject(project.code);
+    } else binding.mutate(enabled);
+  }
   const localSession = agent.active_session_count > 0 && !agent.bound_grant_count;
   const connect = agentFleetWorkspacePath(inProject ? route : {}, {
     drawer: 'connect', agentCode: agent.agent_code, setup: localSession ? 'local' : undefined,
@@ -288,6 +290,10 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
       </div>
       <WakeStatus agent={agent} />
     </div>
+    {project && !agent.revoked_at && !binding.isPending && Array.isArray(agent.executors)
+      && (inProject || (agent.executor_managed && agent.executors.length === 0)) &&
+      <AgentExecutors key={project.code} agentCode={agent.agent_code} handle={agent.handle}
+        projectCode={project.code} projectName={project.name} managed={agent.executor_managed} executors={agent.executors} refresh={refresh} />}
     {agent.skills.length > 0 && <ul className="flex flex-wrap gap-1.5">
       {agent.skills.map((skill, index) => <li key={`${skill}:${index}`} className="rounded-md border border-cyan-100 bg-cyan-50 px-2 py-0.5 text-xs text-cyan-900"># {skill}</li>)}
     </ul>}
@@ -296,13 +302,24 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
       <div className="flex flex-wrap items-center justify-between gap-2">
         {project ? <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-700">
           <input type="checkbox" className="size-4 accent-cyan-700" aria-label={t('共享给当前项目')} checked={shared}
-            disabled={binding.isPending || project.status === 'archived' || !!agent.revoked_at} onChange={event => binding.mutate(event.target.checked)} />
+            disabled={binding.isPending || project.status === 'archived' || !!agent.revoked_at} onChange={event => changeSharing(event.target.checked)} />
           {t(shared ? '当前项目可见' : '共享给当前项目')}
         </label> : <p className="text-xs text-slate-600">{t('先在上方选择项目，再共享此分身。')}</p>}
         <button type="button" className="ui-button ui-button-secondary" disabled={!!agent.revoked_at} onClick={onPreview}>{t('查看 A2A AgentCard')}</button>
       </div>
     </div>
     <SkillError error={settings.error ?? binding.error} />
+    {inProject && !agent.revoked_at && unshareProject === project.code && <WorkspaceDialog id={'unshare-' + agent.agent_code}
+      title={t('取消项目共享？')} description={agent.handle + ' · ' + project.name} onClose={() => setUnshareProject(undefined)}
+      footer={<div className="flex flex-wrap justify-end gap-2">
+        <button type="button" className="ui-button ui-button-secondary" onClick={() => setUnshareProject(undefined)}>{t('取消')}</button>
+        <button type="button" className="ui-button ui-button-primary" onClick={() => {
+          setUnshareProject(undefined);
+          binding.mutate(false);
+        }}>{t('确认取消共享')}</button>
+      </div>}>
+      <p className="text-sm leading-6 text-slate-700">{t('这会断开此分身在当前项目的所有后台执行器。再次共享后，需要在对应设备上重新接入。')}</p>
+    </WorkspaceDialog>}
     {!agent.revoked_at && <div className="mt-auto flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-slate-100 pt-3 empty:hidden">
       {project?.status === 'active' && !agent.shared_in_current_project && !binding.isPending &&
         <p className="ui-help">{t('共享后，项目成员可找到此分身。分身可在你的授权范围内读取项目、收发协作消息。')}</p>}

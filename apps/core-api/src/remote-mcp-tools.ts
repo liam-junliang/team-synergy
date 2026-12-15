@@ -204,7 +204,8 @@ export function collaborationCapabilities(db: Db, grant: RemoteMcpGrant) {
     capability('tasks', 'send_agent_message', send.description, send.schema, args => sendAgentMessage(db, grant, args), { idempotentHint: false }),
     capability('tasks', 'poll_agent_inbox', poll.description, poll.schema, args => pollAgentInbox(db, grant, args), { idempotentHint: false }),
     capability('tasks', 'reply_agent_task', reply.description, reply.schema, args => replyAgentTask(db, grant, args), { idempotentHint: false }),
-  ].filter(tool => !grant.managedScope?.read_only || tool.name === 'list_project_agents');
+  ].filter(tool => grant.backgroundExecutor ? ['poll_agent_inbox', 'reply_agent_task'].includes(tool.name) :
+    !grant.managedScope?.read_only || tool.name === 'list_project_agents');
 }
 
 export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcpRequest, webOrigin: string,
@@ -377,7 +378,7 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
             privateChat: canAccessPrivateChat(grant),
             automaticOnly: !grant.managedScope?.read_only,
             includePrivate: grant.credentialKind === 'derived' && canAccessPrivateChat(grant),
-            ...(target ? { directory: { name: 'list_project_agents', arguments: { projectCode: target } } } : {}),
+            ...(target && !grant.backgroundExecutor ? { directory: { name: 'list_project_agents', arguments: { projectCode: target } } } : {}),
           },
           ...(!grant.managedScope?.read_only && {
             unreadInboxCount: await unreadAgentInboxCount(db, grant),
@@ -399,6 +400,8 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
           ? '先核对账号与 agentCode。私聊只限本账号的另一个分身，无需指定项目。参与项目协作时，先用 list_projects 选择已共享的项目，再带 projectCode 调用 get_connection_context 核对身份。'
           : '在本连接调用 list_projects，按团队和项目名确认目标。将 projectCode 传给 get_connection_context 查看第一项只读操作，或用 search_tools 查找工具。项目不明确时先确认。') };
       const { project, role } = await projectAccess(target, principal);
+      if (grant.backgroundExecutor) return { ...identity, projectCode: project.code, projectName: project.name,
+        projectSelection: 'connector', role, nextStep: '后台执行器仅可自动领取已授权的只读咨询和提交匹配的答复。' };
       const canReadBrief = executeWorkspace && workspace.some(({ action }) =>
         action.name === 'get_project_delivery_brief' && agentWorkspaceRoleAllows(action, role));
       return { ...identity, projectCode: project.code, projectName: project.name, projectSelection: accountScoped ? 'explicit' : 'connector',
@@ -681,7 +684,9 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
     '空参数看模块简介。按 module、中英文 query 和 access 查找工具，传 projectCode 按当前角色筛选。用返回的 nextOffset 翻页，查单个输入定义可传完整工具名和 includeSchema=true。',
     SearchRemoteMcpToolsInput, async (input): Promise<ReturnType<typeof searchRemoteMcpTools>> =>
       searchRemoteMcpTools(await visibleTools(input.projectCode), input));
-  const tools = [search, ...read, ...write, ...experienceWrites, ...workspace.map(({ tool }) => tool)];
+  const tools = grant.backgroundExecutor ? read.filter(tool =>
+    ['get_connection_context', 'poll_agent_inbox', 'reply_agent_task'].includes(tool.name)) :
+    [search, ...read, ...write, ...experienceWrites, ...workspace.map(({ tool }) => tool)];
   async function visibleTools(projectCode?: string) {
     const target = projectCode ?? grant.projectCode;
     if (!target) return tools;

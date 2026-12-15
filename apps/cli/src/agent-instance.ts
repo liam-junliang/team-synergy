@@ -10,9 +10,9 @@ import { readInteractiveAuthConfig } from './auth-store.js';
 import type { AgentToolOptions } from './agent-capabilities.js';
 import { writeHarnessConfig } from './memory-harness-install.js';
 
-export type HostSelection = { harness: string; hostHome?: string };
+export type HostSelection = { harness: string; hostHome?: string; background?: boolean; agentCode?: string; project?: string };
 
-export function hostLocation({ harness: requested, hostHome }: HostSelection) {
+export function hostLocation({ harness: requested, hostHome, background }: HostSelection) {
   const harness = requested === 'claude-code' ? 'claudecode' : requested;
   if (harness !== 'codex' && harness !== 'dsh' && harness !== 'opencode' && harness !== 'claudecode') {
     throw new DomainError('agent_harness_unsupported', '请选择 codex、dsh、opencode 或 claudecode');
@@ -20,10 +20,10 @@ export function hostLocation({ harness: requested, hostHome }: HostSelection) {
   if (hostHome !== undefined && (!path.isAbsolute(hostHome) || /\p{Cc}/u.test(hostHome))) {
     throw new DomainError('agent_config_invalid', '宿主配置目录必须是有效绝对路径');
   }
-  if (harness === 'claudecode' && hostHome) throw new DomainError('agent_config_invalid', 'Claude Code 本地项目连接由宿主 CLI 管理');
+  if (harness === 'claudecode' && hostHome && !background) throw new DomainError('agent_config_invalid', 'Claude Code 本地项目连接由宿主 CLI 管理');
   const location = path.resolve(hostHome ?? (harness === 'codex' ? process.env.CODEX_HOME ?? path.join(homedir(), '.codex')
     : harness === 'dsh' ? process.env.DSH_HOME ?? path.join(homedir(), '.dsh')
-    : harness === 'claudecode' ? process.cwd()
+    : harness === 'claudecode' ? background ? process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), '.claude') : process.cwd()
     : path.join(process.env.XDG_CONFIG_HOME ?? path.join(homedir(), '.config'), 'opencode')));
   const home = existsSync(location) ? realpathSync.native(location) : location;
   const id = instanceKey(harness, home);

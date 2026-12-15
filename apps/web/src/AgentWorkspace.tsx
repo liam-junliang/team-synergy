@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AgentHandleSchema } from '../../../packages/contracts/src/agent-network';
+import { AgentHandleSchema, type AgentExecutorRole } from '../../../packages/contracts/src/agent-network';
 import { useId, useRef, useState } from 'react';
 import { ProjectSwitcher } from './ProjectSwitcher';
 import { fetchEnvelope, getTask, listProjects, listTeams, type AuthUser, type ProjectSummary } from './api';
@@ -108,31 +108,76 @@ export function AgentConnectionWorkspace({ user, project, projects, discovery, r
   </>;
 }
 
-function QuickAgentConnection({ agent, projectCode, handle, addresses }: {
+const backgroundRequirements = {
+  codex: '请先登录 Codex CLI。',
+  claudecode: '请先登录 Claude Code CLI。',
+  dsh: '请使用 npm 安装的 DSH，选好默认模型并完成授权。无需打开网页。',
+  opencode: '目前仅支持在 opencode.json 中显式配置的免密本机回环 OpenAI 兼容模型。',
+};
+
+function QuickAgentConnection({ agent, projectCode, handle, addresses, background, onBackgroundChange }: {
   agent: NonNullable<ConnectionTarget['agent']>; projectCode: string; handle: string; addresses: string;
+  background: boolean; onBackgroundChange: (enabled: boolean) => void;
 }) {
   const [harness, setHarness] = useState(() => localHarnesses.find(item => item.value === agent.harness_kind)?.value ?? 'codex');
   const [wake, setWake] = useState(false);
   const [privateChat, setPrivateChat] = useState(false);
-  const canWake = harness === 'codex' || harness === 'dsh';
+  const [role, setRole] = useState<AgentExecutorRole | 'default'>('default');
+  const canWake = !background && (harness === 'codex' || harness === 'dsh');
+  const primary = background && agent.executors?.find(item => item?.project_code === projectCode && (item.role === 'fixed' || item.role === 'preferred'));
+  const hostFlags = '--harness ' + harness + (background ? ` --background --project ${projectCode} --agent-code ${agent.agent_code}` : '');
+  function resetOptions() {
+    setRole('default');
+    setWake(false);
+    setPrivateChat(false);
+  }
   const command = `tsp agent connect --harness ${harness} --project ${projectCode} --agent "${handle}" ${addresses} --agent-code ${agent.agent_code}`
-    + (canWake && wake ? ' --wake' : '') + (privateChat ? ' --private-chat' : '');
+    + (background ? ' --background' + (role === 'default' ? '' : ' --role ' + role) : canWake && wake ? ' --wake' : '')
+    + (privateChat ? ' --private-chat' : '');
   return <section className="ui-surface space-y-3 p-4 sm:p-5">
+    {Array.isArray(agent.executors) ? <div role="group" className="studio-mode w-fit max-w-full" aria-label={t('本机接入方式')}>
+      <button type="button" name="local_mcp" aria-pressed={!background} onClick={() => {
+        if (background) { resetOptions(); onBackgroundChange(false); }
+      }}>{t('本地 MCP')}</button>
+      <button type="button" name="background" aria-pressed={background} onClick={() => {
+        if (!background) { resetOptions(); onBackgroundChange(true); }
+      }}>{t('后台协作')}</button>
+    </div> : <p className="ui-help">{t('当前平台暂未提供后台协作。可继续使用本地 MCP。')}</p>}
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="ui-section-title">{t('一键接入分身')}</h2>
       <label className="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-2 text-sm font-medium text-slate-700 sm:w-auto sm:grid-cols-[auto_9rem]">
         {t('Agent 客户端')}
-        <select className="form-control min-w-0" value={harness} onChange={event => {
+        <select name="local_harness" className="form-control min-w-0" value={harness} onChange={event => {
           setHarness(event.target.value as typeof harness);
-          setWake(false);
-          setPrivateChat(false);
+          resetOptions();
         }}>
-          {localHarnesses.map(item => <option key={item.value} value={item.value}>{item.value === 'dsh' ? 'DSH Web' : item.label}</option>)}
+          {localHarnesses.map(item => <option key={item.value} value={item.value}>{!background && item.value === 'dsh' ? 'DSH Web' : item.label}</option>)}
         </select>
       </label>
     </div>
-    <p className="text-sm leading-6 text-slate-700">{t('在项目目录运行。CLI 和本地 MCP 共用设备登录，首次使用会引导你授权。')}</p>
+    <p className="text-sm leading-6 text-slate-700 [overflow-wrap:anywhere]">{background
+      ? <>{t(backgroundRequirements[harness])} {t('在任意目录运行即可启动后台服务，无需 MCP。')}</>
+      : t('在项目目录运行。CLI 和本地 MCP 共用设备登录，首次使用会引导你授权。')}</p>
     <div className="space-y-2 text-sm text-slate-700">
+      {background && <div className="space-y-1 rounded-lg bg-slate-50 p-3">
+        <label className="flex flex-wrap items-center justify-between gap-2 font-medium">
+          {t('执行器角色')}
+          <select name="executor_role" className="form-control min-w-0 max-w-full flex-1 basis-44" value={role}
+            onChange={event => setRole(event.target.value as typeof role)}>
+            <option value="default">{t('默认（首次固定）')}</option>
+            <option value="fixed">{t('固定执行器')}</option>
+            <option value="preferred">{t('首选执行器')}</option>
+            <option value="backup" disabled={!primary}>{t(primary ? '备用执行器' : '备用执行器（需先接入主机）')}</option>
+          </select>
+        </label>
+        <p className="ui-help">{t(role === 'default' ? '首次接入固定到此设备，重新接入保留原角色。'
+          : role === 'fixed' ? '仅在此设备处理。离线时等待，不自动切换。'
+          : role === 'preferred' ? '优先使用此设备。不可用时允许已启用的备用执行器接管。'
+            : '仅在首选执行器不可用时接管。固定模式下待命。')}</p>
+        {primary && role !== 'backup' && <p className="ui-help text-amber-900 [overflow-wrap:anywhere]">
+          {t('已有主执行器「{device}」。新增设备请先选备用，再到「连接与共享」确认切换。', { device: primary.device_name })}
+        </p>}
+      </div>}
       {canWake && <label className="flex items-start gap-2">
         <input type="checkbox" name="wake" className="mt-0.5 size-4 shrink-0 accent-cyan-700" checked={wake} onChange={event => setWake(event.target.checked)} />
         {t('启用自动唤醒（{host}）', { host: harness === 'dsh' ? 'DSH Web' : 'Codex' })}
@@ -140,19 +185,46 @@ function QuickAgentConnection({ agent, projectCode, handle, addresses }: {
       {wake && canWake && <p className="ui-help pl-6">{t(harness === 'dsh'
         ? '请在 DSH Web 中选择默认模型并保持运行。'
         : '请先登录 Codex CLI，并保持本地 MCP 进程运行。')}</p>}
+      {wake && canWake && agent.executor_managed && <p className="ui-help pl-6 text-amber-900">
+        {t('本项目的自动应答由后台管理。要让客户端接管，请在「连接与共享」断开所有后台执行器并恢复客户端自动应答。')}
+      </p>}
       <label className="flex items-start gap-2">
         <input type="checkbox" name="private_chat" className="mt-0.5 size-4 shrink-0 accent-cyan-700" checked={privateChat} onChange={event => setPrivateChat(event.target.checked)} />
         {t('同时允许与本账号的其他分身私聊（不限当前项目）')}
       </label>
     </div>
     <CopyCommand command={command} copyLabel={t('复制接入命令')} />
-    <p className="ui-help">{t('接入后请启动或重启客户端。在线仅表示最近收到心跳。启用唤醒后，只会自动回复收件规则允许的只读咨询。')}</p>
+    <p className="ui-help">{t(background
+      ? '只自动应答收件规则允许的只读咨询。每个绑定每天默认最多尝试调用模型 50 次，可能产生费用。'
+      : '接入后请启动或重启客户端。在线仅表示最近收到心跳。启用唤醒后，只会自动回复收件规则允许的只读咨询。')}</p>
     <details className="space-y-2">
-      <summary className="cursor-pointer text-sm font-semibold text-cyan-800">{t('检查或断开本机连接')}</summary>
-      <p className="ui-help">{t('检查当前分身、心跳和监听状态。遇到已有配置冲突时，先核对配置再决定是否切换。')}</p>
-      <CopyCommand command={'tsp agent doctor --harness ' + harness} />
-      <p className="ui-help">{t('要断开所选客户端的本机接入，请单独运行下方命令。')}</p>
-      <CopyCommand command={'tsp agent disconnect --harness ' + harness} />
+      <summary className="cursor-pointer text-sm font-semibold text-cyan-800">{t(background ? '检查或断开后台执行器' : '检查或断开本机连接')}</summary>
+      <p className="ui-help">{t(background ? '用此命令检查本项目的分身绑定。接入时可加 --daily-limit 指定每天的模型调用上限（1 至 1000）。'
+        : '检查当前分身、心跳和监听状态。遇到已有配置冲突时，先核对配置再决定是否切换。')}</p>
+      <CopyCommand command={'tsp agent doctor ' + hostFlags} />
+      <p className="ui-help">{t(background ? '请在对应设备上核对客户端后，单独运行此命令。' : '要断开所选客户端的本机接入，请单独运行下方命令。')}</p>
+      <CopyCommand command={'tsp agent disconnect ' + hostFlags} />
+    </details>
+  </section>;
+}
+
+function BackgroundServiceGuide() {
+  return <section className="ui-surface space-y-3 p-4 sm:p-5">
+    <h2 className="ui-section-title">{t('检查后台服务')}</h2>
+    <p className="text-sm leading-6 text-slate-700">{t('在执行设备上核对服务、客户端和模型。设备在线只代表收到心跳，能否自动应答取决于执行器的实际能力。')}</p>
+    <CopyCommand command="tsp service status" />
+    <CopyCommand command="tsp service doctor" />
+    <p className="ui-help">{t('在「我的 Agent → 连接与共享」查看当前项目的执行器、最近心跳和应答记录。')}</p>
+    <details className="space-y-2">
+      <summary className="cursor-pointer text-sm font-semibold text-cyan-800">{t('管理本机服务')}</summary>
+      <p className="ui-help">{t('以下操作会影响本机服务管理的所有分身。确认后在本机终端单独执行所需命令。')}</p>
+      <CopyCommand command="tsp service start" />
+      <CopyCommand command="tsp service restart" />
+      <CopyCommand command="tsp service stop" />
+      <p className="ui-help pt-2">{t('登录自启默认关闭。启用后，服务会在你登录系统时启动。可单独查看状态、启用或关闭。')}</p>
+      <CopyCommand command="tsp service autostart status" />
+      <CopyCommand command="tsp service autostart enable" />
+      <CopyCommand command="tsp service autostart disable" />
     </details>
   </section>;
 }
@@ -183,6 +255,7 @@ function LocalCollaborationSetup({ agent, project, ...target }: ConnectionTarget
 }
 
 export function CliConnectionGuide({ user, project, taskCode, returnPath, teamCode, captureSetup, onRemoteSetup, ...verification }: ConnectionTarget & { user: AuthUser; teamCode?: string; captureSetup?: boolean; onRemoteSetup?: () => void }) {
+  const [backgroundTarget, setBackgroundTarget] = useState<string>();
   const settings = useQuery({ queryKey: PLATFORM_CLIENT_CONFIG_QUERY_KEY, queryFn: getPlatformClientConfig, retry: false });
   if (settings.isPending) return <p role="status" className="p-6 text-sm text-slate-500">{t('正在读取平台接入配置…')}</p>;
   if (settings.isError) return <div className="space-y-3"><SkillError error={settings.error} /><button type="button" className="ui-button ui-button-secondary" onClick={() => void settings.refetch()}>{t('重新读取接入配置')}</button></div>;
@@ -193,6 +266,9 @@ export function CliConnectionGuide({ user, project, taskCode, returnPath, teamCo
     teamCode={projectCode ? teamCode : undefined} agentReturnPath={projectCode ? returnPath : undefined} expanded={captureSetup} />;
   const agent = verification.agent;
   const handle = AgentHandleSchema.safeParse(agent?.handle);
+  const quick = projectCode && agent && !agent.revoked_at && safeCode(agent.agent_code) && agent.shared_project_codes?.includes(projectCode) && handle.success;
+  const quickKey = [user.code, projectCode, agent?.agent_code, agent?.harness_kind, Array.isArray(agent?.executors)].join(':');
+  const background = !!quick && Array.isArray(agent?.executors) && quickKey === backgroundTarget;
   const setup = <>
       <CliInstaller apiUrl={apiUrl} onRemoteSetup={!captureSetup && remoteMcpEndpoint(settings.data, currentOrigin) ? onRemoteSetup : undefined} />
       <section className="ui-surface p-4 sm:p-5">
@@ -211,8 +287,8 @@ export function CliConnectionGuide({ user, project, taskCode, returnPath, teamCo
   return <div className="grid items-start gap-4 lg:grid-cols-2">
     {captureSetup && <div className="min-w-0 lg:col-span-2">{capturePanel}</div>}
     <div className="min-w-0 space-y-4">
-      {projectCode && agent && !agent.revoked_at && safeCode(agent.agent_code) && agent.shared_project_codes?.includes(projectCode) && handle.success ? <>
-        <QuickAgentConnection key={[user.code, projectCode, agent.agent_code, agent.harness_kind].join(':')}
+      {quick ? <>
+        <QuickAgentConnection key={quickKey} background={background} onBackgroundChange={value => setBackgroundTarget(value ? quickKey : undefined)}
           agent={agent} projectCode={projectCode} handle={handle.data} addresses={cliConnectionArguments(settings.data, currentOrigin)} />
         <details className="space-y-3">
           <summary className="cursor-pointer text-sm font-semibold text-cyan-800">{t('安装 tsp 或单独授权设备')}</summary>
@@ -221,7 +297,7 @@ export function CliConnectionGuide({ user, project, taskCode, returnPath, teamCo
       </> : <><JumpToConnectionCheck />{setup}</>}
     </div>
     <div className="min-w-0 space-y-4">
-      {verification.agent ? <LocalCollaborationSetup {...verification} agent={verification.agent} project={project} returnPath={returnPath} /> : <>
+      {background ? <BackgroundServiceGuide /> : verification.agent ? <LocalCollaborationSetup {...verification} agent={verification.agent} project={project} returnPath={returnPath} /> : <>
       <ConnectionCheck {...verification} mode="local" account={user.account} project={project} taskCode={taskCode} returnPath={returnPath}>
         <details className="text-sm">
           <summary className="cursor-pointer font-semibold text-cyan-800">{t('直接在终端验证')}</summary>

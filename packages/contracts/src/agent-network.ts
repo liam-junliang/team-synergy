@@ -16,12 +16,48 @@ export type AgentHarnessKind = (typeof AGENT_HARNESS_KINDS)[number];
 export const AgentHarnessKindSchema = z.enum(AGENT_HARNESS_KINDS);
 
 export const AgentWakeStatusSchema = z.enum(['disabled', 'starting', 'listening', 'responding', 'manual',
-  'unsupported', 'unavailable', 'model_required', 'stopped']);
+  'unsupported', 'unavailable', 'model_required', 'limit_reached', 'stopped']);
 export type AgentWakeStatus = z.infer<typeof AgentWakeStatusSchema>;
 export interface AgentWakeClient {
   harness_kind: AgentHarnessKind;
   status: AgentWakeStatus;
   last_heartbeat_at: string;
+  last_auto_reply_at: string | null;
+}
+
+export const AgentExecutorRoleSchema = z.enum(['fixed', 'preferred', 'backup']);
+export type AgentExecutorRole = z.infer<typeof AgentExecutorRoleSchema>;
+export type AgentExecutorState = 'ready' | 'standby' | 'paused';
+export const AgentExecutorHarnessSchema = z.enum(['codex', 'claudecode', 'opencode', 'dsh']);
+const backgroundInstance = z.string().regex(/^[a-f0-9]{64}$/);
+export const DisconnectAgentExecutorInputSchema = z.strictObject({
+  project_code: PublicCodeSchema,
+  instance_id: backgroundInstance,
+  harness_kind: AgentExecutorHarnessSchema,
+});
+export const BindAgentExecutorInputSchema = DisconnectAgentExecutorInputSchema.extend({
+  role: AgentExecutorRoleSchema.optional(),
+  replace: z.boolean().optional(),
+});
+export const UpdateAgentExecutorInputSchema = z.strictObject({
+  role: AgentExecutorRoleSchema.optional(),
+  paused: z.boolean().optional(),
+}).refine(input => input.role !== undefined || input.paused !== undefined);
+export type BindAgentExecutorInput = z.infer<typeof BindAgentExecutorInputSchema>;
+export type UpdateAgentExecutorInput = z.infer<typeof UpdateAgentExecutorInputSchema>;
+
+/** Owner-only. Installation identity and derived session identifiers stay on the server. */
+export interface AgentExecutorSummary {
+  executor_code: string;
+  project_code: string;
+  harness_kind: AgentHarnessKind;
+  role: AgentExecutorRole;
+  paused: boolean;
+  device_name: string;
+  online: boolean;
+  state: AgentExecutorState;
+  status: AgentWakeStatus | null;
+  last_heartbeat_at: string | null;
   last_auto_reply_at: string | null;
 }
 
@@ -172,6 +208,8 @@ export interface RegisteredAgentSummary {
   bound_grant_count: number;
   active_session_count: number;
   wake_clients?: AgentWakeClient[];
+  executors?: AgentExecutorSummary[];
+  executor_managed?: boolean;
   auth_summary: string;
   shared_project_codes: string[];
   shared_in_current_project: boolean;
@@ -352,8 +390,11 @@ export type AgentSessionScope = z.infer<typeof AgentSessionScopeSchema>;
 export const DeriveAgentSessionInputSchema = z.strictObject({
   handle: AgentHandleSchema,
   scope: AgentSessionScopeSchema.optional(),
+  background_instance: backgroundInstance.optional(),
   display_name: z.string().trim().min(1).max(80).optional(),
   harness_kind: AgentHarnessKindSchema.optional(),
   default_profile: AgentProfileSchema.default('general'),
-});
+}).refine(input => !input.background_instance ||
+  (input.scope && !input.scope.read_only && AgentExecutorHarnessSchema.safeParse(input.harness_kind).success),
+{ path: ['background_instance'] });
 export type DeriveAgentSessionInput = z.infer<typeof DeriveAgentSessionInputSchema>;

@@ -73,10 +73,32 @@ export function registerAgentToolCommands(program: Command, print: Print) {
   program.description(program.description() + '\n\n' + firstReadHelp);
   const agent = program.command('agent').description('选择工作区 Agent、接入宿主、记录和恢复工作');
   registerPersonaCommands(agent, print);
+  const service = program.command('service').description('管理此登录目录的 tspd 后台协作服务');
+  service.command('autostart <action>').description('登录系统时启动后台协作，默认关闭。使用 enable、disable 或 status')
+    .action(async action => {
+      const { serviceLogin } = await import('./collab-service.js');
+      print({ ok: true, data: await serviceLogin(action) });
+    });
+  agent.command('release').description('断开该项目全部执行器后，明确允许原客户端恢复自动应答')
+    .requiredOption('--agent-code <code>', '分身编码').requiredOption('--project <code>', '项目编码')
+    .action(async options => {
+      const { releaseBackground } = await import('./collab-bindings.js');
+      print({ ok: true, data: await releaseBackground(options.agentCode, options.project) });
+    });
+  for (const action of ['start', 'stop', 'restart', 'status', 'doctor'] as const) {
+    service.command(action).description({ start: '启动或复用服务', stop: '停止服务，保留绑定', restart: '重新启动服务',
+      status: '查看后台执行器状态', doctor: '检查设备绑定和执行器，不领取消息' }[action]).action(async () => {
+      const { controlService } = await import('./collab-service.js');
+      print({ ok: true, data: await controlService(action) });
+    });
+  }
   for (const command of ['doctor', 'disconnect']) {
     agent.command(command).description(command === 'doctor' ? '核对分身、宿主配置、心跳和应答状态' : '断开指定客户端，保留设备登录和其他连接')
       .requiredOption('--harness <name>', 'codex / dsh / opencode / claudecode')
       .option('--host-home <directory>', '指定宿主配置目录的绝对路径')
+      .option('--background', '仅管理后台协作，保留原生 MCP 配置')
+      .option('--agent-code <code>', '选择后台分身')
+      .option('--project <code>', '选择后台项目')
       .action(async opts => {
         const { manageInstance } = await import('./agent-connect.js');
         print({ ok: true, data: await manageInstance(opts, command === 'disconnect') });
@@ -89,12 +111,15 @@ export function registerAgentToolCommands(program: Command, print: Print) {
     .option('--web <url>', '浏览器授权页面的站点地址')
     .option('--no-browser', '首次接入时仅打印设备授权地址，不自动打开浏览器')
     .option('--wake', '开启 Codex 或 DSH Web 只读咨询自动应答')
+    .option('--background', '由 tspd 后台应答，默认固定执行器，不安装原生 MCP 或插件')
+    .option('--role <role>', '后台执行器角色 fixed / preferred / backup')
+    .option('--daily-limit <count>', '后台每天每个绑定的模型尝试次数，默认 50', Number)
     .option('--private-chat', '允许该客户端协作工具处理本人分身私聊')
     .option('--switch', '确认切换该客户端的分身或接入选项')
     .requiredOption('--project <code>', '固定项目编号').option('--capture', '显式注册已验证的原生会话采集')
     .option('--read-only', '仅开放查询工具，与 --capture 互斥')
     .option('--require-memory-turn', '为该连接安装严格记忆轮次协议')
-    .option('--host-home <directory>', '已配置的 Codex/DSH/OpenCode 宿主目录')
+    .option('--host-home <directory>', '宿主配置目录绝对路径，Claude Code 仅限后台协作')
     .option('--runtime <file>', '宿主可执行文件绝对路径')
     .action(async opts => {
       const { connectAgent } = await import('./agent-connect.js');

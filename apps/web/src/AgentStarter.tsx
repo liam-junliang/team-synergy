@@ -218,7 +218,7 @@ export interface ConnectionTarget {
   noProjects?: boolean;
   project?: ProjectSummary;
   agent?: Pick<RegisteredAgentSummary, 'agent_code' | 'display_name' | 'handle'> &
-    Partial<Pick<RegisteredAgentSummary, 'shared_project_codes' | 'revoked_at' | 'harness_kind'>>;
+    Partial<Pick<RegisteredAgentSummary, 'shared_project_codes' | 'revoked_at' | 'harness_kind' | 'executors' | 'executor_managed'>>;
   taskCode?: string;
   returnPath?: string;
   account?: string;

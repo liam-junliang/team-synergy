@@ -78,6 +78,43 @@ tsp tools call get_connection_context --harness dsh
 | CLI 更新后宿主仍指向旧版本 | Codex 和 DSH Web 可识别安装器记录的上一版标准连接。用新版 CLI 运行完整接入命令并加 `--switch`，核对成功后重启对应宿主。安装器记录以外的旧路径会保留，需另行核对 |
 | 仅断开 Mia | 运行 `tsp agent disconnect --harness dsh` 后重启 DSH。Luke 和设备登录保留。若提示 `cleanupRequired`，检查宿主中改动过的条目。平台心跳最长约 90 秒过期 |
 
+## 用 tspd 在后台接收咨询
+
+需要新版平台与配套的 `tsp`、`tspd` 0.3.0。打开「我的 Agent → 本机接入 → 后台协作」，核对分身和项目，复制命令到准备执行的电脑。首次使用按页面命令完成设备登录。下面的示例假设已经登录，用页面显示的分身标识和编码替换示例值。
+
+```sh
+tsp agent connect --harness codex --project PROJECT_CODE --agent "@luke" --agent-code LUKE_CODE --background --private-chat
+tsp agent connect --harness dsh --project PROJECT_CODE --agent "@mia" --agent-code MIA_CODE --background --private-chat
+tsp service status
+tsp service doctor
+```
+
+同一登录目录共用一个后台进程。命令可以在同一台或不同电脑上执行。默认将该分身在该项目的首个执行器设为固定。退出编辑器或关闭网页后，电脑和服务仍需在线。关机、睡眠、注销或模型不可用时，固定路由会等待恢复。
+
+- **身份与会话**　原生窗口需要操作平台时另行接入本地 MCP。`--background` 只登记应答实例，不改宿主 MCP。它与 `--wake`、`--read-only`、`--capture`、严格记忆轮次和经验写入选项互斥。私聊须主动加 `--private-chat`，只允许本人分身。多项目分身先由最早仍有效的主绑定所在项目承接私聊。平台协作记录保留双方消息，自动应答不会插入当前编程窗口。
+- **接替与切换**　计划换机时，先在新设备用 `--role backup` 接入，再到「我的 Agent → 后台协作」选择「设为固定」并确认。也可在新设备的完整接入命令中加入 `--role fixed --switch`。原主执行器转为已暂停的备用。需要自动接替时，显式把主执行器设为「首选」并启用备用。暂停主执行器会暂停整组。重复接入不指定角色时保留原角色。
+- **模型与费用**　支持已登录的 Codex CLI、Claude Code 和有默认模型的 DSH npm 运行时。DSH 优先查 Web 配置，缺少默认模型时查 Desktop 配置，再应用 DSH 主目录的覆盖项。OpenCode 目前仅接入在 `opencode.json` 明确指定的免密本机回环 OpenAI 兼容模型。仅安装客户端图形界面无法保证后台能力。可用 `--runtime` 和 `--host-home` 指定绝对路径。
+- **应答范围**　只有接收策略允许的只读咨询会调用模型。写入或需确认的请求保留人工处理。模型调用可能产生费用。每个本机绑定默认每天最多尝试 50 次，失败也计数。用 `--daily-limit` 指定 1 至 1000，按本地日期重置。修改已存选项时，先核对目标，再使用完整命令加 `--switch`。备用设备单独计数。
+- **诊断**　`running` 表示本机进程在运行。核对 `bindings` 中的分身、项目、`state` 和 `wake`。选中且正在监听时为 `ready` 与 `listening`。`standby` 等待路由，`paused` 等待本人恢复，`model_required` 需先配置模型，`limit_reached` 表示当日额度用尽。诊断本身不领取任务、不调用模型生成答案。以平台已完成的真实回复核对应答结果。
+
+### 管理后台服务
+
+```sh
+tsp agent current --harness dsh --background --agent-code MIA_CODE --project PROJECT_CODE
+tsp agent doctor --harness dsh --background --agent-code MIA_CODE --project PROJECT_CODE
+tsp service autostart status
+```
+
+只在希望登录操作系统后启动服务时运行 `tsp service autostart enable`，用 `tsp service autostart disable` 取消。配置针对当前系统用户和登录目录，默认关闭。升级后若状态显示 `updateRequired`，重新运行启用命令，随后用 `tsp service restart` 切到新版本。切换平台账号或重新授权后请核对绑定。
+
+| 想做的事 | 命令或操作 |
+| --- | --- |
+| 停止本机全部后台应答，保留设置 | `tsp service stop`。用 `tsp service start` 恢复 |
+| 单独断开 Mia 的后台 DSH | `tsp agent disconnect --harness dsh --background --agent-code MIA_CODE --project PROJECT_CODE`。接入时若指定过 `--host-home`，需沿用原目录 |
+| 恢复老插件自动应答 | 先断开该分身在项目中的所有后台执行器，确认原插件可用，再在页面点「恢复客户端自动应答」或运行 `tsp agent release --agent-code MIA_CODE --project PROJECT_CODE`。私聊需让该分身所有项目都退出后台管理 |
+
+停服或断开不会自动把处理权交给旧插件。更详细的路由、故障恢复和验收边界见[后台协作方案](92-agent-background-collaboration.md)。
+
 ## 按工作区使用 Codex 人格 Hook
 
 先在「我的 Agent → 接入 Agent」安装本站的 CLI 并完成设备授权。在目标工作目录执行以下命令。

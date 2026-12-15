@@ -1,5 +1,6 @@
 import type {
-  AgentIdentityRevision, AgentRuntime, AdoptThreadConclusionInput, CollabThreadDetail, CollabThreadFilters, CollabThreadSummary, CreateRegisteredAgentInput,
+  AgentExecutorRole, AgentExecutorSummary, AgentIdentityRevision, AgentRuntime, AdoptThreadConclusionInput, CollabThreadDetail,
+  CollabThreadFilters, CollabThreadSummary, CreateRegisteredAgentInput,
   CreateThreadRulingInput, ProjectSharedAgentCard, PublishPrivateExcerptInput, RegisteredAgentSummary, ResolveDelegationGateInput,
   TaskAgentCollabSummary, UpdateRegisteredAgentInput,
 } from '../../../packages/contracts/src/agent-network';
@@ -93,6 +94,20 @@ export async function createRegisteredAgent(input: CreateRegisteredAgentInput) {
 
 export function updateRegisteredAgent(agentCode: string, input: UpdateRegisteredAgentInput) {
   return write<RegisteredAgentSummary>(`/agents/${encodeURIComponent(agentCode)}`, 'PATCH', input);
+}
+
+const executorPath = (agent: string, executor: string) => `/agents/${encodeURIComponent(agent)}/executors/${encodeURIComponent(executor)}`;
+
+export function updateAgentExecutor(agent: string, executor: string, input: { paused: boolean } | { role: Exclude<AgentExecutorRole, 'backup'> }) {
+  return write<AgentExecutorSummary>(executorPath(agent, executor), 'PATCH', input);
+}
+
+export function disconnectAgentExecutor(agent: string, executor: string) {
+  return fetchEnvelope<{ disconnected: boolean }>(executorPath(agent, executor), { method: 'DELETE', cache: 'no-store' });
+}
+
+export function releaseAgentExecutors(agent: string, project: string) {
+  return write<{ released: boolean }>(`/agents/${encodeURIComponent(agent)}/executors/release`, 'POST', { project_code: project });
 }
 
 export function setAgentProjectBinding(projectCode: string, agentCode: string, enabled: boolean) {

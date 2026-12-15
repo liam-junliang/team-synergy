@@ -117,6 +117,7 @@ export class PgAgentTaskStore implements TaskStore {
   }
 
   async save(input: Task): Promise<void> {
+    if (this.grant.backgroundExecutor) throw forbidden();
     if (!input.id || input.id.length > 160 || !input.contextId || input.contextId.length > 160) throw invalid('Invalid task or context ID');
     const state = appState(input.status?.state);
     await this.db.transaction(async tx => {
@@ -137,6 +138,7 @@ export class PgAgentTaskStore implements TaskStore {
         if (row.task.a2a_state === 'canceled') return;
         if (terminal.includes(row.task.a2a_state)) throw conflict('Task is already terminal');
         await tx.update(tasks).set({ a2a_state: 'canceled', unread_by_target: false, automatic_retry_at: null, updated_at: new Date(),
+          automatic_session_id: null, automatic_lease_until: null,
           gate_status: row.task.gate_status === 'pending' ? 'rejected' : row.task.gate_status }).where(eq(tasks.id, row.task.id));
         await tx.insert(messages).values({ thread_id: row.thread.id, a2a_task_id: row.task.id, kind: 'system_event', content: '协作请求已取消。' });
         await refreshThreadStatus(tx, row.thread.id);
@@ -179,7 +181,8 @@ export class PgAgentTaskStore implements TaskStore {
       protocol.saveHash = hash;
       const payload = { ...row.task.task_payload_json, protocol };
       await checkJsonBudget(tx, payload);
-      await tx.update(tasks).set({ a2a_state: state, automatic_retry_at: null, task_payload_json: payload, updated_at: statusTime(input) })
+      await tx.update(tasks).set({ a2a_state: state, automatic_retry_at: null, automatic_session_id: null,
+        automatic_lease_until: null, task_payload_json: payload, updated_at: statusTime(input) })
         .where(eq(tasks.id, row.task.id));
       await refreshThreadStatus(tx, row.thread.id);
     });

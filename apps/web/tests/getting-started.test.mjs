@@ -566,6 +566,77 @@ test('quick setup needs separate consent for wake and private chats and clears b
   assert.doesNotMatch(switched, /--wake|--private-chat|name="wake"/);
 });
 
+test('background setup is project scoped, opt-in and independent of host wake and private chat', async () => {
+  const { CliConnectionGuide } = await vite.ssrLoadModule('/src/AgentWorkspace.tsx');
+  const agent = { agent_code: 'A-1', handle: '@user/billing', harness_kind: 'dsh', shared_project_codes: [project.code], executors: [] };
+  const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children)] : [];
+  function setup(target, ...actions) {
+    function Interact() {
+      const guide = CliConnectionGuide({ user: { code: 'U' }, agent: target, project });
+      const quick = nodes(guide).find(node => node.props.agent === target && node.props.handle === target.handle);
+      if (!quick) return guide;
+      const content = quick.type(quick.props);
+      const action = actions.shift();
+      if (action) {
+        const [name, value] = action.split('=');
+        const control = nodes(content).find(node => node.props.name === name);
+        assert.ok(control, name);
+        if (control.props.onClick) control.props.onClick();
+        else control.props.onChange({ target: { value, checked: true } });
+      }
+      return createElement('main', null, content, guide.props.children.at(-1));
+    }
+    return render(Interact, {}, [[['platform-client-config'], {}]]);
+  }
+  assert.match(setup({ ...agent, executors: undefined }), /当前平台暂未提供后台协作/);
+  for (const target of [{ ...agent, executors: undefined }, { ...agent, revoked_at: '2026-12-01' },
+    { ...agent, shared_project_codes: [] }, { ...agent, handle: 'unsafe " handle' }]) {
+    assert.doesNotMatch(setup(target), /name="background"|--background/);
+  }
+  assert.doesNotMatch(setup(agent), /--background|--role|--switch/);
+  assert.match(setup({ ...agent, executor_managed: true }, 'wake'), /本项目的自动应答由后台管理/);
+  const fixed = setup(agent, 'wake', 'private_chat', 'background');
+  assert.match(fixed, /tsp agent connect --harness dsh --project P-01 --agent &quot;@user\/billing&quot; .*--agent-code A-1 --background<\/code>/);
+  assert.deepEqual([...fixed.matchAll(/<code>(tsp service [^<]+)<\/code>/g)].map(match => match[1]), [
+    'tsp service status', 'tsp service doctor', 'tsp service start', 'tsp service restart', 'tsp service stop',
+    'tsp service autostart status', 'tsp service autostart enable', 'tsp service autostart disable',
+  ]);
+  assert.match(fixed, /登录自启默认关闭[\s\S]*登录系统时/);
+  assert.doesNotMatch(fixed, /在项目目录运行|开机自启|opencode\.json/);
+  assert.match(fixed, /npm[\s\S]*默认模型[\s\S]*授权[\s\S]*无需打开网页/);
+  assert.match(fixed, /可能产生费用/);
+  assert.match(setup(agent, 'background', 'local_harness=codex'), /请先登录 Codex CLI/);
+  const openCode = setup(agent, 'background', 'local_harness=opencode');
+  assert.match(openCode, /opencode\.json[\s\S]*免密[\s\S]*本机回环[\s\S]*OpenAI 兼容模型/);
+  assert.doesNotMatch(openCode, /DSH 的 npm|请先登录/);
+  assert.match(fixed, /tsp agent doctor --harness dsh --background --project P-01 --agent-code A-1/);
+  assert.match(fixed, /tsp agent disconnect --harness dsh --background --project P-01 --agent-code A-1/);
+  assert.match(fixed, /<option value="backup" disabled/);
+  assert.match(fixed, /50 次/);
+  assert.doesNotMatch(fixed, /--wake|--role|--switch|--private-chat|tsp mcp|name="wake"|DSH Web/);
+  assert.match(setup(agent, 'background', 'executor_role=preferred'), /--background --role preferred<\/code>/);
+  const paired = { ...agent, executors: [{ role: 'fixed', device_name: 'Laptop', project_code: project.code }] };
+  const preferred = { ...agent, executors: [{ role: 'preferred', device_name: 'Laptop', project_code: project.code }] };
+  assert.match(setup(preferred, 'background'), /重新接入保留原角色/);
+  assert.doesNotMatch(setup(preferred, 'background'), /--role|--switch/);
+  assert.match(setup(preferred, 'background', 'executor_role=fixed'), /--background --role fixed<\/code>/);
+  assert.match(setup(paired, 'background', 'executor_role=backup', 'private_chat'), /--background --role backup --private-chat<\/code>/);
+  const switched = setup(paired, 'background', 'executor_role=backup', 'private_chat', 'local_harness=claudecode');
+  assert.match(switched, /--harness claudecode .*--background<\/code>/);
+  assert.match(switched, /请先登录 Claude Code CLI/);
+  assert.doesNotMatch(switched, /--private-chat|--switch|--role|--wake/);
+  const local = setup(agent, 'background', 'executor_role=preferred', 'private_chat', 'local_mcp');
+  assert.match(local, /name="wake"/);
+  assert.doesNotMatch(local, /--background|--role|--private-chat|--wake|tsp service autostart/);
+  i18n.setLocale('en-US', false);
+  assert.match(setup(agent, 'background'), /Background collaboration/);
+  const english = setup(agent, 'background', 'local_harness=opencode');
+  assert.match(english, /opencode\.json/);
+  assert.match(english, /loopback/);
+  assert.match(english, /sign-in is off by default/);
+  assert.doesNotMatch(english, /[\u4e00-\u9fff]/);
+});
+
 test('a private agent can verify its identity without a project or a side effect', async () => {
   const { AgentFleetWorkbench } = await vite.ssrLoadModule('/src/AgentFleetWorkbench.tsx');
   const { AgentConnectionWorkspace } = await vite.ssrLoadModule('/src/AgentWorkspace.tsx');

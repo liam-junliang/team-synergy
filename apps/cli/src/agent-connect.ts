@@ -7,6 +7,7 @@ import { PublicCodeSchema } from '@team-synergy/contracts';
 import { withDeviceProfileLock } from '@team-synergy/contracts/device-session';
 import { DomainError } from '@team-synergy/domain';
 import { createAgentConnection } from './agent-connection.js';
+import { connectBackground, disconnectBackground, selectBackground, validateBackground, type BackgroundOptions } from './collab-bindings.js';
 import { readConfig, hostsRun } from './agent-host-config.js';
 import { hostLocation, hostAgent, instanceReport, type HostSelection } from './agent-instance.js';
 import { prepareInstance } from './agent-persona.js';
@@ -19,8 +20,8 @@ import { doctorHarness, harnessRuntimePath, harnessRuntimeVersion, installHarnes
 } from './memory-harness-install.js';
 import { memoryContext } from './memory.js';
 
-type Options = ExperienceWriteOptions & HostSelection & { project: string; capture?: boolean; readOnly?: boolean; runtime?: string;
-  requireMemoryTurn?: boolean; agent?: string; agentCode?: string; wake?: boolean; privateChat?: boolean; switch?: boolean;
+type Options = ExperienceWriteOptions & BackgroundOptions & { project: string; capture?: boolean; readOnly?: boolean;
+  requireMemoryTurn?: boolean; wake?: boolean;
   api?: string; web?: string; browser?: boolean };
 export type Stdio = { command: string; args: string[]; env: Record<string, string> };
 export type ManagedHostPlan = { wake: boolean; replace?: boolean; disconnect?: boolean; project?: Stdio; previous?: Stdio };
@@ -182,6 +183,13 @@ function hostPlan(location: ReturnType<typeof hostLocation>, source: Stdio, runt
 }
 
 export async function manageInstance(options: HostSelection, disconnect: boolean) {
+  if (options.background) {
+    const selected = selectBackground(options);
+    if (disconnect) return disconnectBackground(selected);
+    const { inspectBinding } = await import('./collab-service.js');
+    return inspectBinding(selected);
+  }
+  if (options.agentCode !== undefined || options.project !== undefined) throw new DomainError('agent_options_conflict', '仅 --background 可以按项目和分身筛选。');
   const location = hostLocation(options);
   const selected = hostAgent(options);
   const { host } = selected;
@@ -230,10 +238,11 @@ export async function connectAgent(options: Options) {
   const { harness, home } = location;
   const code = PublicCodeSchema.safeParse(options.project);
   if (!code.success) throw new DomainError('invalid_project_code', '项目编码必须为 20 位公开编码');
+  validateBackground(options, !!(options.capture || options.readOnly || options.requireMemoryTurn || options.wake || experienceWriteScopes(options).length));
   if (!options.agent && (options.agent !== undefined || options.agentCode !== undefined || options.switch || options.privateChat || options.wake) ||
       options.readOnly && (options.privateChat || options.wake) ||
       options.wake && !['codex', 'dsh'].includes(harness)) {
-    throw new DomainError('agent_options_conflict', '私聊或唤醒需要指定 --agent 且不可只读；自动唤醒仅适用于 Codex 与 DSH Web。');
+    throw new DomainError('agent_options_conflict', '私聊或唤醒需要指定 --agent 且不可只读。--wake 仅用于 Codex 与 DSH Web 插件，独立后台协作用 --background。');
   }
   if (options.readOnly && options.capture) {
     throw new DomainError('agent_options_conflict', '仅查看模式不能同时注册采集');
@@ -251,6 +260,7 @@ export async function connectAgent(options: Options) {
   if (identity.projectCode !== projectCode) {
     throw new DomainError('project_forbidden', '当前 CLI 账号无法访问这个启用项目。请执行 tsp project list 核对项目编码和账号权限。');
   }
+  if (options.background) return connectBackground(options, projectCode);
   const workspace = realpathSync.native(process.cwd());
   if (options.capture) {
     const bound = memoryContext();

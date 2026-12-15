@@ -9,6 +9,7 @@ import {
 import { DomainError, type ListProjectAgents } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
+import { executorAssignments, executorHeartbeat, rotateExecutorSession } from './agent-executors.js';
 import { allSourcesMuted, inboundPolicy, legacyInboundPolicy, wakeableSource, type InboundSettings } from './agent-inbound-policy.js';
 
 export type AgentTx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -26,9 +27,9 @@ export async function agentOwner(db: Store, principalCode: string) {
   return owner;
 }
 
-export async function ownedAgent(tx: AgentTx, ownerId: bigint, code: string) {
+export async function ownedAgent(tx: AgentTx, ownerId: bigint, code: string, lock: 'share' | 'update' = 'share') {
   const [agent] = await tx.select({ id: agents.id, code: agents.code }).from(agents)
-    .where(and(eq(agents.principal_id, ownerId), eq(agents.code, code), isNull(agents.revoked_at))).limit(1).for('share');
+    .where(and(eq(agents.principal_id, ownerId), eq(agents.code, code), isNull(agents.revoked_at))).limit(1).for(lock);
   return agent;
 }
 
@@ -84,6 +85,8 @@ export function allowedInboxTask(allowTaskWrite: boolean, writableProjects: bigi
 export async function listOwnedAgents(db: Store, principalCode: string, currentProject?: string, onlyCode?: string): Promise<RegisteredAgentSummary[]> {
   const rows = await db.select({
     ...cardFields, endpoint: agents.endpoint_url, created: agents.created_at, portrait: agents.portrait,
+    managed: currentProject ? sql<boolean>`exists (select 1 from agent_executors e join projects p on p.id = e.project_id
+      where e.agent_id = ${agents.id} and p.code = ${currentProject} and e.released_at is null)` : sql<null>`null`,
     inbound: sql<boolean>`${agents.inbound_token_hash} is not null`,
     grants: sql<number>`(select count(*)::int from remote_mcp_grants g where g.agent_id = ${agents.id}
       and g.revoked_at is null and g.expires_at > now())`,
@@ -92,7 +95,7 @@ export async function listOwnedAgents(db: Store, principalCode: string, currentP
     sessions: sql<{ active: number; clients: AgentWakeClient[] }>`(select jsonb_build_object('active', count(*)::int,
       'clients', coalesce(jsonb_agg(jsonb_build_object('harness_kind', s.harness_kind, 'status', s.wake_status,
         'last_heartbeat_at', s.last_heartbeat_at, 'last_auto_reply_at', s.last_auto_reply_at)
-        order by s.wake_reported_at desc, s.id desc) filter (where s.harness_kind is not null and s.wake_status is not null
+        order by s.wake_reported_at desc, s.id desc) filter (where s.executor_id is null and s.harness_kind is not null and s.wake_status is not null
           and s.wake_reported_at > now() - ${AGENT_ONLINE_HEARTBEAT_TTL_MS} * interval '1 millisecond'), '[]'::jsonb))
       from agent_derived_sessions s
       join devices d on d.id = s.device_id join device_sessions ds on ds.id = s.device_session_id
@@ -104,33 +107,36 @@ export async function listOwnedAgents(db: Store, principalCode: string, currentP
   if (owner === undefined) return [];
   const { visible, writable } = await activeProjectScope(db, owner);
   const activeIds = rows.filter(row => !row.revoked_at).map(row => row.id);
-  const shared = await db.select({ agentId: bindings.agent_id, code: projects.code }).from(bindings)
+  const assignments = await executorAssignments(db, activeIds);
+  // Aggregate each source first so multiple project shares cannot multiply the
+  // inbox count. Keep the fleet at four reads, including the executor states.
+  const shared = db.select({ agentId: bindings.agent_id,
+    codes: sql<string[]>`jsonb_agg(${projects.code} order by ${projects.code})`.as('codes') }).from(bindings)
     .innerJoin(projects, eq(projects.id, bindings.project_id)).where(and(inArray(bindings.agent_id, activeIds),
       eq(bindings.enabled, true), inArray(bindings.project_id, visible)))
-    .orderBy(asc(projects.code));
+    .groupBy(bindings.agent_id).as('shared');
   const { a2aTasks: tasks, a2aThreads: threads } = schema;
-  const unread = await db.select({ id: tasks.target_agent_id, count: count() }).from(tasks)
+  const unread = db.select({ id: tasks.target_agent_id, count: count().as('unread_count') }).from(tasks)
     .innerJoin(threads, eq(threads.id, tasks.thread_id)).leftJoin(bindings, and(eq(bindings.agent_id, tasks.target_agent_id),
       eq(bindings.project_id, threads.project_id))).where(and(eq(tasks.unread_by_target, true), inArray(tasks.target_agent_id, activeIds),
         allowedInboxTask(true, writable),
         or(and(eq(threads.visibility, 'private'), eq(threads.owner_principal_id, owner)),
           and(eq(threads.visibility, 'public'), inArray(threads.project_id, visible), eq(bindings.enabled, true)))))
-    .groupBy(tasks.target_agent_id);
-  const codesByAgent = new Map<bigint, string[]>();
-  for (const binding of shared) {
-    const codes = codesByAgent.get(binding.agentId) ?? [];
-    codes.push(binding.code);
-    codesByAgent.set(binding.agentId, codes);
-  }
-  const unreadByAgent = new Map(unread.map(entry => [entry.id, entry.count]));
+    .groupBy(tasks.target_agent_id).as('unread');
+  const totals = await db.select({ id: agents.id, codes: shared.codes, count: unread.count }).from(agents)
+    .leftJoin(shared, eq(shared.agentId, agents.id)).leftJoin(unread, eq(unread.id, agents.id)).where(inArray(agents.id, activeIds));
+  const byAgent = new Map(totals.map(entry => [entry.id, entry]));
   return rows.map(row => {
-    const codes = codesByAgent.get(row.id) ?? [];
+    const codes = byAgent.get(row.id)?.codes ?? [];
     const same = inboundPolicy(row, true), other = inboundPolicy(row, false);
     return { ...card(row), portrait: row.portrait, endpoint_url: row.endpoint, shared_project_codes: codes,
       inbound_policy: legacyInboundPolicy([same, other]), same_account_inbound_policy: same, other_account_inbound_policy: other,
       shared_in_current_project: currentProject !== undefined && codes.includes(currentProject),
-      bound_grant_count: row.grants, active_session_count: row.sessions.active, unread_inbox_count: unreadByAgent.get(row.id) ?? 0,
+      bound_grant_count: row.grants, active_session_count: row.sessions.active, unread_inbox_count: byAgent.get(row.id)?.count ?? 0,
       wake_clients: row.revoked_at ? [] : row.sessions.clients,
+      ...(row.managed !== null && { executor_managed: row.managed }),
+      executors: assignments.filter(route => route.agentId === row.id && visible.includes(route.projectId) &&
+        (!currentProject || currentProject === route.summary.project_code)).map(route => route.summary),
       auth_summary: [row.inbound && 'Bearer', row.grants > 0 && 'MCP', row.sessions.active > 0 && 'CLI'].filter(Boolean).join(' · '),
       revoked_at: row.revoked_at?.toISOString() ?? null, created_at: row.created.toISOString() };
   });
@@ -219,11 +225,16 @@ export function canAccessPrivateChat(grant: RemoteMcpGrant) {
   return grant.projectCode === null || (grant.credentialKind === 'derived' && grant.managedScope?.private_chat === true);
 }
 
+export async function resolveAgentDevice(tx: AgentTx, deviceToken: string) {
+  const parent = await resolveSessionToken(tx, deviceToken);
+  if (!parent || parent.device.client_type === 'web' || parent.user.must_change_password || parent.user.deleted_at || parent.user.pending_deletion)
+    throw new DomainError('unauthorized', '需要有效的 CLI 设备凭据');
+  return parent;
+}
+
 export async function deriveAgentSession(db: Db, deviceToken: string, input: DeriveAgentSessionInput) {
   return db.transaction(async tx => {
-    const parent = await resolveSessionToken(tx, deviceToken);
-    if (!parent || parent.device.client_type === 'web' || parent.user.must_change_password || parent.user.deleted_at || parent.user.pending_deletion)
-      throw new DomainError('unauthorized', '需要有效的 CLI 设备凭据');
+    const parent = await resolveAgentDevice(tx, deviceToken);
     const { scope } = input;
     // Managed hosts select a previously shared identity. Only legacy clients can register on first use.
     if (!scope) await insertAgent(tx, parent.user.id, {
@@ -237,14 +248,16 @@ export async function deriveAgentSession(db: Db, deviceToken: string, input: Der
     if (!agent) throw new DomainError('access_denied', '分身身份不符或已撤销');
     if (scope) await agentProjectAccess(tx, { principalCode: parent.user.code, agentCode: agent.code,
       projectCode: scope.project_code, allowTaskWrite: false }, scope.project_code);
+    const executorId = await rotateExecutorSession(tx, agent.id, parent.device.id, input);
     const token = 'tsp_agent_session_' + generateToken();
     const expires = new Date(now.getTime() + sessionLifetimeMs);
     const [session] = await tx.insert(sessions).values({ principal_id: parent.user.id, device_id: parent.device.id,
       device_session_id: parent.session.id, agent_id: agent.id, token_hash: hashToken(token), expires_at: expires,
-      managed_scope: scope, harness_kind: reportedHarnessKind(input.harness_kind), last_heartbeat_at: now }).returning({ code: sessions.code });
+      managed_scope: scope, executor_id: executorId, harness_kind: reportedHarnessKind(input.harness_kind), last_heartbeat_at: now }).returning({ code: sessions.code });
     if (!session) throw new Error('Agent session was not saved');
     return { session_code: session.code, session_token: token, expires_at: expires.toISOString(),
       ...(scope && { scope }),
+      ...(executorId && { background_instance: input.background_instance }),
       capabilities: { automatic_only: !scope?.read_only, include_private: scope?.private_chat ?? true, wake_status: true },
       // Keep the owner's other projects and aggregate inbox outside managed sessions.
       agent: scope ? { agent_code: agent.code, handle: agent.handle, display_name: agent.display_name }
@@ -267,6 +280,7 @@ function nativeCredentials(db: Store, kind: NativeCredential, hashes: string[], 
   }) : db.select({
     agentCode: agents.code, agentProfile: agents.default_profile, principalCode: users.code,
     scope: kind === 'derived' ? sessions.managed_scope : sql<AgentSessionScope | null>`null`,
+    backgroundExecutor: kind === 'derived' ? sql<boolean>`${sessions.executor_id} is not null` : sql<boolean>`false`,
     harnessKind: kind === 'derived' ? sessions.harness_kind : sql<AgentHarnessKind | null>`null`,
     connectionCode: kind === 'derived' ? sessions.code : agents.code,
   });
@@ -309,7 +323,7 @@ export async function resolveAgentCredential(db: Store, token: string): Promise<
   // A disabled project, withdrawn share or lost membership also invalidates the optional private lane.
   try {
     const { role } = await agentProjectAccess(db, grant, grant.projectCode);
-    grant.allowTaskWrite = !parsed.data.read_only && role !== 'viewer';
+    grant.allowTaskWrite = !grant.backgroundExecutor && !parsed.data.read_only && role !== 'viewer';
   } catch (error) {
     if (error instanceof DomainError) return null;
     throw error;
@@ -338,5 +352,6 @@ export async function heartbeatAgent(tx: AgentTx, grant: RemoteMcpGrant, code: s
       isNull(sessions.revoked_at), gt(sessions.expires_at, sql`clock_timestamp()`))).returning({ id: sessions.id });
     if (!updated) throw new DomainError('unauthorized', '分身会话已过期');
   }
-  return { agent_code: code, online: true, last_heartbeat_at: now.toISOString(), ...(expires ? { expires_at: expires.toISOString() } : {}) };
+  return { agent_code: code, online: true, last_heartbeat_at: now.toISOString(), ...(expires ? { expires_at: expires.toISOString() } : {}),
+    ...(token && await executorHeartbeat(tx, agent.id, grant)) };
 }

@@ -120,13 +120,15 @@ function checkStream(response) {
   }
 }
 
-export async function* readSse(response, maxFrameChars = 65_536) {
+export async function* readSse(response, maxFrameChars = 65_536, expectedEvent, signal) {
   checkStream(response);
   let buffer = '';
   let data = [];
   let id;
   let frameChars = 0;
-  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+  let event;
+  // Cancel the body itself even after the fetch handshake and its signal have been collected.
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream(), { signal })) {
     buffer += chunk;
     while (true) {
       const boundary = /\r\n|\r(?!$)|\n/.exec(buffer);
@@ -136,9 +138,12 @@ export async function* readSse(response, maxFrameChars = 65_536) {
       frameChars += line.length + 1;
       if (frameChars > maxFrameChars) throw new Error('Team Synergy SSE frame exceeds its limit');
       if (!line) {
-        if (data.length) yield { id, data: data.join('\n') };
+        if (data.length && (!expectedEvent || expectedEvent === event)) yield { id, data: data.join('\n') };
         data = [];
+        event = undefined;
         frameChars = 0;
+      } else if (line.startsWith('event:')) {
+        event = line.slice(6).replace(/^ /, '');
       } else if (line.startsWith('id:') && !line.includes('\0')) {
         id = line.slice(3).replace(/^ /, '');
       } else if (line.startsWith('data:')) {
@@ -172,7 +177,7 @@ export function createInboxStream({ url, token, endpoint, fetcher = fetch, recon
         },
       });
       checkStream(response);
-      return readSse(response);
+      return readSse(response, 65_536, undefined, signal);
     } catch (error) {
       handshake.abort();
       throw error;

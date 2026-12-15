@@ -440,6 +440,49 @@ test('0078 upgrades legacy grants in place and enforces agent ownership for cred
   });
 });
 
+test('0087 and 0088 preserve old listeners, enforce a single primary and distinguish exhausted model budgets', async () => {
+  const previous = await freshDbThrough(86);
+  const run = db => (statement, params) => db.$client.query(statement, params).then(result => result.rows[0]);
+  const seed = run(previous);
+  let user, project, agent, device, outsider;
+  try {
+    ({ user, project } = await seedIdentityBase(previous));
+    agent = await seed("INSERT INTO registered_agents(principal_id,handle,handle_key,display_name) VALUES ($1,'@host','host','Host') RETURNING id", [user.id]);
+    const other = await seed("INSERT INTO users(account,display_name,created_at) VALUES ('other','Other',now()) RETURNING id");
+    const enroll = id => seed("INSERT INTO devices(principal_id,credential_hash,created_at) VALUES ($1,'device',now()) RETURNING id", [id]);
+    device = await enroll(user.id);
+    outsider = await enroll(other.id);
+    const parent = await seed("INSERT INTO device_sessions(device_id,token_hash,created_at) VALUES ($1,'parent',now()) RETURNING id", [device.id]);
+    await seed(`INSERT INTO agent_derived_sessions(principal_id,device_id,device_session_id,agent_id,token_hash,expires_at,wake_status)
+      VALUES ($1,$2,$3,$4,repeat('d',64),now()+interval '10 minutes','manual')`, [user.id, device.id, parent.id, agent.id]);
+    await assert.rejects(seed("UPDATE agent_derived_sessions SET wake_status='limit_reached'"),
+      { code: '23514', constraint: 'ck_agent_derived_sessions_wake' });
+  } finally { await closeDb(previous); }
+  await withDb(async db => {
+    const q = run(db);
+    const bind = (deviceId, instance, role = 'fixed') => q(`INSERT INTO agent_executors
+      (principal_id,agent_id,project_id,device_id,instance_id,harness_kind,role)
+      VALUES ($1,$2,$3,$4,$5,'codex',$6) RETURNING id`, [user.id, agent.id, project.id, deviceId, instance, role]);
+    assert.deepEqual(await q('SELECT executor_id, wake_status FROM agent_derived_sessions'), { executor_id: null, wake_status: 'manual' });
+    assert.deepEqual(await q("UPDATE agent_derived_sessions SET wake_status='limit_reached' RETURNING wake_status"),
+      { wake_status: 'limit_reached' });
+    await assert.rejects(q("UPDATE agent_derived_sessions SET wake_status='made_up'"),
+      { code: '23514', constraint: 'ck_agent_derived_sessions_wake' });
+    await assert.rejects(bind(outsider.id, 'a'.repeat(64)), { code: '23503', constraint: 'fk_agent_executors_device_owner' });
+    await assert.rejects(bind(device.id, '/local/home'), { code: '23514', constraint: 'ck_agent_executors_instance' });
+    const primary = await bind(device.id, 'a'.repeat(64));
+    await assert.rejects(q('UPDATE agent_executors SET released_at=now() WHERE id=$1', [primary.id]),
+      { code: '23514', constraint: 'ck_agent_executors_release' });
+    await assert.rejects(bind(device.id, 'b'.repeat(64), 'preferred'), { code: '23505', constraint: 'uq_agent_executors_main' });
+    await bind(device.id, 'b'.repeat(64), 'backup');
+    await assert.rejects(bind(device.id, 'b'.repeat(64), 'backup'), { code: '23505', constraint: 'uq_agent_executors_instance' });
+    await assert.rejects(q('UPDATE agent_derived_sessions SET executor_id=$1', [primary.id]),
+      { code: '23514', constraint: 'ck_derived_executor_scope' });
+    await assert.rejects(q("UPDATE agent_derived_sessions SET executor_id=$1,managed_scope='{}',harness_kind='dsh'", [primary.id]),
+      { code: '23503', constraint: 'fk_derived_executor_identity' });
+  });
+});
+
 test('A2A storage enforces byte budgets, message/task scope and sender-scoped retry keys', async () => {
   await withDb(async db => {
     const { user, project } = await seedIdentityBase(db);

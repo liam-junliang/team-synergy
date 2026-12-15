@@ -303,6 +303,331 @@ async function managedFixture(t) {
   return { ...f, sibling, second, derive, post };
 }
 
+async function executorFixture(t) {
+  const f = await managedFixture(t);
+  const agent = '/agents/' + f.receiver.code;
+  const path = agent + '/executors';
+  const owner = f.receiver.user.token;
+  const device = randomUUID();
+  await f.db.insert(schema.devices).values({ principal_id: f.receiver.user.id, device_name: 'Laptop', client_type: 'cli',
+    credential_hash: createHash('sha256').update(device).digest('hex'), created_at: new Date().toISOString() });
+  const request = async (url, body, token = owner, status = 200, method = 'POST') => {
+    const response = await f.http(url, { method, headers: { authorization: 'Bearer ' + token,
+      ...(body && { 'content-type': 'application/json' }) }, body: JSON.stringify(body) });
+    const { data, error } = await response.json();
+    assert.equal(response.status, status, JSON.stringify(error));
+    return data;
+  };
+  const first = { project_code: f.project.code, harness_kind: 'codex', instance_id: 'a'.repeat(64) };
+  const other = { project_code: f.project.code, harness_kind: 'opencode', instance_id: 'b'.repeat(64) };
+  const deriveBackground = async (input, token = owner, status = 200, extra = {}) => {
+    const data = await request('/agents/sessions/derive', {
+      handle: 'verify', harness_kind: input.harness_kind, background_instance: input.instance_id,
+      scope: { agent_code: f.receiver.code, project_code: input.project_code, private_chat: true, read_only: false }, ...extra,
+    }, token, status);
+    if (data) {
+      assert.equal(data.background_instance, input.instance_id);
+      return { token: data.session_token, code: data.session_code };
+    }
+  };
+  const heartbeat = (who, wake_status = 'listening', status) => request(agent + '/heartbeat', { wake_status }, who.token, status);
+  const poll = (who, extra = {}) => f.call(who, 'poll_agent_inbox', { automatic_only: true, ...extra });
+  const ask = () => f.call(f.sender, 'send_agent_message', { projectCode: f.project.code, target_agent_code: f.receiver.code, content: 'Review' });
+  const answer = task => ({ a2a_task_code: task.a2a_task_code, auto_reply_to: task.message_code, content: 'Reviewed', idempotency_key: randomUUID() });
+  const change = (entry, input, token, status) => request(path + '/' + entry.executor_code, input, token, status, 'PATCH');
+  return { ...f, path, owner, first, other, device, deriveBackground, heartbeat, poll, ask, answer, request, change };
+}
+
+test('executor enrollment pins the CLI device, project, instance and host independently of agent labels', async t => {
+  const f = await executorFixture(t);
+  const { first, path, request, device } = f;
+  const fixed = await request(path, first);
+  assert.equal(fixed.role, 'fixed');
+  assert.equal(fixed.harness_kind, 'codex');
+  assert.equal(fixed.online, false);
+  assert.equal((await request(path, first)).executor_code, fixed.executor_code);
+  await request(path, { ...first, harness_kind: 'remote_a2a' }, f.owner, 400);
+  await request(path, { ...first, project_code: f.second.code }, f.owner, 403);
+  await request(path, first, device, 409);
+  await request(path, first, f.sender.user.token, 404);
+  await f.change(fixed, { paused: true }, f.sender.user.token, 404);
+  await f.deriveBackground(first, device, 403);
+  await f.deriveBackground({ ...first, harness_kind: 'dsh' }, f.owner, 403);
+  await f.deriveBackground({ ...first, instance_id: f.other.instance_id }, f.owner, 403);
+  await f.deriveBackground(first, f.owner, 400, { scope: undefined });
+  const active = await f.deriveBackground(first);
+  assert.equal((await f.heartbeat(active)).executor_state, 'ready');
+  const fleet = await request('/agents?project=' + f.project.code, undefined, f.owner, 200, 'GET');
+  const row = fleet.find(item => item.agent_code === f.receiver.code);
+  assert.equal(row.harness_kind, 'custom');
+  assert.equal(row.executors[0].state, 'ready');
+  assert.equal(row.executors[0].device_name, 'receiver');
+  assert.deepEqual(row.wake_clients, []);
+  assert.doesNotMatch(JSON.stringify(row.executors), /instance_id|session_code|token|device_id/);
+  assert.equal((await f.heartbeat(active, 'limit_reached')).executor_state, 'standby');
+  const limited = (await request('/agents?project=' + f.project.code, undefined, f.owner, 200, 'GET'))
+    .find(item => item.agent_code === f.receiver.code).executors[0];
+  assert.equal(limited.status, 'limit_reached');
+  assert.equal(limited.online, false);
+  assert.equal((await f.heartbeat(active)).executor_state, 'ready');
+  const directory = await f.call(f.sender, 'list_project_agents', { projectCode: f.project.code });
+  assert.doesNotMatch(JSON.stringify(directory), /executors|device_name|executor_code/);
+  const replacement = await request(path, { ...first, replace: true }, device);
+  assert.equal(replacement.device_name, 'Laptop');
+  assert.equal((await f.heartbeat(active)).executor_state, 'paused');
+  const old = await request(path, { ...first, replace: true });
+  assert.equal(old.role, 'backup');
+  assert.equal(old.paused, true);
+  const switched = await request(path, { ...first, replace: true, role: 'fixed' });
+  assert.equal(switched.paused, true);
+  await f.change(fixed, { paused: false });
+  assert.equal((await request(path, { ...first, role: 'preferred' })).role, 'preferred');
+  assert.equal((await request(path, first)).role, 'preferred');
+  assert.equal((await request(path, { ...first, replace: true })).role, 'preferred');
+  await f.change(replacement, { role: 'fixed', paused: false });
+  assert.deepEqual(await request(path + '/disconnect', first), { disconnected: true });
+  assert.deepEqual(await request(path + '/disconnect', first), { disconnected: false });
+  await f.heartbeat(active, 'listening', 401);
+  assert.equal((await f.heartbeat(await f.deriveBackground(first, device))).executor_state, 'ready');
+});
+
+test('competing executor enrollment is serialized, and replacing a primary never enables the old one as fallback', async t => {
+  const f = await executorFixture(t);
+  const candidates = [[f.first, f.owner], [f.other, f.device]];
+  await f.request(f.path, { ...f.first, role: 'backup' }, f.owner, 409);
+  const results = await Promise.all(candidates.map(([input, token]) => f.post(f.path, token, input)));
+  assert.deepEqual(results.map(response => response.status).sort(), [200, 409]);
+  const winner = results.findIndex(response => response.status === 200);
+  const main = (await results[winner].json()).data;
+  const [input, token] = candidates[1 - winner];
+  const standby = await f.request(f.path, { ...input, role: 'backup' }, token);
+  const active = await f.deriveBackground(...candidates[winner]);
+  await f.heartbeat(active);
+  await f.change(standby, { role: 'preferred' });
+  assert.equal((await f.heartbeat(active)).executor_state, 'paused');
+  assert.equal((await f.change(main, { paused: false })).state, 'ready');
+  const newMain = await f.deriveBackground(input, token);
+  assert.equal((await f.heartbeat(newMain)).executor_state, 'ready');
+  assert.equal((await f.heartbeat(active)).executor_state, 'standby');
+  await f.request(f.path + '/' + standby.executor_code, undefined, f.owner, 200, 'DELETE');
+  assert.equal((await f.heartbeat(active)).executor_state, 'standby');
+  assert.equal((await f.change(main, { role: 'fixed' })).state, 'ready');
+});
+
+test('executor selection guards automatic claims and responses, preserving manual work and old unconfigured agents', async t => {
+  const f = await executorFixture(t);
+  const legacy = await f.derive();
+  const fixed = await f.request(f.path, f.first);
+  const standby = await f.request(f.path, { ...f.other, role: 'backup' }, f.device);
+  const active = await f.deriveBackground(f.first);
+  const backup = await f.deriveBackground(f.other, f.device);
+  const task = await f.ask();
+  const reply = f.answer(task);
+  assert.equal((await f.heartbeat(backup)).executor_state, 'standby');
+  for (const who of [legacy, f.receiver, backup]) {
+    assert.deepEqual((await f.poll(who)).items, []);
+    assert.equal((await f.invoke(who, 'reply_agent_task', reply)).isError, true);
+  }
+  assert.equal((await f.invoke(backup, 'poll_agent_inbox', {})).isError, true);
+  assert.equal((await f.invoke(backup, 'reply_agent_task', { ...reply, auto_reply_to: undefined })).isError, true);
+  assert.equal((await f.heartbeat(active)).executor_state, 'ready');
+  assert.equal((await f.invoke(active, 'reply_agent_task', reply)).isError, true);
+  assert.equal((await f.poll(active)).items[0].a2a_task_code, task.a2a_task_code);
+  for (const invalid of [{ idempotency_key: undefined }, { state: 'working' }]) {
+    assert.equal((await f.invoke(active, 'reply_agent_task', { ...reply, ...invalid })).isError, true);
+  }
+  await f.change(fixed, { paused: true });
+  assert.equal((await f.invoke(active, 'reply_agent_task', reply)).isError, true);
+  await f.change(fixed, { paused: false, role: 'preferred' });
+  assert.equal((await f.invoke(active, 'reply_agent_task', reply)).isError, true);
+  await f.heartbeat(active, 'stopped');
+  assert.equal((await f.heartbeat(backup)).executor_state, 'ready');
+  assert.deepEqual((await f.poll(backup)).items, []);
+  await f.db.update(schema.a2aTasks).set({ automatic_retry_at: new Date(0), automatic_lease_until: new Date(0) });
+  assert.equal((await f.poll(backup)).items[0].a2a_task_code, task.a2a_task_code);
+  await f.heartbeat(active);
+  assert.equal((await f.invoke(active, 'reply_agent_task', reply)).isError, true);
+  // The preferred host recovered after the only redelivery. The backup can
+  // finish its existing lease but cannot claim work that arrived afterwards.
+  assert.equal((await f.heartbeat(backup, 'responding')).executor_state, 'standby');
+  const next = await f.ask();
+  assert.deepEqual((await f.poll(backup)).items, []);
+  assert.equal((await f.poll(active)).items[0].a2a_task_code, next.a2a_task_code);
+  assert.equal((await f.invoke(backup, 'reply_agent_task', f.answer(next))).isError, true);
+  const saved = await f.call(backup, 'reply_agent_task', reply);
+  assert.deepEqual(await f.call(backup, 'reply_agent_task', reply), saved);
+  const repliedAt = (await f.change(standby, { paused: false })).last_auto_reply_at;
+  assert.ok(repliedAt);
+  const restarted = await f.deriveBackground(f.other, f.device);
+  await f.heartbeat(restarted);
+  assert.equal((await f.change(standby, { paused: false })).last_auto_reply_at, repliedAt);
+  assert.equal((await f.change(fixed, { paused: false })).last_auto_reply_at, null);
+  await f.request(f.path + '/' + standby.executor_code, undefined, f.owner, 200, 'DELETE');
+  await f.request(f.path + '/disconnect', f.first);
+  const manual = await f.ask();
+  assert.deepEqual((await f.poll(legacy)).items, []);
+  assert.equal((await f.call(legacy, 'poll_agent_inbox', {})).items[0].a2a_task_code, manual.a2a_task_code);
+  assert.equal((await f.call(legacy, 'reply_agent_task', { a2a_task_code: manual.a2a_task_code, content: 'Manual' })).state, 'completed');
+});
+
+test('an existing executor lease survives heartbeat expiry, but explicit changes fence off its response', async t => {
+  const f = await executorFixture(t);
+  const main = await f.request(f.path, { ...f.first, role: 'preferred' });
+  const standby = await f.request(f.path, { ...f.other, role: 'backup' }, f.device);
+  const primary = await f.deriveBackground(f.first), backup = await f.deriveBackground(f.other, f.device);
+  const claim = async who => {
+    const task = await f.ask();
+    assert.equal((await f.poll(who)).items[0].a2a_task_code, task.a2a_task_code);
+    return f.answer(task);
+  };
+  const stale = async (who, reply) => assert.equal((await f.invoke(who, 'reply_agent_task', reply)).isError, true);
+  await f.heartbeat(primary);
+  await f.heartbeat(backup);
+  const first = await claim(primary);
+  await f.db.update(schema.agentDerivedSessions).set({ wake_reported_at: new Date(Date.now() - 91_000) })
+    .where(eq(schema.agentDerivedSessions.code, primary.code));
+  assert.equal((await f.heartbeat(backup)).executor_state, 'ready');
+  assert.deepEqual((await f.poll(backup)).items, []);
+  assert.equal((await f.call(primary, 'reply_agent_task', first)).state, 'completed');
+  for (const entry of [main, standby]) {
+    const pending = await claim(backup);
+    await f.change(entry, { paused: true });
+    await stale(backup, pending);
+    await f.change(entry, { paused: false });
+    await stale(backup, pending);
+  }
+  const switched = await claim(backup);
+  await f.change(standby, { role: 'fixed' });
+  await stale(backup, switched);
+  const revoked = await claim(backup);
+  await f.request(f.path + '/disconnect', f.other, f.device);
+  assert.equal((await f.post('/agents/tools/reply_agent_task', backup.token, revoked)).status, 401);
+});
+
+test('only one project can automatically claim owner-private conversations, even across devices', async t => {
+  const f = await executorFixture(t);
+  await f.db.insert(schema.projectAgentBindings).values({ project_id: f.second.id, agent_id: f.receiver.id, created_by: f.receiver.user.id });
+  const second = { ...f.other, project_code: f.second.code };
+  await f.request(f.path, f.first);
+  await f.request(f.path, second, f.device);
+  const a = await f.deriveBackground(f.first), b = await f.deriveBackground(second, f.device);
+  await f.heartbeat(a);
+  await f.heartbeat(b);
+  const task = await f.call(f.sibling, 'send_agent_message', { visibility: 'private', target_agent_code: f.receiver.code, content: 'Review' });
+  const both = { include_private: true };
+  assert.deepEqual((await f.poll(b, both)).items, []);
+  const requests = await Promise.all([f.poll(a, both), f.poll(a, both)]);
+  assert.deepEqual(requests.flatMap(page => page.items.map(item => item.a2a_task_code)), [task.a2a_task_code]);
+  const answer = { ...f.answer(task), ...both };
+  assert.equal((await f.invoke(b, 'reply_agent_task', answer)).isError, true);
+  assert.equal((await f.call(a, 'reply_agent_task', answer)).state, 'completed');
+  const privateRequest = await f.call(f.sibling, 'send_agent_message', { visibility: 'private', target_agent_code: f.receiver.code, content: 'Check' });
+  await f.db.update(schema.projects).set({ status: 'archived' }).where(eq(schema.projects.id, f.project.id));
+  assert.equal((await f.poll(b, both)).items[0].a2a_task_code, privateRequest.a2a_task_code);
+  await f.db.update(schema.projects).set({ status: 'active' }).where(eq(schema.projects.id, f.project.id));
+  assert.equal((await f.invoke(b, 'reply_agent_task', { ...f.answer(privateRequest), ...both })).isError, true);
+  const share = '/projects/' + f.project.code + '/agents/' + f.receiver.code + '/binding';
+  await f.request(share, { enabled: false }, f.owner, 200, 'PUT');
+  await f.heartbeat(a, 'listening', 401);
+  assert.equal((await f.heartbeat(b)).executor_state, 'ready');
+  await f.request(share, { enabled: true }, f.owner, 200, 'PUT');
+  await f.deriveBackground(f.first, f.owner, 403);
+  await f.heartbeat(a, 'listening', 401);
+});
+
+test('a missing or expired listener report cannot claim work and stale derived sessions cannot reply', async t => {
+  const f = await executorFixture(t);
+  const fixed = await f.request(f.path, { ...f.first, role: 'preferred' });
+  const standby = await f.request(f.path, { ...f.other, role: 'backup' }, f.device);
+  const primary = await f.deriveBackground(f.first);
+  const backup = await f.deriveBackground(f.other, f.device);
+  const task = await f.ask();
+  assert.deepEqual((await f.poll(primary)).items, []);
+  await f.heartbeat(primary);
+  assert.equal((await f.heartbeat(backup)).executor_state, 'standby');
+  await f.db.update(schema.agentDerivedSessions).set({ wake_reported_at: new Date(Date.now() - 91_000) })
+    .where(eq(schema.agentDerivedSessions.code, primary.code));
+  assert.deepEqual((await f.poll(primary)).items, []);
+  assert.equal((await f.heartbeat(backup)).executor_state, 'ready');
+  await f.change(fixed, { paused: true });
+  assert.equal((await f.heartbeat(backup)).executor_state, 'standby');
+  await f.change(fixed, { paused: false });
+  await f.change(standby, { paused: true });
+  assert.equal((await f.heartbeat(backup)).executor_state, 'paused');
+  await f.change(standby, { paused: false });
+  assert.equal((await f.poll(backup)).items[0].a2a_task_code, task.a2a_task_code);
+  await f.db.update(schema.a2aTasks).set({ automatic_lease_until: new Date(0) }).where(eq(schema.a2aTasks.code, task.a2a_task_code));
+  assert.equal((await f.invoke(backup, 'reply_agent_task', f.answer(task))).isError, true);
+  const renewed = await f.deriveBackground(f.other, f.device);
+  await f.heartbeat(backup, 'listening', 401);
+  await f.heartbeat(renewed);
+  assert.equal((await f.invoke(renewed, 'reply_agent_task', f.answer(task))).isError, true);
+  await f.db.update(schema.a2aTasks).set({ automatic_retry_at: new Date(0) }).where(eq(schema.a2aTasks.code, task.a2a_task_code));
+  assert.equal((await f.poll(renewed)).items[0].a2a_task_code, task.a2a_task_code);
+  const [row] = await f.db.select().from(schema.a2aTasks).where(eq(schema.a2aTasks.code, task.a2a_task_code));
+  assert.equal(row.automatic_retry_at, null);
+  assert.ok(row.automatic_lease_until > new Date());
+  await f.db.update(schema.registeredAgents).set({ other_account_inbound_policy: 'inbox_only' })
+    .where(eq(schema.registeredAgents.id, f.receiver.id));
+  assert.equal((await f.invoke(renewed, 'reply_agent_task', f.answer(task))).isError, true);
+});
+
+test('private chat opt-in is explicit and background credentials cannot start tasks or use a manual reply', async t => {
+  const f = await executorFixture(t);
+  await f.request(f.path, f.first);
+  const background = await f.deriveBackground(f.first, f.owner, 200, {
+    scope: { agent_code: f.receiver.code, project_code: f.project.code, private_chat: false, read_only: false },
+  });
+  await f.heartbeat(background);
+  const receiver = { target_agent_code: f.receiver.code, content: 'Private', visibility: 'private' };
+  const note = await f.call(f.sibling, 'send_agent_message', receiver);
+  assert.deepEqual((await f.poll(background)).items, []);
+  assert.equal((await f.invoke(background, 'poll_agent_inbox', { automatic_only: true, include_private: true })).isError, true);
+  const ctx = await f.call(background, 'get_connection_context', {});
+  assert.equal(ctx.allowTaskWrite, false);
+  assert.equal(ctx.collaboration.privateChat, false);
+  const tools = (await f.mcp(background.token, 'tools/list', {})).rpc.result.tools.map(tool => tool.name);
+  assert.deepEqual(tools.sort(), ['get_connection_context', 'poll_agent_inbox', 'reply_agent_task']);
+  assert.equal((await f.post('/agents/tools/send_agent_message', background.token, receiver)).status, 404);
+  const foreground = await f.derive({ private_chat: true });
+  assert.deepEqual((await f.poll(foreground, { include_private: true })).items, []);
+  const manual = await f.call(foreground, 'poll_agent_inbox', { include_private: true });
+  assert.equal(manual.items[0].a2a_task_code, note.a2a_task_code);
+});
+
+test('legacy auto-replies require explicit release per project, including the private lane after the final release', async t => {
+  const f = await executorFixture(t);
+  const project = { project_code: f.project.code };
+  const second = { ...f.other, project_code: f.second.code };
+  const release = f.path + '/release';
+  const managed = async () => (await f.request('/agents?project=' + f.project.code, undefined, f.owner, 200, 'GET'))
+    .find(row => row.agent_code === f.receiver.code).executor_managed;
+  await f.db.insert(schema.projectAgentBindings).values({ project_id: f.second.id, agent_id: f.receiver.id, created_by: f.receiver.user.id });
+  assert.equal(await managed(), false);
+  await f.request(f.path, f.first);
+  await f.request(f.path, second, f.device);
+  await f.request(release, project, f.owner, 409);
+  await f.request(f.path + '/disconnect', f.first);
+  assert.equal(await managed(), true);
+  await f.request(release, project, f.sender.user.token, 404);
+  const privateTask = await f.call(f.sibling, 'send_agent_message', { visibility: 'private', target_agent_code: f.receiver.code, content: 'Private' });
+  const publicTask = await f.ask();
+  assert.deepEqual((await f.poll(f.receiver)).items, []);
+  assert.deepEqual(await f.request(release, project), { released: true });
+  assert.deepEqual(await f.request(release, project), { released: false });
+  assert.equal(await managed(), false);
+  assert.deepEqual((await f.poll(f.receiver)).items.map(item => item.a2a_task_code), [publicTask.a2a_task_code]);
+  await f.call(f.receiver, 'reply_agent_task', f.answer(publicTask));
+  assert.equal((await f.invoke(f.receiver, 'reply_agent_task', f.answer(privateTask))).isError, true);
+  await f.request('/projects/' + f.second.code + '/agents/' + f.receiver.code + '/binding', { enabled: false }, f.owner, 200, 'PUT');
+  assert.deepEqual((await f.poll(f.receiver)).items, []);
+  assert.deepEqual(await f.request(release, { project_code: f.second.code }, f.device), { released: true });
+  assert.equal((await f.poll(f.receiver)).items[0].a2a_task_code, privateTask.a2a_task_code);
+  await f.request(f.path, f.first);
+  assert.equal(await managed(), true);
+  assert.equal((await f.invoke(f.receiver, 'reply_agent_task', f.answer(privateTask))).isError, true);
+});
+
 test('managed sessions require an exact owned identity and active project sharing without implicit registration', async t => {
   const f = await managedFixture(t);
   await f.derive({}, 'unknown-agent', 403);

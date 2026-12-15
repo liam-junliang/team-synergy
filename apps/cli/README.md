@@ -1,4 +1,8 @@
-# 记忆读取轮次
+# tsp CLI
+
+在 Agent 中心选择后台协作，使用 `tsp agent connect --background` 接入指定分身和执行器。服务由同版本的 `tspd` 运行。用 `tsp service status` 查看本机绑定，用 `tsp service doctor` 检查可用性。详见[接入、切换与断开说明](../../docs/91-agent-studio.md#用-tspd-在后台接收咨询)和[后台协作方案](../../docs/92-agent-background-collaboration.md)。
+
+## 记忆读取轮次
 
 同一问题需要多步取证时，可以用 `goal` 开始读取轮次。`tsp tools call` 和 stdio MCP 接受相同的工具名称和 JSON 参数。普通常识和算术可直接回答。单次读取可省略轮次参数，原有调用可沿用 `context_receipt`。
 
