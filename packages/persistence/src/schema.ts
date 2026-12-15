@@ -15,6 +15,7 @@ import {
   varchar,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
+import type { AgentSessionScope } from '@team-synergy/contracts';
 import { isoTimestamp } from './iso-timestamp.js';
 export * from './agent-work-schema.js';
 
@@ -844,6 +845,8 @@ export const registeredAgents = pgTable('registered_agents', {
   harness_kind: text('harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'remote_a2a', 'custom'] }).notNull().default('custom'),
   default_profile: text('default_profile', { enum: ['general', 'planner', 'builder', 'verifier'] }).notNull().default('general'),
   inbound_policy: text('inbound_policy', { enum: ['auto_readonly', 'confirm_write', 'inbox_only'] }).notNull().default('confirm_write'),
+  same_account_inbound_policy: text('same_account_inbound_policy', { enum: ['auto_readonly', 'confirm_write', 'inbox_only'] }),
+  other_account_inbound_policy: text('other_account_inbound_policy', { enum: ['auto_readonly', 'confirm_write', 'inbox_only'] }),
   skills_json: jsonb('skills_json').$type<string[]>().notNull().default([]),
   endpoint_url: text('endpoint_url'),
   inbound_token_hash: text('inbound_token_hash'),
@@ -863,6 +866,8 @@ export const registeredAgents = pgTable('registered_agents', {
   check('ck_registered_agents_harness', sql`${t.harness_kind} IN ('claudecode','codex','dsh','opencode','remote_a2a','custom')`),
   check('ck_registered_agents_profile', sql`${t.default_profile} IN ('general','planner','builder','verifier')`),
   check('ck_registered_agents_policy', sql`${t.inbound_policy} IN ('auto_readonly','confirm_write','inbox_only')`),
+  check('ck_registered_agents_same_account_policy', sql`${t.same_account_inbound_policy} IN ('auto_readonly','confirm_write','inbox_only')`),
+  check('ck_registered_agents_other_account_policy', sql`${t.other_account_inbound_policy} IN ('auto_readonly','confirm_write','inbox_only')`),
   check('ck_registered_agents_skills', sql`jsonb_typeof(${t.skills_json}) = 'array' AND octet_length(${t.skills_json}::text) <= 8192`),
   check('ck_registered_agents_persona', sql`char_length(${t.persona}) <= 1800 AND ${t.identity_revision} >= 1`),
   check('ck_registered_agents_portrait', sql`${t.portrait} BETWEEN 0 AND 3`),
@@ -915,6 +920,12 @@ export const projectAgentBindings = pgTable('project_agent_bindings', {
 export const agentDerivedSessions = pgTable('agent_derived_sessions', {
   id: identityId(),
   code: publicCode(),
+  managed_scope: jsonb('managed_scope').$type<AgentSessionScope>(),
+  harness_kind: text('harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'remote_a2a', 'custom'] }),
+  wake_status: text('wake_status', { enum: ['disabled', 'starting', 'listening', 'responding', 'manual',
+    'unsupported', 'unavailable', 'model_required', 'stopped'] }),
+  wake_reported_at: timestamp('wake_reported_at', { withTimezone: true }),
+  last_auto_reply_at: timestamp('last_auto_reply_at', { withTimezone: true }),
   principal_id: bigint('principal_id', { mode: 'bigint' }).notNull().references(() => users.id),
   device_id: bigint('device_id', { mode: 'bigint' }).notNull(),
   device_session_id: bigint('device_session_id', { mode: 'bigint' }).notNull(),
@@ -926,6 +937,9 @@ export const agentDerivedSessions = pgTable('agent_derived_sessions', {
   created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [
   ...codeConstraints('agent_derived_sessions', t),
+  check('ck_agent_derived_sessions_scope', sql`jsonb_typeof(${t.managed_scope}) = 'object' AND octet_length(${t.managed_scope}::text) <= 512`),
+  check('ck_agent_derived_sessions_harness', sql`${t.harness_kind} IN ('claudecode','codex','dsh','opencode','remote_a2a','custom')`),
+  check('ck_agent_derived_sessions_wake', sql`${t.wake_status} IN ('disabled','starting','listening','responding','manual','unsupported','unavailable','model_required','stopped')`),
   foreignKey({ name: 'fk_derived_session_agent_owner', columns: [t.agent_id, t.principal_id], foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }),
   foreignKey({ name: 'fk_derived_session_device_owner', columns: [t.device_id, t.principal_id], foreignColumns: [devices.id, devices.principal_id] }),
   foreignKey({ name: 'fk_derived_session_parent', columns: [t.device_session_id, t.device_id], foreignColumns: [deviceSessions.id, deviceSessions.device_id] }),
@@ -2322,6 +2336,7 @@ export const a2aTasks = pgTable('a2a_tasks', {
   task_payload_json: jsonb('task_payload_json').$type<Record<string, unknown>>().notNull().default({}),
   unread_by_target: boolean('unread_by_target').notNull().default(true),
   inbox_cursor_id: bigint('inbox_cursor_id', { mode: 'bigint' }).notNull().default(0n),
+  automatic_retry_at: timestamp('automatic_retry_at', { withTimezone: true }),
   created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [
@@ -2331,6 +2346,7 @@ export const a2aTasks = pgTable('a2a_tasks', {
   foreignKey({ name: 'fk_a2a_tasks_requester_agent_owner', columns: [t.requester_agent_id, t.requester_principal_id], foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }),
   foreignKey({ name: 'fk_a2a_tasks_target_agent_owner', columns: [t.target_agent_id, t.target_principal_id], foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }),
   index('idx_a2a_tasks_inbox').on(t.target_agent_id, t.unread_by_target, t.id),
+  index('idx_a2a_tasks_auto_retry').on(t.target_agent_id, t.automatic_retry_at).where(sql`${t.automatic_retry_at} IS NOT NULL`),
   index('idx_a2a_tasks_thread').on(t.thread_id),
   check('ck_a2a_tasks_kind', sql`${t.task_kind} IN ('readonly_consult','write_delegation','upstream_drift','excerpt_publish')`),
   check('ck_a2a_tasks_state', sql`${t.a2a_state} IN ('submitted','working','input-required','completed','failed','canceled','rejected')`),
@@ -2347,6 +2363,7 @@ export const a2aMessages = pgTable('a2a_messages', {
   sender_principal_id: bigint('sender_principal_id', { mode: 'bigint' }).references(() => users.id),
   sender_agent_id: bigint('sender_agent_id', { mode: 'bigint' }),
   sender_profile: text('sender_profile', { enum: ['general', 'planner', 'builder', 'verifier'] }),
+  sender_harness_kind: text('sender_harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'remote_a2a', 'custom'] }),
   content: text('content').notNull(),
   artifact_title: text('artifact_title'),
   artifact_code: text('artifact_code'),
@@ -2358,6 +2375,7 @@ export const a2aMessages = pgTable('a2a_messages', {
   created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [
   ...codeConstraints('a2a_messages', t),
+  check('ck_a2a_messages_sender_harness', sql`${t.sender_harness_kind} IN ('claudecode','codex','dsh','opencode','remote_a2a','custom')`),
   foreignKey({ name: 'fk_a2a_messages_task_thread', columns: [t.a2a_task_id, t.thread_id], foreignColumns: [a2aTasks.id, a2aTasks.thread_id] }),
   foreignKey({ name: 'fk_a2a_messages_sender_owner', columns: [t.sender_agent_id, t.sender_principal_id], foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }),
   uniqueIndex('uq_a2a_messages_sender_idempotency').on(t.sender_agent_id, t.idempotency_key)

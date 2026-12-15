@@ -35,6 +35,26 @@ async function fixture(t) {
   return { db, app, user, other, project, call, derive };
 }
 
+test('new inbound settings inherit legacy defaults and can be edited independently by the owner', async t => {
+  const { call } = await fixture(t);
+  const created = await call('POST', '/agents', 'alice-token', {
+    display_name: 'Receiver', inbound_policy: 'inbox_only', same_account_inbound_policy: 'auto_readonly',
+  });
+  assert.equal(created.statusCode, 201);
+  const { agent } = created.json().data;
+  assert.equal(agent.same_account_inbound_policy, 'auto_readonly');
+  assert.equal(agent.other_account_inbound_policy, 'inbox_only');
+  const path = '/agents/' + agent.agent_code;
+  const changes = { other_account_inbound_policy: 'confirm_write' };
+  assert.equal((await call('PATCH', path, 'bob-token', changes)).statusCode, 404);
+  assert.equal((await call('PATCH', path, 'alice-token', { same_account_inbound_policy: 'unknown' })).statusCode, 400);
+  const saved = await call('PATCH', path, 'alice-token', changes);
+  assert.equal(saved.statusCode, 200);
+  assert.equal(saved.json().data.inbound_policy, 'confirm_write');
+  assert.equal(saved.json().data.same_account_inbound_policy, 'auto_readonly');
+  assert.equal(saved.json().data.other_account_inbound_policy, 'confirm_write');
+});
+
 test('a name creates an independent identity and a versioned private runtime across devices', async t => {
   const { call, project, derive } = await fixture(t);
   const make = await call('POST', '/agents', 'alice-token', { display_name: '阿澈' });
@@ -77,6 +97,29 @@ test('a name creates an independent identity and a versioned private runtime acr
   assert.deepEqual((await read()).agreements, []);
   assert.equal((await call('PATCH', path, 'alice-token', { revoked: true })).statusCode, 200);
   assert.equal((await call('GET', view, 'alice-token')).statusCode, 404);
+});
+
+test('fleet exposes recent listener state only to its owner and never treats a heartbeat as a verified reply', async t => {
+  const { call, db, user } = await fixture(t);
+  const derive = await call('POST', '/agents/sessions/derive', 'alice-token', { handle: '@mia', harness_kind: 'dsh' });
+  const { session_token, session_code, agent, capabilities } = derive.json().data;
+  assert.equal(capabilities.wake_status, true);
+  const heart = payload => call('POST', '/agents/' + agent.agent_code + '/heartbeat', session_token, payload);
+  const fleet = async () => (await listOwnedAgents(db, user.code))[0].wake_clients;
+  assert.deepEqual(await fleet(), []);
+  for (const wake_status of ['model_required', 'listening']) {
+    assert.equal((await heart({ wake_status })).statusCode, 200);
+    const [client] = await fleet();
+    assert.deepEqual(client, { harness_kind: 'dsh', status: wake_status, last_heartbeat_at: client.last_heartbeat_at, last_auto_reply_at: null });
+    assert.ok(Number.isFinite(Date.parse(client.last_heartbeat_at)));
+  }
+  assert.equal((await heart({ wake_status: 'replied' })).statusCode, 400);
+  assert.equal((await heart({ last_auto_reply_at: new Date().toISOString() })).statusCode, 400);
+  assert.equal((await heart({})).statusCode, 200);
+  assert.deepEqual(await listOwnedAgents(db, 'B'.repeat(20)), []);
+  await db.update(schema.agentDerivedSessions).set({ wake_reported_at: new Date(Date.now() - 95_000) })
+    .where(eq(schema.agentDerivedSessions.code, session_code));
+  assert.deepEqual(await fleet(), []);
 });
 
 test('AC-S1-03 derived sessions isolate agents, renew only their own heartbeat and immediately follow parent revocation', async t => {

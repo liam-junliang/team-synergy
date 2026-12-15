@@ -59,6 +59,8 @@ function validCard(agent: Card) {
 }
 
 function AgentIdentity({ agent, avatar }: { agent: Card; avatar?: string }) {
+  // Project cards already carry the rule for the viewer. The private directory uses owner summaries.
+  const policy = 'same_account_inbound_policy' in agent ? agent.same_account_inbound_policy ?? agent.inbound_policy : agent.inbound_policy;
   return <div id={`collab-identity-${agent.agent_code}`} className="collab-directory-identity">
     <span aria-hidden="true">{avatar
       ? <img alt="" src={avatar} width="48" height="48" />
@@ -69,7 +71,7 @@ function AgentIdentity({ agent, avatar }: { agent: Card; avatar?: string }) {
       <code className="block text-xs text-slate-600">{agent.agent_code}</code>
       <p className="text-xs leading-5 text-slate-600">
         <span className={agent.online ? 'font-medium text-emerald-700' : ''}>{t(agent.online ? '在线' : '离线')}</span>
-        {' · '}{t(agentInboundPolicyLabels[agent.inbound_policy])}
+        {' · '}{t(agentInboundPolicyLabels[policy])}
       </p>
     </div>
   </div>;

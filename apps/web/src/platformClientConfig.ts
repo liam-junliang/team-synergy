@@ -31,11 +31,15 @@ export function remoteMcpEndpoint(config?: PlatformClientConfig, workspaceOrigin
   return null;
 }
 
-export function cliLoginCommand(config: PlatformClientConfig, currentOrigin: string): string {
+export function cliConnectionArguments(config: PlatformClientConfig, currentOrigin: string): string {
   const { webUrl, apiUrl } = clientConnectionUrls(config, currentOrigin);
   // These URL characters are safe as a single argument in both PowerShell and POSIX shells.
   // The server applies the same restriction when administrators save addresses.
   const safe = (value: string) => /^https?:\/\/[A-Za-z0-9._~:/%[\]-]+$/.test(value);
   if (!safe(apiUrl) || !safe(webUrl)) throw new Error('Invalid platform connection address');
-  return `tsp auth login --api ${apiUrl}${config.public_api_url || config.public_web_url ? ` --web ${webUrl}` : ''}\ntsp auth whoami`;
+  return `--api ${apiUrl}${config.public_api_url || config.public_web_url ? ` --web ${webUrl}` : ''}`;
+}
+
+export function cliLoginCommand(config: PlatformClientConfig, currentOrigin: string): string {
+  return `tsp auth login ${cliConnectionArguments(config, currentOrigin)}\ntsp auth whoami`;
 }

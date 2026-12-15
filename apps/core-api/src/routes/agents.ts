@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { generateToken } from '@team-synergy/application';
-import { CreateRegisteredAgentInputSchema, DeriveAgentSessionInputSchema, PublicCodeSchema, UpdateRegisteredAgentInputSchema } from '@team-synergy/contracts';
+import { AgentWakeStatusSchema, CreateRegisteredAgentInputSchema, DeriveAgentSessionInputSchema, PublicCodeSchema, UpdateRegisteredAgentInputSchema } from '@team-synergy/contracts';
 import { collaborationTools, DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { agentOwner, agentProjectAccess, deriveAgentSession, heartbeatAgent, insertAgent, listOwnedAgents, listProjectAgents, ownedAgentSummary, readAgentRuntime } from '../agent-identity.js';
@@ -79,7 +79,10 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, resourceUrl?: 
       const owner = await agentOwner(tx, principal);
       const owned = and(eq(agents.code, code), eq(agents.principal_id, owner.id));
       const revised = await prepareIdentityUpdate(tx, owner.id, code, { ...fields, skills, agreements, base_revision });
-      const [saved] = await tx.update(agents).set({ ...fields, skills_json: skills, agreements_json: agreements, updated_at: new Date(),
+      const [saved] = await tx.update(agents).set({
+        // The original single setting still updates both origins unless explicitly overridden.
+        ...(fields.inbound_policy ? { same_account_inbound_policy: null, other_account_inbound_policy: null } : {}),
+        ...fields, skills_json: skills, agreements_json: agreements, updated_at: new Date(),
         ...(revised ? { identity_revision: sql`${agents.identity_revision} + 1` } : {}),
         ...(revoked === undefined ? {} : { revoked_at: revoked ? sql`coalesce(${agents.revoked_at}, now())` : null }),
         ...(revoked ? { inbound_token_hash: null, webhook_secret_hash: null } : {}) })
@@ -124,13 +127,13 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, resourceUrl?: 
   }));
   app.post<{ Params: AgentParams }>('/agents/:agent_code/heartbeat', { bodyLimit: 1024 }, (request, reply) => response(reply, async () => {
     const code = PublicCodeSchema.parse(request.params.agent_code);
-    z.strictObject({}).parse(request.body ?? {});
+    const { wake_status } = z.strictObject({ wake_status: AgentWakeStatusSchema.optional() }).parse(request.body ?? {});
     const token = request.headers.authorization?.split(/\s+/)[1];
     if (!request.agentGrant?.agentCode || !token) throw new DomainError('unauthorized', '需要分身凭据');
     return db.transaction(async tx => {
       const grant = await resolveRemoteMcpGrant(tx, token, resourceUrl ?? request.agentResourceUrl ?? undefined);
       if (!grant?.agentCode) throw new DomainError('unauthorized', '需要有效分身凭据');
-      return heartbeatAgent(tx, grant, code, token);
+      return heartbeatAgent(tx, grant, code, token, wake_status);
     });
   }));
 }

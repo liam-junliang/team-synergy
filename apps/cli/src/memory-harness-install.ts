@@ -72,11 +72,11 @@ export function harnessRuntimePath(name: CaptureHarness | 'claudecode', explicit
   }
   return fail('memory_harness_runtime_missing', '未找到宿主运行文件；用 --runtime 指定已安装宿主的绝对入口。');
 }
-export function harnessRuntimeVersion(name: CaptureHarness, runtime: string) {
+export function harnessRuntimeVersion(name: CaptureHarness, runtime: string, timeout = 3000) {
   const useNode = /\.[cm]?js$/u.test(runtime) || name === 'opencode' && path.basename(runtime) === 'opencode';
   let output: string;
   try { output = execFileSync(useNode ? process.execPath : runtime, useNode ? [runtime, '--version'] : ['--version'],
-    { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8192 }).trim(); }
+    { encoding: 'utf8', timeout, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8192 }).trim(); }
   catch { return fail('memory_harness_runtime_unavailable', '宿主版本检测失败，未启用自动采集。'); }
   const version = output.match(/(?:^|\s)(\d+\.\d+\.\d+(?:-[\w.-]+)?)(?:\s|$)/u)?.[1];
   if (!version || !supportedHarnessVersions[name].includes(version)) fail('memory_harness_version_unsupported', '当前宿主版本未经采集格式验证，未启用自动采集。');

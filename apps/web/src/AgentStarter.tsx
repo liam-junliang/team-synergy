@@ -218,7 +218,7 @@ export interface ConnectionTarget {
   noProjects?: boolean;
   project?: ProjectSummary;
   agent?: Pick<RegisteredAgentSummary, 'agent_code' | 'display_name' | 'handle'> &
-    Partial<Pick<RegisteredAgentSummary, 'shared_project_codes' | 'revoked_at'>>;
+    Partial<Pick<RegisteredAgentSummary, 'shared_project_codes' | 'revoked_at' | 'harness_kind'>>;
   taskCode?: string;
   returnPath?: string;
   account?: string;
@@ -243,7 +243,7 @@ export function ConnectionCheck({ mode, account, noProjects, agent, project, tas
     ? code ? agentCollabWorkspacePath({ projectCode: code, agentReturnPath: returnPath }) : agentCollabWorkspacePath({}, { scope: 'private' })
     : safeAgentReturnPath(code ? returnPath : undefined, code);
   return <section id="connection-check" tabIndex={-1} className="ui-surface scroll-mt-3 space-y-3 focus-visible:outline-cyan-600 p-4 sm:p-5">
-    <h2 className="ui-section-title">3. {t('回到 Agent 做一次只读验证')}</h2>
+    <h2 className="ui-section-title">{!(mode === 'local' && agent && code) && '3. '}{t('回到 Agent 做一次只读验证')}</h2>
     <div className="space-y-1 rounded-lg bg-slate-50 px-3 py-2 text-sm leading-5 text-slate-700 [overflow-wrap:anywhere]">
       {account && <p><span className="ui-field-label inline">{t('核对账号')}</span> @{account}</p>}
       {agent && <p><span className="ui-field-label inline">{t('核对分身编码')}</span> <code>{agent.agent_code}</code></p>}

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { ListTasksRequest, Task } from '@a2a-js/sdk';
 import { schema } from '@team-synergy/persistence';
@@ -30,9 +30,119 @@ async function fixture(t) {
   const send = (extra = {}, parts) => sendAgentMessage(db, sender.grant, { projectCode: project.code, target_agent_code: recipient.agent.code,
     task_kind: 'readonly_consult', citations: [], content: 'Check these facts', ...extra }, parts);
   const poll = () => pollAgentInbox(db, recipient.grant, { limit: 10 });
+  const automatic = () => pollAgentInbox(db, recipient.grant, { limit: 1, automatic_only: true });
+  const expire = () => db.update(schema.a2aTasks).set({ automatic_retry_at: sql`now() - interval '1 second'` })
+    .where(isNotNull(schema.a2aTasks.automatic_retry_at));
   const taskByCode = async code => (await db.select().from(schema.a2aTasks).where(eq(schema.a2aTasks.code, code)))[0];
-  return { db, created_at, project, sender, recipient, actor, send, poll, taskByCode };
+  return { db, created_at, project, sender, recipient, actor, send, poll, automatic, expire, taskByCode };
 }
+
+test('a lost automatic claim gets one delayed redelivery to a single competing listener', async t => {
+  const f = await fixture(t);
+  const ask = await f.send();
+  const first = await f.automatic();
+  const claimed = await f.taskByCode(ask.a2a_task_code);
+  assert.equal(claimed.unread_by_target, false);
+  assert.ok(claimed.automatic_retry_at.getTime() > Date.now() + 120_000);
+  assert.deepEqual((await f.automatic()).items, []);
+  assert.equal((await f.automatic()).has_more, false);
+  await f.expire();
+  assert.deepEqual((await f.poll()).items, [], 'a manual poll must not steal an automatic retry');
+  const [one, two] = await Promise.all([f.automatic(), f.automatic()]);
+  assert.deepEqual([...one.items, ...two.items], first.items);
+  const retried = await f.taskByCode(ask.a2a_task_code);
+  assert.equal(retried.automatic_retry_at, null);
+  assert.equal(retried.inbox_cursor_id, claimed.inbox_cursor_id);
+  assert.equal(retried.unread_by_target, false);
+  await f.expire();
+  assert.deepEqual((await f.automatic()).items, [], 'a second lost response stays available for manual recovery only');
+  const reply = { a2a_task_code: ask.a2a_task_code, auto_reply_to: ask.message_code, content: 'Answer',
+    idempotency_key: randomUUID(), state: 'completed', citations: [] };
+  const send = () => replyAgentTask(f.db, f.recipient.grant, reply);
+  const [a, b] = await Promise.all([send(), send()]);
+  assert.deepEqual(a, b);
+  await assert.rejects(replyAgentTask(f.db, f.recipient.grant, { ...reply, idempotency_key: randomUUID() }),
+    { code: 'auto_reply_stale' });
+  assert.equal((await f.db.select().from(schema.a2aMessages)).length, 2);
+  assert.equal((await f.taskByCode(ask.a2a_task_code)).a2a_state, 'completed');
+});
+
+test('an automatic poll skips a locked retry without losing it or blocking newer requests', async t => {
+  const f = await fixture(t);
+  const stalled = await f.send();
+  await f.automatic();
+  await f.expire();
+  const fresh = await f.send();
+  const blocker = await f.db.$client.connect();
+  try {
+    await blocker.query('begin');
+    await blocker.query('select id from a2a_tasks where code=$1 for update', [stalled.a2a_task_code]);
+    const page = await Promise.race([f.automatic(), delay(5000, null, { ref: false })]);
+    assert.ok(page, 'the listener waited on a different claimant');
+    assert.deepEqual(page.items.map(item => item.a2a_task_code), [fresh.a2a_task_code]);
+  } finally {
+    await blocker.query('rollback');
+    blocker.release();
+  }
+  assert.deepEqual((await f.automatic()).items.map(item => item.a2a_task_code), [stalled.a2a_task_code]);
+  assert.deepEqual((await f.automatic()).items, []);
+});
+
+test('automatic retry follows only the newest unanswered request and never replays manual claims or replies', async t => {
+  const f = await fixture(t);
+  const manual = await f.send();
+  await f.poll();
+  assert.equal((await f.taskByCode(manual.a2a_task_code)).automatic_retry_at, null);
+  const ask = await f.send();
+  await f.automatic();
+  const reply = { a2a_task_code: ask.a2a_task_code, content: 'Which version?', state: 'input-required', citations: [] };
+  await replyAgentTask(f.db, f.recipient.grant, reply);
+  assert.equal((await f.taskByCode(ask.a2a_task_code)).automatic_retry_at, null);
+  await continueAgentTask(f.db, f.sender.grant, undefined, { taskId: ask.a2a_task_id, messageId: randomUUID(),
+    header: {}, content: 'Version 2', parts: [{ text: 'Version 2' }] });
+  const follow = await f.automatic();
+  assert.deepEqual(follow.items[0].messages.map(m => m.content), ['Version 2']);
+  await f.expire();
+  assert.deepEqual((await f.automatic()).items, follow.items);
+  const answered = await f.send();
+  await f.automatic();
+  await replyAgentTask(f.db, f.recipient.grant, { ...reply, a2a_task_code: answered.a2a_task_code,
+    auto_reply_to: answered.message_code, content: 'Done', state: 'completed' });
+  assert.equal((await f.taskByCode(answered.a2a_task_code)).automatic_retry_at, null);
+  await f.expire();
+  assert.deepEqual((await f.automatic()).items, []);
+});
+
+test('expired automatic claims recheck recipient access, origin policy, gates and human intervention', async t => {
+  const f = await fixture(t);
+  const ask = await f.send();
+  await f.automatic();
+  await f.expire();
+  const agent = f.recipient.agent;
+  const binding = enabled => f.db.update(schema.projectAgentBindings).set({ enabled }).where(eq(schema.projectAgentBindings.agent_id, agent.id));
+  const policy = value => f.db.update(schema.registeredAgents).set({ other_account_inbound_policy: value }).where(eq(schema.registeredAgents.id, agent.id));
+  const task = await f.taskByCode(ask.a2a_task_code);
+  const change = values => f.db.update(schema.a2aTasks).set(values).where(eq(schema.a2aTasks.id, task.id));
+  await binding(false);
+  assert.deepEqual((await f.automatic()).items, []);
+  await binding(true);
+  await policy('inbox_only');
+  assert.deepEqual((await f.automatic()).items, []);
+  await policy('auto_readonly');
+  await change({ gate_status: 'pending' });
+  assert.deepEqual((await f.automatic()).items, []);
+  await change({ gate_status: 'approved', task_kind: 'write_delegation' });
+  assert.deepEqual((await f.automatic()).items, []);
+  await change({ task_kind: 'readonly_consult', gate_status: 'not_required' });
+  assert.ok((await f.taskByCode(ask.a2a_task_code)).automatic_retry_at);
+  await f.db.insert(schema.a2aMessages).values({ thread_id: task.thread_id, sender_principal_id: agent.principal_id,
+    kind: 'human_note', content: 'I will handle it' });
+  assert.deepEqual((await f.automatic()).items, []);
+  await change({ unread_by_target: true });
+  assert.deepEqual((await f.automatic()).items, []);
+  assert.deepEqual((await f.poll()).items[0].messages.map(m => m.kind), ['human_note']);
+  assert.equal((await f.taskByCode(ask.a2a_task_code)).automatic_retry_at, null);
+});
 
 test('open inbox and A2A summaries recover linked tasks without one lookup per consultation', async t => {
   const f = await fixture(t);

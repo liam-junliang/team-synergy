@@ -278,7 +278,6 @@ export default {
   "任务采用的文档 · 第 {version} 版": "Task document · Version {version}",
   "当前文档，任务未固定版本": "Current document · No version pinned",
   "来源文档已变化，请按任务采用的版本核对。": "The source document has changed. Review the version used by the task.",
-  "自动应答需要保持 Agent 客户端运行并启用收件箱处理。写入仍需确认。": "Automatic replies need a running agent client with inbox handling enabled. Writes still require confirmation.",
   "无法确认此分身属于当前账号。请返回我的 Agent，核对分身是否可用。": "We could not confirm this agent belongs to the current account. Return to My agents to check its availability.",
   "复制分身编码": "Copy agent code",
   "接入此分身": "Connect this agent",

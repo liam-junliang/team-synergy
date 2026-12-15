@@ -500,12 +500,21 @@ test('a named local collaboration host keeps the selected identity and only uses
       connection: selected => createElement(AgentConnectionWorkspace, { user, project: current ?? undefined, route: path,
         setup: path.agentSetup, agent: selected, identityPaused: paused }),
     }, [
-      [['platform-client-config'], { api_url: 'https://example.test/api' }],
+      [['platform-client-config'], { public_api_url: 'https://example.test/api', public_web_url: 'https://example.test' }],
       [['agent-fleet', user.code, current?.code], [agent]],
       [['remote-mcp-connections', user.code], []],
     ]).split('role="dialog"').at(-1).replaceAll('&quot;', '"');
   };
   const html = open();
+  assert.match(html, /tsp agent connect --harness codex --project P-01 --agent "@user\/billing" --api https:\/\/example.test\/api --web https:\/\/example.test/);
+  assert.ok(html.includes('--agent-code ' + live.agent_code));
+  assert.match(html, /tsp agent doctor --harness codex/);
+  assert.match(html, /tsp agent disconnect --harness codex/);
+  assert.doesNotMatch(html, /--wake|--private-chat|--record-work/);
+  assert.match(open({ agent: { ...live, harness_kind: 'dsh' } }), /tsp agent connect --harness dsh --project P-01 --agent "@user\/billing"/);
+  const openCode = open({ agent: { ...live, harness_kind: 'opencode' } });
+  assert.match(openCode, /tsp agent connect --harness opencode --project P-01/);
+  assert.doesNotMatch(openCode, /name="wake"/);
   assert.match(html, /tsp auth whoami/);
   assert.match(html, /tsp mcp --agent "@user\/billing" --project P-01 --lock-project/);
   assert.match(html, /--read-only/);
@@ -518,17 +527,43 @@ test('a named local collaboration host keeps the selected identity and only uses
   assert.match(noRemote, /打开本地接入/);
   for (const agent of [{ ...live, revoked_at: '2026' }, { ...live, owner_user_code: 'other' },
     { ...live, handle: '@one;bad' }, { ...live, shared_in_current_project: false }]) {
-    assert.doesNotMatch(open({ agent }), /tsp mcp --agent|list_project_agents/);
+    assert.doesNotMatch(open({ agent }), /tsp agent connect|tsp mcp --agent|list_project_agents/);
   }
-  assert.doesNotMatch(open({ paused: true }), /tsp mcp --agent|list_project_agents/);
+  assert.doesNotMatch(open({ paused: true }), /tsp agent connect|tsp mcp --agent|list_project_agents/);
   const privatePath = routing.agentFleetWorkspacePath({}, { drawer: 'connect', setup: 'local', agentCode: live.agent_code });
   const personal = open({ url: privatePath, current: null });
   assert.match(personal, /tsp mcp --agent "@user\/billing"/);
   assert.match(personal, /打开内部对话/);
-  assert.doesNotMatch(personal, /--project P-01|list_project_agents|get_connection_context|poll_agent_inbox/);
+  assert.doesNotMatch(personal, /tsp agent connect|--project P-01|list_project_agents|get_connection_context|poll_agent_inbox/);
   i18n.setLocale('en-US', false);
   for (const page of [open(), open({ url: privatePath, current: null })])
     assert.doesNotMatch(page.replaceAll(project.name, ''), /[\u4e00-\u9fff]/);
+});
+
+test('quick setup needs separate consent for wake and private chats and clears both when switching clients', async () => {
+  const { CliConnectionGuide } = await vite.ssrLoadModule('/src/AgentWorkspace.tsx');
+  const agent = { agent_code: 'A-1', handle: '@user/billing', harness_kind: 'dsh', shared_project_codes: [project.code] };
+  const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children)] : [];
+  function setup(...actions) {
+    function Interact() {
+      const guide = CliConnectionGuide({ user: { code: 'U' }, agent, project });
+      const quick = nodes(guide).find(node => node.props.agent === agent && node.props.handle === agent.handle);
+      const content = quick.type(quick.props);
+      const action = actions.shift();
+      if (action === 'switch') nodes(content).find(node => node.type === 'select').props.onChange({ target: { value: 'claudecode' } });
+      else if (action) nodes(content).find(node => node.props.name === action).props.onChange({ target: { checked: true } });
+      return content;
+    }
+    return render(Interact, {}, [[['platform-client-config'], {}]]);
+  }
+  assert.match(setup('wake'), /--wake<\/code>/);
+  assert.match(setup('wake'), /DSH Web 中选择默认模型/);
+  assert.match(setup('private_chat'), /--private-chat<\/code>/);
+  assert.doesNotMatch(setup('private_chat'), /--wake/);
+  assert.match(setup('wake', 'private_chat'), /--wake --private-chat<\/code>/);
+  const switched = setup('wake', 'private_chat', 'switch');
+  assert.match(switched, /tsp agent connect --harness claudecode/);
+  assert.doesNotMatch(switched, /--wake|--private-chat|name="wake"/);
 });
 
 test('a private agent can verify its identity without a project or a side effect', async () => {

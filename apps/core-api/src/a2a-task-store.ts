@@ -41,7 +41,8 @@ function statusTime(task: Task) {
   return value;
 }
 
-async function appendMessage(db: AccessDb, row: TaskRow, agent: Agent, task: Task, message: Message, role: Role, protocol: ProtocolData) {
+async function appendMessage(db: AccessDb, row: TaskRow, agent: Agent, task: Task, message: Message, role: Role,
+  protocol: ProtocolData, harnessKind: RemoteMcpGrant['harnessKind']) {
   checkMessage(message, task, role);
   const content = messageText(message);
   const parts = wireParts(message);
@@ -57,6 +58,7 @@ async function appendMessage(db: AccessDb, row: TaskRow, agent: Agent, task: Tas
   }
   const [saved] = await db.insert(messages).values({ thread_id: row.thread.id, a2a_task_id: row.task.id,
     kind: 'agent_message', sender_agent_id: agent.id, sender_principal_id: agent.principal_id, sender_profile: agent.default_profile,
+    sender_harness_kind: harnessKind,
     idempotency_key: message.messageId, protocol_meta: role === Role.ROLE_AGENT ? 'a2a.reply' : null,
     content, parts_json: parts, citations_json: citations }).onConflictDoNothing().returning({ code: messages.code });
   if (!saved) throw conflict('Message ID is already in use');
@@ -134,7 +136,7 @@ export class PgAgentTaskStore implements TaskStore {
         if (row.task.requester_agent_id !== agent.id) throw forbidden();
         if (row.task.a2a_state === 'canceled') return;
         if (terminal.includes(row.task.a2a_state)) throw conflict('Task is already terminal');
-        await tx.update(tasks).set({ a2a_state: 'canceled', unread_by_target: false, updated_at: new Date(),
+        await tx.update(tasks).set({ a2a_state: 'canceled', unread_by_target: false, automatic_retry_at: null, updated_at: new Date(),
           gate_status: row.task.gate_status === 'pending' ? 'rejected' : row.task.gate_status }).where(eq(tasks.id, row.task.id));
         await tx.insert(messages).values({ thread_id: row.thread.id, a2a_task_id: row.task.id, kind: 'system_event', content: '协作请求已取消。' });
         await refreshThreadStatus(tx, row.thread.id);
@@ -157,7 +159,7 @@ export class PgAgentTaskStore implements TaskStore {
         if (existing) {
           if (existing.role !== message.role || !isDeepStrictEqual(wireParts(message), wireParts(existing))) throw conflict('Stored messages are immutable');
         } else {
-          await appendMessage(tx, row, agent, input, message, Role.ROLE_AGENT, protocol);
+          await appendMessage(tx, row, agent, input, message, Role.ROLE_AGENT, protocol, this.grant.harnessKind);
           known.set(message.messageId, message);
         }
       }
@@ -177,7 +179,7 @@ export class PgAgentTaskStore implements TaskStore {
       protocol.saveHash = hash;
       const payload = { ...row.task.task_payload_json, protocol };
       await checkJsonBudget(tx, payload);
-      await tx.update(tasks).set({ a2a_state: state, task_payload_json: payload, updated_at: statusTime(input) })
+      await tx.update(tasks).set({ a2a_state: state, automatic_retry_at: null, task_payload_json: payload, updated_at: statusTime(input) })
         .where(eq(tasks.id, row.task.id));
       await refreshThreadStatus(tx, row.thread.id);
     });
@@ -203,7 +205,7 @@ export class PgAgentTaskStore implements TaskStore {
     if (!row) throw conflict('Could not save task');
     if (first) protocol.headers = { [receipt.message_code]: header(first, row) };
     else protocol.bootstrap = receipt.message_code;
-    for (const message of input.history.slice(1)) await appendMessage(tx, row, agent, input, message, Role.ROLE_USER, protocol);
+    for (const message of input.history.slice(1)) await appendMessage(tx, row, agent, input, message, Role.ROLE_USER, protocol, this.grant.harnessKind);
     const payload = { ...row.task.task_payload_json, protocol };
     await checkJsonBudget(tx, payload);
     await tx.update(tasks).set({ task_payload_json: payload, updated_at: statusTime(input) }).where(eq(tasks.id, row.task.id));

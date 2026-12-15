@@ -3,7 +3,7 @@ import { agentDiscoveryPage, ListLocalAgentProjectsInput, PublicCodeSchema } fro
 import { DomainError } from '@team-synergy/domain';
 import { AgentToolInputError } from './agent-capabilities.js';
 import { createApiClient } from './api-client.js';
-import { localDeviceFingerprint, readInteractiveAuthConfig } from './auth-store.js';
+import { readInteractiveAuthConfig } from './auth-store.js';
 import { deviceLoginHelp } from './browser-auth.js';
 import { normalizeApiUrl } from './device-identity.js';
 import { configuredApiUrl } from './env.js';
@@ -27,15 +27,15 @@ export function createAgentConnection(options: { projectCode?: string; lockProje
       throw new DomainError('login_required', loginHelp + '登录后重试工具调用，无需重新配置 MCP。');
     }
     const api = normalizeApiUrl(auth.api_url);
-    const identity = createHash('sha256').update(JSON.stringify([api, auth.user_code,
-      localDeviceFingerprint(api, auth.device_token), auth.device_token])).digest('hex');
+    const identity = createHash('sha256').update(JSON.stringify([api, auth.user_code, auth.device_code,
+      auth.session_code, auth.session_code && auth.device_code ? undefined : auth.device_token])).digest('hex');
     if (accountIdentity && identity !== accountIdentity) throw new DomainError('memory_binding_changed', '登录身份已变化，请重启 Agent 工具连接');
     const envApi = configuredApiUrl();
     if (envApi && normalizeApiUrl(envApi) !== api) {
       throw new DomainError('memory_api_mismatch', 'API 地址与本机登录地址不一致');
     }
     accountIdentity ??= identity;
-    return { auth, api, client: createApiClient({ baseUrl: api, deviceToken: auth.device_token,
+    return { auth, api, client: createApiClient({ baseUrl: api, storedDeviceProfile: auth,
       redirect: 'error', requestTimeoutMs: 12000 }) };
   }
 
@@ -46,7 +46,7 @@ export function createAgentConnection(options: { projectCode?: string; lockProje
     }
     const selected = explicitProjectCode ?? options.projectCode;
     let context;
-    try { context = memoryContext(12000, selected, auth); }
+    try { context = memoryContext(12000, selected, auth, true); }
     catch (error) {
       if (defaultOwner && explicitProjectCode === undefined && error instanceof DomainError) {
         throw new DomainError('memory_binding_changed', '默认工作区或项目绑定已变化，请重启 Agent 工具连接');

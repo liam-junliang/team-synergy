@@ -11,8 +11,10 @@ import { AgentToolInputError, agentCapabilityDefinitions, agentRequiresMemoryTur
 import { createAgentConnection } from './agent-connection.js';
 import { readAuthConfig, readInteractiveAuthConfig } from './auth-store.js';
 import { MemoryTaskTurn, type RunToolMemoryTurn } from './memory-task.js';
-import { collaborationDefinitions, createCollaborationSession } from './collaboration-session.js';
-import { optionalAgent, type SelectedAgent } from './agent-persona.js';
+import { collaborationDefinitions, createCollaborationSession, validateCollaborationOptions } from './collaboration-session.js';
+import { optionalAgent, selectedAgent, type SelectedAgent } from './agent-persona.js';
+import { instanceHealth, instanceOptions, instanceReport, type ConnectionIssue } from './agent-instance.js';
+import { startCodexWake } from './codex-wake.js';
 import { personaTools } from './agent-persona-tools.js';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -217,7 +219,7 @@ export function localAgentCatalog(options: AgentToolOptions = {}, managedTask = 
 
 /** Both CLI and MCP call this session. Identity and working-context receipts are transport independent. */
 export function createAgentToolSession(options: AgentToolOptions = {}, task?: MemoryTaskTurn, readProfile = readInteractiveAuthConfig,
-  extraCatalog: Parameters<typeof searchAgentTools>[0] = []) {
+  extraCatalog: Parameters<typeof searchAgentTools>[0] = [], selected?: SelectedAgent) {
   const connection = createAgentConnection(options, readProfile);
   const strict = agentRequiresMemoryTurn(options);
   const receipts = new MemoryContextReceipts();
@@ -272,7 +274,8 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
       if (strict && strictModeHidden.has(name)) throw new AgentToolInputError('严格轮次请通过记忆简报、搜索或资料工具读取。');
       if (name === 'get_connection_context') {
         if (!record(args) || Object.keys(args).length) throw new AgentToolInputError('Expected empty connection context arguments');
-        return content(await connection.getContext());
+        const context = await connection.getContext();
+        return content({ ...(selected?.choice.instance && instanceReport(selected)), ...context });
       }
       if (name === 'list_projects') return content(await connection.listProjects(args));
       if (hasPlatformSkillCapability(name)) {
@@ -421,20 +424,61 @@ export function createAgentToolSession(options: AgentToolOptions = {}, task?: Me
   return session;
 }
 
-// An owner-selected workspace retains the ordinary device tools. Derive a
-// separate, short-lived agent credential only for the collaboration calls.
-function selectedWorkspaceSession(selected: SelectedAgent, options: AgentToolOptions) {
+function clientHarness(client: unknown) {
+  if (typeof client !== 'string') return;
+  switch (client.toLowerCase()) {
+    case 'codex': case 'codex_cli_rs': case 'codex-mcp-client': return 'codex';
+    case 'dsh': case 'dsh-mcp-client': return 'dsh';
+    case 'opencode': return 'opencode';
+    case 'claudecode': case 'claude-code': return 'claudecode';
+  }
+}
+
+// Only a configured host starts a heartbeat on initialization. An ordinary
+// workspace selection continues to derive on the first collaboration call.
+export function selectedWorkspaceSession(selected: SelectedAgent, options: AgentToolOptions) {
+  const host = selected.choice.instance;
   const projectCode = selected.choice.project_code ?? undefined;
-  const baseOptions = { ...options, projectCode };
+  const baseOptions = host ? instanceOptions(selected) : { ...options, projectCode };
   const personal = personaTools(selected, Boolean(options.readOnly));
   const collaboration = collaborationDefinitions(options);
   const extra = [...personal.map(tool => tool.definition), ...collaboration];
-  const device = createAgentToolSession(baseOptions, undefined, readAuthConfig,
-    extra.map(tool => ({ ...tool, module: localToolModule(tool.name) })));
+  const device = createAgentToolSession(baseOptions, undefined, selected.scope.readProfile,
+    extra.map(tool => ({ ...tool, module: localToolModule(tool.name) })), selected);
   let agent: Awaited<ReturnType<typeof createCollaborationSession>> | undefined;
+  let listener: ReturnType<typeof startCodexWake> | undefined;
+  let harness: ReturnType<typeof clientHarness>;
+  const derive = (health?: (state: 'online' | 'offline') => void) =>
+    createCollaborationSession(selected.choice.handle, { ...baseOptions, lockProject: true }, selected, { health, harness,
+      wake: !health || !host ? undefined : !host.wake ? 'disabled' : host.harness === 'codex' ? 'starting' : undefined });
   return {
     tools: [...listAgentTools(baseOptions), ...extra],
-    async close() { agent?.close(); await device.close(); },
+    async initialize(client: ReturnType<typeof clientHarness>) {
+      harness = client;
+      if (!host || agent) return;
+      const health = instanceHealth(selected, 'mcp');
+      let step: ConnectionIssue = 'identity';
+      try {
+        if (!(await selected.runtime()).project_bound) throw new DomainError('agent_project_unbound', '请确认项目共享范围。');
+        step = 'session';
+        agent = await derive(health.report);
+        step = 'tools';
+        await agent.call('list_project_agents', { limit: 1 });
+        health.report('online', true);
+        if (host.wake && host.harness === 'codex') {
+          const wake = instanceHealth(selected, 'wake');
+          listener = startCodexWake({ call: agent.call, automaticOnly: agent.automaticOnly, hostHome: host.home,
+            runtime: host.runtime, notify(status) { wake.report(status); agent?.setWakeStatus(status); } });
+        }
+      } catch (error) {
+        agent?.close();
+        agent = undefined;
+        if (error instanceof DomainError && ['agent_scope_unverified', 'agent_private_unsupported'].includes(error.code)) step = 'scope';
+        health.report('offline', false, step);
+        throw error;
+      }
+    },
+    async close() { listener?.close(); agent?.close(); await device.close(); },
     async resource(uri: string) {
       selected.check();
       const result = await device.resource(uri);
@@ -448,7 +492,7 @@ function selectedWorkspaceSession(selected: SelectedAgent, options: AgentToolOpt
       // The owner device supplies the regular local tools. Only named
       // collaboration calls use the independently scoped, derived token.
       const session = collaboration.some(tool => tool.name === name)
-        ? agent ??= await createCollaborationSession(selected.choice.handle, { ...baseOptions, lockProject: true }, selected)
+        ? agent ??= await derive()
         : device;
       const result = await session.call(name, input);
       selected.check();
@@ -458,12 +502,22 @@ function selectedWorkspaceSession(selected: SelectedAgent, options: AgentToolOpt
 }
 
 // MCP stdio uses newline-delimited JSON-RPC. Stdout contains protocol frames only.
-export async function serveMemoryMcp(options: AgentToolOptions & { agent?: string; memoryTaskId?: string; memoryTaskNeeds?: string } = {}) {
+export async function serveMemoryMcp(options: AgentToolOptions & { agent?: string; instance?: string; memoryTaskId?: string; memoryTaskNeeds?: string } = {}) {
+  const managed = options.instance === undefined ? undefined : selectedAgent(readAuthConfig, options.instance);
+  if (managed) {
+    if (options.agent !== undefined || options.projectCode || options.readOnly || options.lockProject || options.requireMemoryTurn ||
+        options.personalManagement || options.allowPersonalExperienceWrite || options.allowProjectExperienceWrite ||
+        options.memoryTaskId || options.memoryTaskNeeds || process.env.TSP_MEMORY_TASK_ID) {
+      throw new DomainError('agent_options_conflict', '专属客户端使用保存的分身及接入选项，不能临时覆盖。');
+    }
+    options = instanceOptions(managed);
+  }
   const handle = options.agent ?? (process.env.TSP_AGENT_SESSION_TOKEN ? process.env.TSP_AGENT_HANDLE : undefined);
   if (!handle && (options.agent !== undefined || process.env.TSP_AGENT_SESSION_TOKEN)) {
     throw new DomainError('invalid_agent_handle', '请提供当前分身的 --agent 名称或 TSP_AGENT_HANDLE。');
   }
   const strict = !!handle || agentRequiresMemoryTurn(options);
+  if (handle) validateCollaborationOptions(handle, options);
   const taskId = options.memoryTaskId ?? process.env.TSP_MEMORY_TASK_ID;
   if (taskId !== undefined && (!strict || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/u.test(taskId))) {
     throw new DomainError('memory_task_invalid', '单题任务需要简短的任务 ID 和严格轮次模式。');
@@ -474,11 +528,11 @@ export async function serveMemoryMcp(options: AgentToolOptions & { agent?: strin
     throw new DomainError('memory_task_invalid', '指定取证要求时需要单题任务，类型支持 project_original 和 personal_preference。');
   }
   const task = taskId === undefined ? undefined : new MemoryTaskTurn(needs.data);
-  const collaboration = handle ? await createCollaborationSession(handle, options) : undefined;
-  const selected = !handle && !task ? optionalAgent(options.projectCode) : undefined;
+  let collaboration: Awaited<ReturnType<typeof createCollaborationSession>> | undefined;
+  const selected = managed ?? (!handle && !task ? optionalAgent(options.projectCode) : undefined);
   const workspace = selected && selectedWorkspaceSession(selected, options);
   // Host stdio stays pinned to its configured device profile, independent of shell overrides.
-  const session = collaboration ?? workspace ?? createAgentToolSession(options, task, readAuthConfig);
+  const session = workspace ?? createAgentToolSession(options, task, readAuthConfig);
   let initialized = false;
   const reply = (id: unknown, fields: Record<string, unknown>) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...fields }) + '\n');
   const fail = (id: unknown, code: number, message: string) => reply(id, { error: { code, message } });
@@ -493,11 +547,20 @@ export async function serveMemoryMcp(options: AgentToolOptions & { agent?: strin
     const id = msg.id, params = record(msg.params) ? msg.params : {};
     if (msg.method === 'initialize') {
       if (typeof params.protocolVersion !== 'string') { fail(id, -32602, 'Missing protocolVersion'); return; }
+      if (!initialized) {
+        const harness = clientHarness(record(params.clientInfo) ? params.clientInfo.name : undefined);
+        if (handle) collaboration = await createCollaborationSession(handle, options, undefined, { harness });
+        else if (managed) {
+          try { await workspace?.initialize(harness); }
+          catch (error) { fail(id, -32002, error instanceof DomainError ? error.code : 'agent_init_failed'); return; }
+        } else await workspace?.initialize(harness);
+      }
       initialized = true;
       reply(id, { result: { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
         capabilities: { tools: {}, ...(!strict ? { resources: {} } : {}) }, serverInfo: { name: collaboration ? 'tsp-agent' : 'tsp-memory', version: '0.3.1' },
         instructions: collaboration?.instructions ?? [
           ...(workspace ? ['当前工作区已选择 Agent。用 get_agent_runtime 核对人格和技能清单，按需用 get_agent_skill 读说明或用 resume_agent_work 接续工作。技能与记忆不授予操作权限。'] : []),
+          ...(managed?.choice.instance?.privateChat ? ['可处理本人分身私聊。发送私聊时使用 visibility="private" 并省略 projectCode。'] : []),
           ...(options.readOnly ? ['该 MCP 仅提供只读检索。'] : []),
           '查找本连接的工具时可调用 search_tools，传完整工具名和 includeSchema=true 可获取单项输入定义。',
           options.lockProject && options.projectCode ? '此连接固定当前项目。用 get_connection_context 核实账号和项目，后续调用沿用此项目。'
@@ -522,7 +585,7 @@ export async function serveMemoryMcp(options: AgentToolOptions & { agent?: strin
       catch (error) { fail(id, -32603, error instanceof DomainError ? error.code : 'memory_read_failed'); }
     } else if (msg.method === 'tools/call') {
       if (typeof params.name !== 'string') { fail(id, -32602, 'Expected a tool name'); return; }
-      try { reply(id, { result: await session.call(params.name, params.arguments) }); }
+      try { reply(id, { result: await (collaboration ?? session).call(params.name, params.arguments) }); }
       catch (error) {
         if (error instanceof AgentToolInputError) fail(id, -32602, error.message);
         else reply(id, { result: { isError: true, content: [{ type: 'text', text: error instanceof DomainError ? error.code + ': ' + error.message : 'agent_tool_failed' }] } });
@@ -531,16 +594,17 @@ export async function serveMemoryMcp(options: AgentToolOptions & { agent?: strin
   }
   process.stdin.setEncoding('utf8');
   let pending = '';
-  for await (const chunk of process.stdin) {
-    pending += chunk;
-    let end: number;
-    while ((end = pending.indexOf('\n')) >= 0) {
-      if (end > 65536) throw new DomainError('mcp_frame_too_large', 'MCP 消息超出上限');
-      const line = pending.slice(0, end); pending = pending.slice(end + 1);
-      if (line.trim()) await frame(line);
+  try {
+    for await (const chunk of process.stdin) {
+      pending += chunk;
+      let end: number;
+      while ((end = pending.indexOf('\n')) >= 0) {
+        if (end > 65536) throw new DomainError('mcp_frame_too_large', 'MCP 消息超出上限');
+        const line = pending.slice(0, end); pending = pending.slice(end + 1);
+        if (line.trim()) await frame(line);
+      }
+      if (pending.length > 65536) throw new DomainError('mcp_frame_too_large', 'MCP 消息超出上限');
     }
-    if (pending.length > 65536) throw new DomainError('mcp_frame_too_large', 'MCP 消息超出上限');
-  }
-  if (pending.trim()) await frame(pending);
-  await session.close();
+    if (pending.trim()) await frame(pending);
+  } finally { collaboration?.close(); await session.close(); }
 }

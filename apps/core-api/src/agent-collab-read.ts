@@ -155,7 +155,7 @@ export async function threadDetail(db: AccessDb, actor: Actor, thread: Thread): 
   if (!summary) throw new DomainError('not_found', '协作线程不存在');
   const messages = await rows<CollabMessageItem>(db, sql`select m.code as message_code, m.kind, u.code as sender_user_code,
     coalesce(sender.display_name, u.display_name, 'Team Synergy') as sender_display_name, sender.code as sender_agent_code,
-    sender.handle as sender_agent_handle, sender.harness_kind as sender_harness_kind, m.sender_profile, m.content,
+    sender.handle as sender_agent_handle, coalesce(m.sender_harness_kind, sender.harness_kind) as sender_harness_kind, m.sender_profile, m.content,
     m.artifact_title, m.artifact_code, m.citations_json as citations, m.protocol_meta, m.base_snapshot, to_jsonb(m.created_at) as created_at,
     case when d.id is not null then jsonb_build_object('a2a_task_code', d.code, 'target_agent_code', target.code,
       'target_agent_handle', target.handle, 'target_owner_user_code', recipient.code, 'task_kind', d.task_kind, 'gate_status', d.gate_status,

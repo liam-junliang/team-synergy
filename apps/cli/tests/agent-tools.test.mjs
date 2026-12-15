@@ -115,6 +115,12 @@ test('AC-S1-03 tsp mcp --agent isolates the four collaboration tools and keeps t
   assert.equal(observed[5].input.idempotency_key, 'reply-1');
   assert.equal(JSON.stringify(frames).includes('derived-only-secret'), false);
   assert.equal(readFileSync(path.join(f.cwd, '..', 'account', 'auth.json'), 'utf8').includes('derived-only-secret'), false);
+  for (const [name, expected] of [['codex', 'codex'], ['dsh-mcp-client', 'dsh'], ['unknown-tool', undefined]]) {
+    const input = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', clientInfo: { name } } };
+    const result = await f.command(['mcp', '--agent', '@alice/codex'], JSON.stringify(input) + '\n');
+    assert.equal(result.code, 0, result.err);
+    assert.equal(observed.at(-2).input.harness_kind, expected);
+  }
 });
 
 test('local collaboration separates directory-only sessions, explicit project selection, device commands and standard stdio', async t => {

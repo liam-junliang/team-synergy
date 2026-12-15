@@ -13,7 +13,7 @@ import { AgentUsageGuide } from './AgentUsageGuide';
 import { CliInstaller } from './CliInstaller';
 import { SkillsWorkbench, SkillSyncCommands, type SkillLibraryTab } from './SkillsWorkbench';
 import { CopyCommand, SkillError } from './SkillShared';
-import { clientConnectionUrls, cliLoginCommand, remoteMcpEndpoint, getPlatformClientConfig, PLATFORM_CLIENT_CONFIG_QUERY_KEY } from './platformClientConfig';
+import { clientConnectionUrls, cliConnectionArguments, cliLoginCommand, remoteMcpEndpoint, getPlatformClientConfig, PLATFORM_CLIENT_CONFIG_QUERY_KEY } from './platformClientConfig';
 import { RemoteMcpConnectionGuide } from './RemoteMcpConnectionGuide';
 import { McpConsentWorkspace } from './McpConsentWorkspace';
 import { PluginWorkbench } from './PluginWorkbench';
@@ -68,7 +68,9 @@ export function AgentConnectionWorkspace({ user, project, projects, discovery, r
   if (agent) return <>
     <div className="mb-4 flex min-w-0 flex-wrap items-center gap-3">
       <AgentChannelChoice ref={channels} selected={mode} onChange={switchMode} localLabel={t('本机分身')} />
-      <span className="text-sm text-slate-600 [overflow-wrap:anywhere]">{agent.display_name} · {agent.handle}</span>
+      <span className="text-sm text-slate-600 [overflow-wrap:anywhere]">
+        {agent.display_name} · {agent.handle}{current && <> · {current.name}</>}
+      </span>
     </div>
     {mode === 'remote'
       ? <RemoteMcpConnectionGuide key={agent.agent_code} identityPaused={identityPaused} accountCode={user.code}
@@ -106,6 +108,55 @@ export function AgentConnectionWorkspace({ user, project, projects, discovery, r
   </>;
 }
 
+function QuickAgentConnection({ agent, projectCode, handle, addresses }: {
+  agent: NonNullable<ConnectionTarget['agent']>; projectCode: string; handle: string; addresses: string;
+}) {
+  const [harness, setHarness] = useState(() => localHarnesses.find(item => item.value === agent.harness_kind)?.value ?? 'codex');
+  const [wake, setWake] = useState(false);
+  const [privateChat, setPrivateChat] = useState(false);
+  const canWake = harness === 'codex' || harness === 'dsh';
+  const command = `tsp agent connect --harness ${harness} --project ${projectCode} --agent "${handle}" ${addresses} --agent-code ${agent.agent_code}`
+    + (canWake && wake ? ' --wake' : '') + (privateChat ? ' --private-chat' : '');
+  return <section className="ui-surface space-y-3 p-4 sm:p-5">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="ui-section-title">{t('一键接入分身')}</h2>
+      <label className="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-2 text-sm font-medium text-slate-700 sm:w-auto sm:grid-cols-[auto_9rem]">
+        {t('Agent 客户端')}
+        <select className="form-control min-w-0" value={harness} onChange={event => {
+          setHarness(event.target.value as typeof harness);
+          setWake(false);
+          setPrivateChat(false);
+        }}>
+          {localHarnesses.map(item => <option key={item.value} value={item.value}>{item.value === 'dsh' ? 'DSH Web' : item.label}</option>)}
+        </select>
+      </label>
+    </div>
+    <p className="text-sm leading-6 text-slate-700">{t('在项目目录运行。CLI 和本地 MCP 共用设备登录，首次使用会引导你授权。')}</p>
+    <div className="space-y-2 text-sm text-slate-700">
+      {canWake && <label className="flex items-start gap-2">
+        <input type="checkbox" name="wake" className="mt-0.5 size-4 shrink-0 accent-cyan-700" checked={wake} onChange={event => setWake(event.target.checked)} />
+        {t('启用自动唤醒（{host}）', { host: harness === 'dsh' ? 'DSH Web' : 'Codex' })}
+      </label>}
+      {wake && canWake && <p className="ui-help pl-6">{t(harness === 'dsh'
+        ? '请在 DSH Web 中选择默认模型并保持运行。'
+        : '请先登录 Codex CLI，并保持本地 MCP 进程运行。')}</p>}
+      <label className="flex items-start gap-2">
+        <input type="checkbox" name="private_chat" className="mt-0.5 size-4 shrink-0 accent-cyan-700" checked={privateChat} onChange={event => setPrivateChat(event.target.checked)} />
+        {t('同时允许与本账号的其他分身私聊（不限当前项目）')}
+      </label>
+    </div>
+    <CopyCommand command={command} copyLabel={t('复制接入命令')} />
+    <p className="ui-help">{t('接入后请启动或重启客户端。在线仅表示最近收到心跳。启用唤醒后，只会自动回复收件规则允许的只读咨询。')}</p>
+    <details className="space-y-2">
+      <summary className="cursor-pointer text-sm font-semibold text-cyan-800">{t('检查或断开本机连接')}</summary>
+      <p className="ui-help">{t('检查当前分身、心跳和监听状态。遇到已有配置冲突时，先核对配置再决定是否切换。')}</p>
+      <CopyCommand command={'tsp agent doctor --harness ' + harness} />
+      <p className="ui-help">{t('要断开所选客户端的本机接入，请单独运行下方命令。')}</p>
+      <CopyCommand command={'tsp agent disconnect --harness ' + harness} />
+    </details>
+  </section>;
+}
+
 function LocalCollaborationSetup({ agent, project, ...target }: ConnectionTarget & {
   agent: NonNullable<ConnectionTarget['agent']>;
 }) {
@@ -115,13 +166,19 @@ function LocalCollaborationSetup({ agent, project, ...target }: ConnectionTarget
     return <p role="alert" className="ui-surface p-4 text-sm">{t('请返回我的 Agent，核对分身名称、状态和项目共享范围。')}</p>;
   }
   const command = 'tsp mcp --agent "' + parsed.data + '"' + (projectCode ? ' --project ' + projectCode + ' --lock-project' : '');
-  return <ConnectionCheck {...target} mode="local" agent={agent} project={project}>
+  const manual = <div className="space-y-2">
     <p className="ui-help">{t('在支持 stdio 的 MCP 客户端里添加下方启动命令。若已接入，直接核对客户端里的分身编码和工具。')}</p>
     <CopyCommand command={command} />
     <p className="ui-help">{t(projectCode
       ? '这条命令固定当前项目。只需查目录时，在末尾加 --read-only。只读会话无法收发消息。'
       : '私聊时不要指定项目。先在网页确认对方是本账号下另一个分身，发送前再次核对目标。')}</p>
-    <p className="ui-help">{t('这条带 --agent 的命令只提供协作工具。如需同时使用人格、技能和记忆，请在「我的 Agent → 本地 Codex」中连接工作区。')}</p>
+    <p className="ui-help">{t('这条带 --agent 的命令只提供协作工具。如需同时使用人格、技能和记忆，请在「我的 Agent → 本机接入」中连接 Codex 工作区。')}</p>
+  </div>;
+  return <ConnectionCheck {...target} mode="local" agent={agent} project={project}>
+    {projectCode ? <details className="space-y-2">
+      <summary className="cursor-pointer text-sm font-semibold text-cyan-800">{t('高级选项：手动配置 stdio')}</summary>
+      {manual}
+    </details> : manual}
   </ConnectionCheck>;
 }
 
@@ -134,10 +191,9 @@ export function CliConnectionGuide({ user, project, taskCode, returnPath, teamCo
   const projectCode = project?.status === 'active' ? safeCode(project.code) : undefined;
   const capturePanel = <LocalAgentSetup key={`${user.code}:${projectCode ?? ''}`} accountCode={user.code} projectCode={projectCode}
     teamCode={projectCode ? teamCode : undefined} agentReturnPath={projectCode ? returnPath : undefined} expanded={captureSetup} />;
-  return <div className="grid items-start gap-4 lg:grid-cols-2">
-    {captureSetup && <div className="min-w-0 lg:col-span-2">{capturePanel}</div>}
-    <div className="min-w-0 space-y-4">
-      <JumpToConnectionCheck />
+  const agent = verification.agent;
+  const handle = AgentHandleSchema.safeParse(agent?.handle);
+  const setup = <>
       <CliInstaller apiUrl={apiUrl} onRemoteSetup={!captureSetup && remoteMcpEndpoint(settings.data, currentOrigin) ? onRemoteSetup : undefined} />
       <section className="ui-surface p-4 sm:p-5">
         <h2 className="ui-section-title">2. {t('授权本机设备')}</h2>
@@ -151,6 +207,18 @@ export function CliConnectionGuide({ user, project, taskCode, returnPath, teamCo
           <p className="mt-2 text-xs leading-5 text-slate-500">{t('tsp doctor 会一次检查可执行文件路径、PATH 重复项、登录凭据与平台接口连通耗时。')}</p>
         </div>
       </section>
+  </>;
+  return <div className="grid items-start gap-4 lg:grid-cols-2">
+    {captureSetup && <div className="min-w-0 lg:col-span-2">{capturePanel}</div>}
+    <div className="min-w-0 space-y-4">
+      {projectCode && agent && !agent.revoked_at && safeCode(agent.agent_code) && agent.shared_project_codes?.includes(projectCode) && handle.success ? <>
+        <QuickAgentConnection key={[user.code, projectCode, agent.agent_code, agent.harness_kind].join(':')}
+          agent={agent} projectCode={projectCode} handle={handle.data} addresses={cliConnectionArguments(settings.data, currentOrigin)} />
+        <details className="space-y-3">
+          <summary className="cursor-pointer text-sm font-semibold text-cyan-800">{t('安装 tsp 或单独授权设备')}</summary>
+          {setup}
+        </details>
+      </> : <><JumpToConnectionCheck />{setup}</>}
     </div>
     <div className="min-w-0 space-y-4">
       {verification.agent ? <LocalCollaborationSetup {...verification} agent={verification.agent} project={project} returnPath={returnPath} /> : <>

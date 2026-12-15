@@ -1,9 +1,12 @@
 import { spawn } from 'node:child_process';
+import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DomainError } from '@team-synergy/domain';
 import { secureDeviceRenewalEndpoint, type DeviceSessionReceipt } from '@team-synergy/contracts/device-session';
 import { createApiClient, type ApiResult } from './api-client.js';
-import { normalizeApiUrl, type DeviceIdentity } from './device-identity.js';
+import { normalizeApiUrl, readOrCreateDeviceIdentity, type DeviceIdentity } from './device-identity.js';
+import { readInteractiveAuthConfig, saveAuthConfig } from './auth-store.js';
+import { configuredApiUrl } from './env.js';
 
 export interface CliLoginResult extends DeviceSessionReceipt { device_code: string; user_code: string; device_name: string }
 interface DeviceGrant { device_code: string; user_code: string; expires_in: number; interval: number }
@@ -11,6 +14,30 @@ interface DeviceGrant { device_code: string; user_code: string; expires_in: numb
 export const deviceLoginStep = '复制并执行网页「接入 Agent → 本地 CLI」的授权命令。网页与 API 分开部署时保留 --web。';
 export const deviceLoginExample = 'tsp auth login --api API_URL --web WEB_URL';
 export const deviceLoginHelp = deviceLoginStep + '示例 ' + deviceLoginExample + '。';
+
+export async function saveLogin(apiUrl: string, result: CliLoginResult, firstLogin = false) {
+  await saveAuthConfig({
+    api_url: apiUrl, device_token: result.device_token, user_code: result.user_code,
+    device_name: result.device_name, device_code: result.device_code, session_code: result.session_code,
+    session_expires_at: result.session_expires_at, access_expires_at: result.access_expires_at, refresh_token: result.refresh_token,
+  }, firstLogin ? null : undefined);
+}
+
+export async function ensureDeviceLogin(apiUrl?: string, web?: string, noBrowser?: boolean) {
+  const prior = readInteractiveAuthConfig();
+  const env = configuredApiUrl();
+  const url = apiUrl ?? prior?.api_url ?? env;
+  if (!url) throw new DomainError('login_required', deviceLoginHelp);
+  const api = normalizeApiUrl(url);
+  if ((prior && normalizeApiUrl(prior.api_url) !== api) || (env && normalizeApiUrl(env) !== api)) {
+    throw new DomainError('memory_api_mismatch', '接入地址与当前设备登录或环境设置不一致，请先核对平台地址。');
+  }
+  if (prior?.device_token) return;
+  const identity = readOrCreateDeviceIdentity(api);
+  const result = await loginThroughBrowser({ api, name: hostname(), identity, web, noBrowser });
+  if (!result.ok) throw new DomainError(result.error.code, result.error.message);
+  await saveLogin(api, result.data, true);
+}
 
 export function verificationUrl(apiUrl: string, userCode: string, webUrl?: string): string {
   const url = new URL(normalizeApiUrl(webUrl ?? apiUrl));

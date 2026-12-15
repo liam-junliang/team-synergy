@@ -1,6 +1,6 @@
 import {
   AGENT_HARNESS_KINDS, AGENT_INBOUND_POLICIES, AGENT_PROFILES, CreateRegisteredAgentInputSchema,
-  type AgentHarnessKind, type AgentInboundPolicy, type AgentProfile, type CreateRegisteredAgentInput,
+  type AgentHarnessKind, type AgentInboundPolicy, type AgentProfile, type CreateRegisteredAgentInput, type RegisteredAgentSummary,
 } from '../../../packages/contracts/src/agent-network';
 import { useId, useRef, useState } from 'react';
 import { t } from './i18n';
@@ -29,6 +29,12 @@ export const agentInboundPolicyLabels: Record<AgentInboundPolicy, string> = {
 
 export const agentFieldClass = 'form-control mt-1 block min-w-0';
 
+export const agentPolicySources = {
+  same_account_inbound_policy: '我的其他 Agent',
+  other_account_inbound_policy: '其他用户的 Agent',
+} as const;
+export type AgentPolicySource = keyof typeof agentPolicySources;
+
 export function readAgentRegistration(form: HTMLFormElement): CreateRegisteredAgentInput | null {
   const fields = new FormData(form);
   const parsed = CreateRegisteredAgentInputSchema.safeParse({
@@ -38,14 +44,36 @@ export function readAgentRegistration(form: HTMLFormElement): CreateRegisteredAg
     portrait: fields.get('agent_portrait') ? Number(fields.get('agent_portrait')) : undefined,
     harness_kind: fields.get('agent_harness_kind') ?? undefined,
     default_profile: fields.get('agent_default_profile') ?? undefined,
-    inbound_policy: fields.get('agent_inbound_policy') ?? undefined,
+    same_account_inbound_policy: fields.get('agent_same_account_inbound_policy') ?? undefined,
+    other_account_inbound_policy: fields.get('agent_other_account_inbound_policy') ?? undefined,
     skills: String(fields.get('agent_skills') ?? '').split(/[,，]/).map(skill => skill.trim()).filter(Boolean),
   });
   return parsed.success ? parsed.data : null;
 }
 
-export function AgentPolicyHint() {
-  return <p className="ui-help">{t('自动应答需要保持 Agent 客户端运行并启用收件箱处理。写入仍需确认。')}</p>;
+export function AgentHarnessOptions() {
+  return AGENT_HARNESS_KINDS.map(kind => <option key={kind} value={kind}>{t(agentHarnessLabels[kind])}</option>);
+}
+
+export function AgentRequestPolicies({ agent, disabled, onChange }: {
+  agent?: RegisteredAgentSummary;
+  disabled?: boolean;
+  onChange?: (source: AgentPolicySource, value: AgentInboundPolicy) => void;
+}) {
+  return <fieldset className="min-w-0 space-y-2 sm:col-span-2" disabled={disabled}>
+    <legend className="text-sm font-semibold text-slate-900">{t('如何接收请求')}</legend>
+    <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,15rem),1fr))] gap-3">
+      {(Object.keys(agentPolicySources) as AgentPolicySource[]).map(source => <label key={source} className="min-w-0 text-sm font-medium text-slate-700">
+        {t(agentPolicySources[source])}
+        <select className={agentFieldClass} name={'agent_' + source}
+          value={agent ? agent[source] ?? agent.inbound_policy : undefined} defaultValue={agent ? undefined : 'confirm_write'}
+          onChange={event => onChange?.(source, event.target.value as AgentInboundPolicy)}>
+          <AgentInboundPolicyOptions />
+        </select>
+      </label>)}
+    </div>
+    {!agent?.revoked_at && <p className="ui-help">{t('同账号规则也适用于项目协作。在线仅表示最近收到心跳。自动应答需要客户端处理收件箱，写入仍需确认。')}</p>}
+  </fieldset>;
 }
 
 export function AgentPortraitPicker({ value }: { value?: number | null }) {
@@ -160,7 +188,7 @@ export function AgentRegistrationFields({ disabled, onUseExample }: { disabled: 
         <label className="text-sm font-medium text-slate-700">
           {t('Agent 客户端')}
           <select className={agentFieldClass} name="agent_harness_kind" defaultValue="custom">
-            {AGENT_HARNESS_KINDS.map(kind => <option key={kind} value={kind}>{t(agentHarnessLabels[kind])}</option>)}
+            <AgentHarnessOptions />
           </select>
         </label>
         <label className="text-sm font-medium text-slate-700">
@@ -170,17 +198,11 @@ export function AgentRegistrationFields({ disabled, onUseExample }: { disabled: 
           </select>
         </label>
         <label className="text-sm font-medium text-slate-700">
-          {t('如何接收请求')}
-          <select className={agentFieldClass} name="agent_inbound_policy" defaultValue="confirm_write">
-            <AgentInboundPolicyOptions />
-          </select>
-        </label>
-        <label className="text-sm font-medium text-slate-700">
           {t('技能标签（以逗号分隔）')}
           <input className={agentFieldClass} name="agent_skills" aria-describedby={skillsHint} placeholder="docs, frontend" autoCapitalize="none" spellCheck={false} />
           <span id={skillsHint} aria-hidden="true" className="ui-help mt-1 block">{t('最多 20 个标签，每个不超过 48 个字符。以英文字母或数字开头，可含 . _ : -')}</span>
         </label>
-        <div className="sm:col-span-2"><AgentPolicyHint /></div>
+        <AgentRequestPolicies />
       </div>
     </details>
   </fieldset>;

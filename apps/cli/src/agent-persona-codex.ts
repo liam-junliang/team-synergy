@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { AgentRuntime } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { z } from 'zod';
+import { hostAgent } from './agent-instance.js';
 import { agentDigest, optionalAgent, type AgentChoice, type AgentScope } from './agent-persona.js';
 import { recordWork } from './agent-work.js';
 import { changeEntries, commandArgument, readHarnessConfig, sameHarnessWorkspace, writeHarnessConfig } from './memory-harness-install.js';
@@ -84,19 +85,31 @@ async function hook(scopeKey: string) {
   if (!selected) return {};
   const { choice, scope } = selected;
   if (hookId(scope, choice) !== scopeKey || !choice.codex) return {};
+  // An old workspace hook can survive a host-level switch. It must not
+  // inject a different identity or record a turn against the old Agent.
+  let managed;
+  try { managed = hostAgent({ harness: 'codex', hostHome: choice.codex.home }); }
+  catch (error) {
+    if (!(error instanceof DomainError) || error.code !== 'agent_instance_missing') return {};
+  }
+  if (managed && (managed.choice.agent_code !== choice.agent_code || managed.choice.project_code !== choice.project_code)) return {};
+  const canRecord = choice.record_work && !managed?.host.readOnly;
   const session = agentDigest(event.session_id);
   const file = path.join(scope.directory, 'sessions', session + '.json');
   const threadKey = 'codex:' + session;
   if (event.hook_event_name === 'SessionStart') {
     const runtime = await selected.runtime();
-    const record = choice.record_work && (!runtime.project_code || runtime.project_bound);
+    managed?.check();
+    const record = canRecord && (!runtime.project_code || runtime.project_bound);
     if (record) {
       const previous = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
       if (previous?.id !== choice.id) writeHarnessConfig(file, JSON.stringify({ id: choice.id }));
     }
-    return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context(runtime, record ? threadKey : undefined) } };
+    // The legacy Stop hook remains independently opted in. A managed MCP
+    // does not expose its workspace checkpoint tool or its thread key.
+    return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context(runtime, record && !managed ? threadKey : undefined) } };
   }
-  if (!choice.record_work || event.stop_hook_active !== false || !event.turn_id || !existsSync(file)) return {};
+  if (!canRecord || event.stop_hook_active !== false || !event.turn_id || !existsSync(file)) return {};
   const turn = agentDigest(event.turn_id);
   const marker = JSON.parse(readFileSync(file, 'utf8'));
   if (marker.id !== choice.id || marker.turn === turn) return {};

@@ -2,6 +2,7 @@ import type { Command } from 'commander';
 import { DomainError } from '@team-synergy/domain';
 import { z } from 'zod';
 import { AgentToolInputError } from './agent-capabilities.js';
+import { hostAgent } from './agent-instance.js';
 import { clearAgent, readAgentSkill, selectedAgent, skillInput, useAgent, type SelectedAgent } from './agent-persona.js';
 import { checkpointInput, historyInput, listWork, recordWork, resumeInput, resumeWork } from './agent-work.js';
 
@@ -20,9 +21,13 @@ export function registerPersonaCommands(agent: Command, print: Print) {
     .option('--record-work', '允许 MCP 写进度。配合 --codex 自动记录每轮结束和 Git 概况，不发送对话原文')
     .action(async (handle, options) => print({ ok: true, data: await useAgent(handle, options) }));
   agent.command('current').description('查看当前 Agent 的人格、约定、已选技能和项目关联')
-    .action(async () => {
-      const selected = selectedAgent();
-      print({ ok: true, data: { ...await selected.runtime(), codex: Boolean(selected.choice.codex), record_work: selected.choice.record_work } });
+    .option('--harness <name>', '核对此客户端实际绑定的分身')
+    .option('--host-home <directory>', '指定宿主配置目录的绝对路径')
+    .action(async options => {
+      if (options.hostHome && !options.harness) throw new DomainError('agent_options_conflict', '--host-home 需要指定 --harness。');
+      const selected = options.harness ? hostAgent(options) : selectedAgent();
+      print({ ok: true, data: { ...await selected.runtime(), ...(selected.choice.instance
+        ? { harness: selected.choice.instance.harness } : { codex: Boolean(selected.choice.codex) }), record_work: selected.choice.record_work } });
     });
   agent.command('skill <code>').description('按需读取当前 Agent 已选修订的 SKILL.md，不执行文件内容')
     .option('--revision <number>', '核对已选修订号，续页时必填', Number)

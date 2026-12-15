@@ -1,6 +1,6 @@
 {
   "name": "@team-synergy/cli",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "description": "Team Synergy tsp command-line client",
   "license": "MIT",
@@ -16,7 +16,7 @@
     "agentctl": "dist/index.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/bundle-intake-skill.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/bundle-intake-skill.mjs && node scripts/bundle-collab.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node ../../scripts/run-tests.mjs -- node --test --test-concurrency=1 tests/*.test.mjs"
   },

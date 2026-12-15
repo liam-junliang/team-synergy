@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, count, desc, eq, gt, inArray, isNull, ne, notLike, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gt, inArray, isNull, lte, ne, notLike, or, sql, type SQL } from 'drizzle-orm';
 import { createPublicCode, listCurrentProjectMaterialCandidates, visibleProjectIds, type AccessDb } from '@team-synergy/application';
 import { A2A_MAX_JSON_BYTES, AGENT_ONLINE_HEARTBEAT_TTL_MS, type CollabCitation } from '@team-synergy/contracts';
 import { DomainError, type PollAgentInbox, type SendAgentMessage, type ReplyAgentTask } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
-import { agentProjectAccess, allowedInboxTask, heartbeatAgent, type AgentTx } from './agent-identity.js';
+import { agentProjectAccess, allowedInboxTask, canAccessPrivateChat, heartbeatAgent, type AgentTx } from './agent-identity.js';
+import { inboundPolicy, inboundPolicySql, inboxPagePolicy, wakeableSource } from './agent-inbound-policy.js';
 import { assertCollabCitations } from './agent-collab-citations.js';
 import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
 
@@ -62,9 +63,10 @@ async function validateRefs(db: AccessDb, grant: RemoteMcpGrant, project: string
 }
 
 export async function accessibleAgentTasks(db: AccessDb, grant: RemoteMcpGrant, onlyTarget?: string) {
+  if (grant.managedScope?.read_only) throw forbidden();
   const agent = await activeAgent(db, grant.agentCode, grant.principalCode);
   const allowed = await agentProjectIds(db, agent, grant.projectCode);
-  const visibility = or(!grant.projectCode ? and(eq(threads.visibility, 'private'), eq(threads.owner_principal_id, agent.principal_id)) : undefined,
+  const visibility = or(canAccessPrivateChat(grant) ? and(eq(threads.visibility, 'private'), eq(threads.owner_principal_id, agent.principal_id)) : undefined,
     and(eq(threads.visibility, 'public'), inArray(threads.project_id, allowed)));
   const writable = grant.allowTaskWrite ? await visibleProjectIds(db, agent.principal_id, grant.projectCode ?? undefined, 'write') : [];
   const recipient = and(eq(tasks.target_agent_id, agent.id), allowedInboxTask(grant.allowTaskWrite, writable));
@@ -96,10 +98,10 @@ export function taskQuery(db: AccessDb) {
     .leftJoin(topics, and(eq(topics.id, threads.topic_id), eq(topics.project_id, threads.project_id)));
 }
 
-export async function unreadAgentInboxCount(db: AccessDb, grant: RemoteMcpGrant) {
-  const { recipient } = await accessibleAgentTasks(db, grant);
+export async function unreadAgentInboxCount(db: AccessDb, grant: RemoteMcpGrant, wakeOnly = false) {
+  const { agent, recipient } = await accessibleAgentTasks(db, grant);
   const [total] = await db.select({ value: count() }).from(tasks).innerJoin(threads, eq(tasks.thread_id, threads.id))
-    .where(and(recipient, eq(tasks.unread_by_target, true)));
+    .where(and(recipient, eq(tasks.unread_by_target, true), wakeOnly ? wakeableSource(agent) : undefined));
   return total?.value ?? 0;
 }
 
@@ -107,7 +109,7 @@ async function authorizeDelivery(db: AccessDb, grant: RemoteMcpGrant, sender: ty
   target: typeof agents.$inferSelect, projectCode: string | null, write: boolean) {
   if (write && !grant.allowTaskWrite) throw forbidden();
   if (!projectCode) {
-    if (grant.projectCode || sender.principal_id !== target.principal_id) throw forbidden();
+    if (!canAccessPrivateChat(grant) || sender.principal_id !== target.principal_id) throw forbidden();
     return null;
   }
   const { project } = await agentProjectAccess(db, grant, projectCode, write);
@@ -117,9 +119,10 @@ async function authorizeDelivery(db: AccessDb, grant: RemoteMcpGrant, sender: ty
 
 export async function sendAgentMessage(db: AccessDb, grant: RemoteMcpGrant, input: SendAgentMessage, wireParts?: unknown[],
   protocol?: { taskId?: string; newContextId?: string; payload?: Record<string, unknown> }) {
+  if (grant.managedScope?.read_only) throw forbidden();
   const parts = wireParts ?? [];
   await validatePayload(db, parts, input.citations, input.content, input.artifact_code);
-  const projectCode = input.projectCode ?? grant.projectCode;
+  const projectCode = input.projectCode ?? (input.visibility === 'private' && canAccessPrivateChat(grant) ? null : grant.projectCode);
   const visibility = input.visibility ?? (projectCode ? 'public' : 'private');
   if ((visibility === 'public') !== Boolean(projectCode) || (!projectCode && (input.task_code || input.topic_code))) {
     throw invalid('公开协作必须指定项目，私有协作仅限本人分身');
@@ -150,7 +153,7 @@ export async function sendAgentMessage(db: AccessDb, grant: RemoteMcpGrant, inpu
       thread_code: thread.code, context_id: thread.a2a_context_id, a2a_task_code: task.code, a2a_task_id: task.a2a_task_id,
       message_code: messageCode, gate_status: task.gate_status,
       delivery: task.gate_status === 'pending' ? 'pending_gate' : task.gate_status === 'rejected' ? 'rejected' :
-        !online ? 'queued_offline' : target.inbound_policy === 'inbox_only' ? 'queued_inbox' : 'delivered_online',
+        !online ? 'queued_offline' : inboundPolicy(target, same) === 'inbox_only' ? 'queued_inbox' : 'delivered_online',
     });
     if (input.idempotency_key) {
       const [existing] = await tx.select({ task: tasks, thread: threads, messageCode: messages.code })
@@ -186,6 +189,7 @@ export async function sendAgentMessage(db: AccessDb, grant: RemoteMcpGrant, inpu
     }
     const [message] = await tx.insert(messages).values({ thread_id: thread.id, a2a_task_id: task.id, code: createPublicCode(),
       kind: 'agent_message', sender_principal_id: sender.principal_id, sender_agent_id: sender.id, sender_profile: sender.default_profile,
+      sender_harness_kind: grant.harnessKind,
       content: input.content, parts_json: parts, citations_json: input.citations, artifact_title: input.artifact_title, protocol_meta: protocol ? 'a2a.message' : null,
       artifact_code: input.artifact_code, idempotency_key: input.idempotency_key, base_snapshot: thread.base_snapshot }).returning({ code: messages.code });
     if (!message) throw new Error('Message creation failed');
@@ -195,6 +199,7 @@ export async function sendAgentMessage(db: AccessDb, grant: RemoteMcpGrant, inpu
 
 const inboxMessageLimit = 32;
 const inboxPageBytes = 120_000;
+const inboxPageOverheadBytes = 384; // Capabilities, policy, cursor and array envelope.
 
 type InboxRow = Awaited<ReturnType<typeof taskQuery>>[number];
 
@@ -209,14 +214,25 @@ export function agentTaskContext({ task, thread, projectCode, taskCode, topicCod
     task_kind: task.task_kind, gate_status: task.gate_status, gate_note: task.gate_note };
 }
 
-function inboxHeader(row: InboxRow) {
-  return { ...agentTaskContext(row), a2a_task_id: row.task.a2a_task_id, context_id: row.thread.a2a_context_id, state: row.task.a2a_state };
+function inboxHeader(row: InboxRow, agent: typeof agents.$inferSelect) {
+  const { task } = row;
+  return { ...agentTaskContext(row), a2a_task_id: task.a2a_task_id, context_id: row.thread.a2a_context_id, state: task.a2a_state,
+    inbound_policy: task.target_agent_id === agent.id ? inboundPolicy(agent, task.requester_principal_id === task.target_principal_id) : undefined };
 }
 
-function inboxMessageScope(task: InboxRow['task']) {
+function inboxMessageScope(task: InboxRow['task'] | typeof tasks) {
   return and(eq(messages.thread_id, task.thread_id),
     or(eq(messages.a2a_task_id, task.id), and(isNull(messages.a2a_task_id), inArray(messages.kind, ['human_ruling', 'human_note', 'system_event']))));
 }
+
+// An automatic claim must not mark a human takeover or an existing reply as read. Use the same
+// task and thread events as the locked reply check, before the limit so they cannot starve new work.
+const latestIsPendingRequest = sql<boolean>`(select ${messages.kind} = 'agent_message'
+  and ${messages.sender_agent_id} = ${tasks.requester_agent_id}
+  and case when ${tasks.unread_by_target} then ${messages.id} > ${tasks.inbox_cursor_id}
+    else ${messages.id} = ${tasks.inbox_cursor_id} end
+  and coalesce(${messages.protocol_meta}, '') not like 'a2a.reply%'
+  from ${messages} where ${inboxMessageScope(tasks)} order by ${messages.id} desc limit 1)`;
 
 function pendingInboxMessages(task: InboxRow['task']) {
   return and(inboxMessageScope(task), gt(messages.id, task.inbox_cursor_id),
@@ -232,25 +248,41 @@ async function inboxMessages(db: AccessDb, { task, thread }: InboxRow, history?:
     if (!marker) throw invalid('当前协作任务的回读游标无效');
     after = marker.id;
   }
-  const scope = history ? and(inboxMessageScope(task), gt(messages.id, after)) : pendingInboxMessages(task);
-  const page = await db.select().from(messages).where(scope)
+  // Only a due automatic retry may claim a read task. Replay its exact request without rewinding the cursor.
+  const scope = history ? and(inboxMessageScope(task), gt(messages.id, after)) : task.unread_by_target
+    ? pendingInboxMessages(task) : and(inboxMessageScope(task), eq(messages.id, task.inbox_cursor_id));
+  const page = await db.select({ message: messages, registeredKind: agents.harness_kind }).from(messages)
+    .leftJoin(agents, eq(agents.id, messages.sender_agent_id)).where(scope)
     .orderBy(asc(messages.id)).limit((history?.limit ?? inboxMessageLimit) + 1);
-  const refs = page.flatMap(m => m.citations_json as CollabCitation[]);
+  const refs = page.flatMap(({ message }) => message.citations_json as CollabCitation[]);
   const sources = thread.project_id && refs.length ? await listCurrentProjectMaterialCandidates(db, {
     projectId: thread.project_id, revisionCodes: [...new Set(refs.map(ref => ref.source_citation))],
   }) : [];
   const allowed = new Set(sources.map(source => source.sourceCitation));
-  return page.map(m => ({ id: m.id, item: { message_code: m.code, kind: m.kind, content: m.content,
+  return page.map(({ message: m, registeredKind }) => ({ id: m.id, item: { message_code: m.code, kind: m.kind, content: m.content,
+    sender_harness_kind: m.sender_harness_kind ?? registeredKind,
     role: m.kind === 'system_event' ? 'system' : m.kind !== 'agent_message' ? 'human' :
       isAgentReply(m, task) ? 'responder' : 'requester',
     citations: (m.citations_json as CollabCitation[]).filter(ref => allowed.has(ref.source_citation)),
     parts: m.parts_json, artifact_title: m.artifact_title, artifact_code: m.artifact_code } }));
 }
 
+function inboxProjectScope(grant: RemoteMcpGrant, input: PollAgentInbox | ReplyAgentTask) {
+  const projectCode = input.projectCode ?? grant.projectCode;
+  if (grant.projectCode && grant.projectCode !== projectCode) throw forbidden();
+  if (input.include_private && (grant.credentialKind !== 'derived' || !canAccessPrivateChat(grant) || !projectCode)) throw forbidden();
+  if (!projectCode) return;
+  return or(eq(projects.code, projectCode), input.include_private ? eq(threads.visibility, 'private') : undefined);
+}
+
 export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, input: PollAgentInbox) {
   const { limit, projectCode, recover_open: recover, a2a_task_code: code, cursor } = input;
   if (recover && code) throw invalid('请单独查询未结任务列表或单项协作历史');
   if (cursor && !recover && !code) throw invalid('仅回读时可以使用游标');
+  if (input.automatic_only && (recover || code)) throw invalid('自动领取不能与回读同时使用');
+  const project = inboxProjectScope(grant, input);
+  const capabilities = { recover_open: true, reply_idempotency: true, conditional_auto_reply: true, automatic_only: true,
+    include_private: grant.credentialKind === 'derived' && canAccessPrivateChat(grant) };
   return db.transaction(async tx => {
     // The heartbeat can wait behind a policy or binding change. Resolve permissions only after it acquires the row.
     if (!recover && !code) {
@@ -260,7 +292,6 @@ export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, input: PollA
     }
     const { agent, recipient, predicate } = await accessibleAgentTasks(tx, grant);
     if (projectCode) await agentProjectAccess(tx, grant, projectCode);
-    const project = projectCode ? eq(projects.code, projectCode) : undefined;
     if (recover) {
       // An earlier page can finish before the next call. Resolve its anchor under the same ACL, regardless of state.
       const [marker] = cursor ? await taskQuery(tx).where(and(project, recipient, eq(tasks.code, cursor))) : [];
@@ -268,30 +299,35 @@ export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, input: PollA
       const open = await taskQuery(tx).where(and(project, recipient, inArray(tasks.a2a_state, ['submitted', 'working', 'input-required']),
         marker ? gt(tasks.id, marker.task.id) : undefined)).orderBy(asc(tasks.id)).limit(limit + 1);
       const items = [];
-      let bytes = 128;
+      let bytes = inboxPageOverheadBytes;
       for (const row of open.slice(0, limit)) {
         // Approval conditions must arrive intact, even if that means returning fewer tasks.
-        const item = { ...inboxHeader(row), title: row.thread.title, unread: row.task.unread_by_target };
+        const item = { ...inboxHeader(row, agent), title: row.thread.title, unread: row.task.unread_by_target };
         bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
         if (items.length && bytes > inboxPageBytes) break;
         items.push(item);
       }
       const hasMore = open.length > items.length;
-      return { items, inbound_policy: agent.inbound_policy, has_more: hasMore,
+      return { items, capabilities, inbound_policy: inboxPagePolicy(agent, items), has_more: hasMore,
         next_cursor: hasMore ? items.at(-1)?.a2a_task_code : undefined };
     }
+    const unread = eq(tasks.unread_by_target, true);
+    const claimable = input.automatic_only ? and(
+      or(unread, lte(tasks.automatic_retry_at, sql`statement_timestamp()`)),
+      wakeableSource(agent), eq(tasks.task_kind, 'readonly_consult'),
+      inArray(tasks.a2a_state, ['submitted', 'working']), latestIsPendingRequest) : unread;
     const rows = code ? await taskQuery(tx).where(and(project, predicate, eq(tasks.code, code))) :
-      await taskQuery(tx).where(and(project, recipient, eq(tasks.unread_by_target, true)))
+      await taskQuery(tx).where(and(project, recipient, claimable))
         .orderBy(asc(tasks.updated_at), asc(tasks.id)).limit(limit + 1).for('update', { of: tasks, skipLocked: true });
     if (code && !rows.length) throw forbidden();
     const items = [];
     let hasMore = rows.length > limit;
     let nextCursor: string | undefined;
-    let bytes = 128;
+    let bytes = inboxPageOverheadBytes;
     for (const row of rows.slice(0, limit)) {
       const { task } = row;
       const page = await inboxMessages(tx, row, code ? input : undefined);
-      const header = inboxHeader(row);
+      const header = inboxHeader(row, agent);
       bytes += Buffer.byteLength(JSON.stringify(header)) + 20;
       const delivered = [];
       for (const entry of page.slice(0, code ? limit : inboxMessageLimit)) {
@@ -305,13 +341,16 @@ export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, input: PollA
       if (delivered.length || !pending) {
         items.push({ ...header, messages: delivered.map(entry => entry.item) });
         if (code) nextCursor = pending ? delivered.at(-1)?.item.message_code : undefined;
-        else await tx.update(tasks).set({ unread_by_target: pending, inbox_cursor_id: delivered.at(-1)?.id ?? task.inbox_cursor_id })
-          .where(eq(tasks.id, task.id));
+        else await tx.update(tasks).set({
+          unread_by_target: pending, inbox_cursor_id: delivered.at(-1)?.id ?? task.inbox_cursor_id,
+          // Arm once when the last unread page is delivered. A retry consumes its slot in this same transaction.
+          automatic_retry_at: input.automatic_only && task.unread_by_target && !pending && delivered.length
+            ? sql`statement_timestamp() + interval '3 minutes'` : null,
+        }).where(eq(tasks.id, task.id));
       }
       if (pending) { hasMore = true; break; }
     }
-    return { items, inbound_policy: agent.inbound_policy, has_more: hasMore, next_cursor: nextCursor,
-      capabilities: { recover_open: true, reply_idempotency: true, conditional_auto_reply: true } };
+    return { items, capabilities, inbound_policy: inboxPagePolicy(agent, items), has_more: hasMore, next_cursor: nextCursor };
   }, recover || code ? { isolationLevel: 'repeatable read', accessMode: 'read only' } : undefined);
 }
 
@@ -323,7 +362,7 @@ async function checkAutomaticReply(tx: AgentTx, task: InboxRow['task'], code: st
   const [latest] = await tx.select({ code: messages.code, kind: messages.kind, sender_agent_id: messages.sender_agent_id,
     protocol_meta: messages.protocol_meta }).from(messages)
     .innerJoin(agents, and(eq(agents.id, task.target_agent_id), isNull(agents.revoked_at),
-      inArray(agents.inbound_policy, ['auto_readonly', 'confirm_write'])))
+      ne(inboundPolicySql(task.requester_principal_id === task.target_principal_id), 'inbox_only')))
     .where(inboxMessageScope(task)).orderBy(desc(messages.id)).limit(1).for('share', { of: agents });
   if (!latest || latest.code !== code || latest.kind !== 'agent_message' ||
     latest.sender_agent_id !== task.requester_agent_id || isAgentReply(latest, task)) throw stale();
@@ -342,6 +381,7 @@ async function replyInboxProgress(tx: AgentTx, task: InboxRow['task'], input: Re
 }
 
 export async function replyAgentTask(db: Db, grant: RemoteMcpGrant, input: ReplyAgentTask) {
+  const project = inboxProjectScope(grant, input);
   await validatePayload(db, [], input.citations, input.content, input.artifact_code);
   return db.transaction(async tx => {
     if (input.idempotency_key && grant.agentCode) await lockMessageKey(tx, grant.agentCode, input.idempotency_key);
@@ -349,8 +389,9 @@ export async function replyAgentTask(db: Db, grant: RemoteMcpGrant, input: Reply
     const locked = await lockAgentTask(tx, grant, and(initial.recipient, eq(tasks.code, input.a2a_task_code)));
     if (!locked) throw forbidden();
     const { agent, recipient } = await accessibleAgentTasks(tx, grant);
-    const [row] = await taskQuery(tx).where(and(recipient, eq(tasks.id, locked.id)));
-    if (!row || (input.projectCode && row.projectCode !== input.projectCode)) throw forbidden();
+    if (input.include_private && input.projectCode) await agentProjectAccess(tx, grant, input.projectCode);
+    const [row] = await taskQuery(tx).where(and(project, recipient, eq(tasks.id, locked.id)));
+    if (!row) throw forbidden();
     const { thread, task, projectCode } = row;
     const receipt = (code: string) => ({ message_code: code, thread_code: thread.code, a2a_task_code: task.code, state: input.state });
     let protocol = 'a2a.reply';
@@ -372,9 +413,15 @@ export async function replyAgentTask(db: Db, grant: RemoteMcpGrant, input: Reply
     const progress = await replyInboxProgress(tx, task, input);
     const [message] = await tx.insert(messages).values({ code: createPublicCode(), thread_id: thread.id, a2a_task_id: task.id,
       kind: 'agent_message', sender_principal_id: agent.principal_id, sender_agent_id: agent.id, sender_profile: agent.default_profile,
+      sender_harness_kind: grant.harnessKind,
       content: input.content, artifact_title: input.artifact_title, artifact_code: input.artifact_code, citations_json: input.citations,
       protocol_meta: protocol, idempotency_key: input.idempotency_key }).returning({ code: messages.code });
-    await tx.update(tasks).set({ a2a_state: input.state, ...progress, updated_at: new Date() }).where(eq(tasks.id, task.id));
+    await tx.update(tasks).set({ a2a_state: input.state, automatic_retry_at: null, ...progress, updated_at: new Date() }).where(eq(tasks.id, task.id));
+    if (input.auto_reply_to && input.state === 'completed' && grant.credentialKind === 'derived') {
+      const sessions = schema.agentDerivedSessions;
+      await tx.update(sessions).set({ last_auto_reply_at: new Date() }).where(and(
+        eq(sessions.code, grant.connectionCode), eq(sessions.agent_id, agent.id), isNull(sessions.revoked_at)));
+    }
     await refreshThreadStatus(tx, thread.id);
     if (!message) throw new Error('Reply creation failed');
     return receipt(message.code);
@@ -418,13 +465,15 @@ export async function continueAgentTask(db: Db, grant: RemoteMcpGrant, targetCod
     }
     const [saved] = await tx.insert(messages).values({ thread_id: row.thread.id, a2a_task_id: row.task.id, kind: 'agent_message',
       sender_principal_id: agent.principal_id, sender_agent_id: agent.id, sender_profile: agent.default_profile,
+      sender_harness_kind: grant.harnessKind,
       content: input.content, parts_json: input.parts, idempotency_key: input.messageId, protocol_meta: 'a2a.followup:' + signature }).returning({code: messages.code});
     if (!saved) throw new Error('Message creation failed');
     const payload = row.task.task_payload_json;
     const protocol = payload.protocol as { headers?: Record<string, unknown> } | undefined;
     const updated = { ...payload, protocol: { ...protocol, headers: { ...protocol?.headers, [saved.code]: input.header } } };
     await checkJsonBudget(tx, updated);
-    await tx.update(tasks).set({ a2a_state: 'submitted', unread_by_target: true, task_payload_json: updated, updated_at: new Date() }).where(eq(tasks.id, row.task.id));
+    await tx.update(tasks).set({ a2a_state: 'submitted', unread_by_target: true, automatic_retry_at: null,
+      task_payload_json: updated, updated_at: new Date() }).where(eq(tasks.id, row.task.id));
     await refreshThreadStatus(tx, row.thread.id);
   });
 }
