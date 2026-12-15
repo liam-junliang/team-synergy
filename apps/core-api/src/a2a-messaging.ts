@@ -8,7 +8,7 @@ import { agentProjectAccess, allowedInboxTask, canAccessPrivateChat, heartbeatAg
 import { inboundPolicy, inboundPolicySql, inboxPagePolicy, wakeableSource } from './agent-inbound-policy.js';
 import { assertCollabCitations } from './agent-collab-citations.js';
 import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
-import { automaticRoute } from './agent-executors.js';
+import { automaticRoute, reservedInboxScope } from './agent-executors.js';
 
 const { a2aThreads: threads, a2aTasks: tasks, a2aMessages: messages, registeredAgents: agents,
   users, projects, projectAgentBindings: bindings } = schema;
@@ -316,11 +316,12 @@ export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, input: PollA
     }
     const unread = eq(tasks.unread_by_target, true);
     const route = input.automatic_only ? await automaticRoute(tx, agent.id, grant) : undefined;
-    const claimable = input.automatic_only ? and(
-      route?.predicate,
-      or(unread, lte(tasks.automatic_retry_at, sql`statement_timestamp()`)),
-      wakeableSource(agent), eq(tasks.task_kind, 'readonly_consult'),
-      inArray(tasks.a2a_state, ['submitted', 'working']), latestIsPendingRequest) : unread;
+    const reserved = !code && !route ? await reservedInboxScope(tx, agent.id, canAccessPrivateChat(grant)) : undefined;
+    const eligible = and(wakeableSource(agent), eq(tasks.task_kind, 'readonly_consult'),
+      inArray(tasks.a2a_state, ['submitted', 'working']), latestIsPendingRequest);
+    const claimable = route
+      ? and(route.predicate, or(unread, lte(tasks.automatic_retry_at, sql`statement_timestamp()`)), eligible)
+      : and(unread, reserved ? sql`not coalesce(${and(reserved, eligible)}, false)` : undefined);
     const rows = code ? await taskQuery(tx).where(and(project, predicate, eq(tasks.code, code))) :
       await taskQuery(tx).where(and(project, recipient, claimable))
         .orderBy(asc(tasks.updated_at), asc(tasks.id)).limit(limit + 1).for('update', { of: tasks, skipLocked: true });

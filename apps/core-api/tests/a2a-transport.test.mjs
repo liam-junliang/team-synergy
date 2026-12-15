@@ -470,6 +470,59 @@ test('executor selection guards automatic claims and responses, preserving manua
   assert.equal((await f.call(legacy, 'reply_agent_task', { a2a_task_code: manual.a2a_task_code, content: 'Manual' })).state, 'completed');
 });
 
+test('legacy DSH polling cannot consume a managed consultation while the fixed listener is offline', async t => {
+  const f = await executorFixture(t);
+  await f.request(f.path, f.first);
+  const active = await f.deriveBackground(f.first);
+  await f.heartbeat(active, 'stopped');
+  const shared = await f.ask();
+  const personal = await f.call(f.sibling, 'send_agent_message', {
+    visibility: 'private', target_agent_code: f.receiver.code, content: 'For the owner',
+  });
+  // Older DSH Web plugins poll without automatic_only. A normal poll used to clear both unread flags.
+  const legacy = input => f.call(f.receiver, 'poll_agent_inbox', input);
+  assert.deepEqual((await legacy({})).items, []);
+  const open = (await legacy({ recover_open: true })).items;
+  assert.deepEqual(open.filter(item => item.unread).map(item => item.a2a_task_code),
+    [shared.a2a_task_code, personal.a2a_task_code]);
+  assert.equal((await legacy({ a2a_task_code: shared.a2a_task_code })).items[0].messages[0].content, 'Review');
+  const manual = { a2a_task_code: shared.a2a_task_code, content: 'Handled by the owner' };
+  assert.equal((await f.call(f.receiver, 'reply_agent_task', manual)).state, 'completed');
+  await f.heartbeat(active);
+  const both = { include_private: true };
+  const pages = await Promise.all([legacy({}), f.poll(active, both)]);
+  assert.deepEqual(pages[0].items, []);
+  assert.deepEqual(pages[1].items.map(item => item.a2a_task_code), [personal.a2a_task_code]);
+  assert.equal((await f.call(active, 'reply_agent_task', { ...f.answer(personal), ...both })).state, 'completed');
+});
+
+test('legacy DSH polling still delivers manual work past managed consultations and on other projects', async t => {
+  const f = await executorFixture(t);
+  await f.request(f.path, f.first);
+  await f.db.insert(schema.projectAgentBindings).values([f.receiver, f.sibling].map(agent => ({
+    project_id: f.second.id, agent_id: agent.id, created_by: f.receiver.user.id,
+  })));
+  const to = { target_agent_code: f.receiver.code, content: 'Question' };
+  const projectCode = f.project.code;
+  await f.db.update(schema.registeredAgents).set({ other_account_inbound_policy: 'inbox_only' })
+    .where(eq(schema.registeredAgents.id, f.receiver.id));
+  const reserved = await f.call(f.sibling, 'send_agent_message', { ...to, projectCode });
+  const restricted = await f.ask();
+  const elsewhere = await f.call(f.sibling, 'send_agent_message', { ...to, projectCode: f.second.code });
+  const legacy = () => f.call(f.receiver, 'poll_agent_inbox', { limit: 1 });
+  const page = await legacy();
+  assert.deepEqual(page.items.map(i => i.a2a_task_code), [restricted.a2a_task_code]);
+  assert.equal(page.has_more, true);
+  assert.deepEqual((await legacy()).items.map(i => i.a2a_task_code), [elsewhere.a2a_task_code]);
+  assert.deepEqual((await legacy()).items, []);
+  const write = await f.call(f.sibling, 'send_agent_message', { ...to, projectCode, task_kind: 'write_delegation' });
+  await f.gate(write, 'approve', 'Manual only');
+  assert.deepEqual((await legacy()).items.map(i => i.a2a_task_code), [write.a2a_task_code]);
+  const active = await f.deriveBackground(f.first);
+  await f.heartbeat(active);
+  assert.deepEqual((await f.poll(active)).items.map(i => i.a2a_task_code), [reserved.a2a_task_code]);
+});
+
 test('an existing executor lease survives heartbeat expiry, but explicit changes fence off its response', async t => {
   const f = await executorFixture(t);
   const main = await f.request(f.path, { ...f.first, role: 'preferred' });
@@ -523,6 +576,7 @@ test('only one project can automatically claim owner-private conversations, even
   assert.equal((await f.call(a, 'reply_agent_task', answer)).state, 'completed');
   const privateRequest = await f.call(f.sibling, 'send_agent_message', { visibility: 'private', target_agent_code: f.receiver.code, content: 'Check' });
   await f.db.update(schema.projects).set({ status: 'archived' }).where(eq(schema.projects.id, f.project.id));
+  assert.deepEqual((await f.call(f.receiver, 'poll_agent_inbox', {})).items, []);
   assert.equal((await f.poll(b, both)).items[0].a2a_task_code, privateRequest.a2a_task_code);
   await f.db.update(schema.projects).set({ status: 'active' }).where(eq(schema.projects.id, f.project.id));
   assert.equal((await f.invoke(b, 'reply_agent_task', { ...f.answer(privateRequest), ...both })).isError, true);

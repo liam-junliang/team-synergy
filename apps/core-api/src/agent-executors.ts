@@ -32,7 +32,7 @@ export async function executorAssignments(db: Db | AgentTx, agentIds: bigint[]) 
   if (!agentIds.length) return [];
   const rows = await db.select({
     agentId: executors.agent_id, ownerId: executors.principal_id, projectId: executors.project_id, shared: bindings.enabled,
-    sessionId: sessions.id, sessionCode: sessions.code,
+    sessionId: sessions.id, sessionCode: sessions.code, scope: sessions.managed_scope,
     changed: executors.updated_at, code: executors.code, project: projects.code, harness: executors.harness_kind,
     role: executors.role, paused: executors.paused, device: devices.device_name,
     status: sessions.wake_status, last: sessions.wake_reported_at,
@@ -72,7 +72,8 @@ export async function executorAssignments(db: Db | AgentTx, agentIds: bigint[]) 
     return { agentId: row.agentId, ownerId: row.ownerId, projectId: row.projectId, sessionId: row.sessionId, sessionCode: row.sessionCode,
       canFinishLease: main && !main.paused && !row.paused && (main === row || main.role === 'preferred') &&
         (row.status === 'listening' || row.status === 'responding'),
-      hasPrimary: !!main && row.shared, changed: main && main.changed > row.changed ? main.changed : row.changed, summary };
+      hasPrimary: !!main && row.shared, privateChat: row.scope?.private_chat === true,
+      changed: main && main.changed > row.changed ? main.changed : row.changed, summary };
   });
 }
 
@@ -81,6 +82,28 @@ export async function executorHeartbeat(tx: AgentTx, agentId: bigint, grant: Rem
   const assignment = (await executorAssignments(tx, [agentId])).find(row => row.sessionCode === grant.connectionCode);
   if (!assignment) throw new DomainError('unauthorized', '后台执行器已解绑');
   return { executor_state: assignment.summary.state, executor_role: assignment.summary.role };
+}
+
+type Assignments = Awaited<ReturnType<typeof executorAssignments>>;
+
+async function privateProjectFor(tx: AgentTx, routes: Assignments, current?: bigint) {
+  const first = routes.find(row => row.hasPrimary);
+  if (!first || first.projectId === current) return first?.projectId;
+  // The oldest assignment might no longer be an active project for this owner.
+  const visible = await visibleProjectIds(tx, first.ownerId);
+  return routes.find(row => row.hasPrimary && visible.includes(row.projectId))?.projectId;
+}
+
+// Legacy DSH listeners use the same unflagged poll as interactive clients. Keep eligible
+// work unread for its designated listener, even during an outage. History stays accessible.
+export async function reservedInboxScope(tx: AgentTx, agentId: bigint, includePrivate: boolean) {
+  const routes = await executorAssignments(tx, [agentId]);
+  const managed = routes.filter(row => row.hasPrimary && row.summary.role !== 'backup').map(row => row.projectId);
+  if (!managed.length) return;
+  const privateProject = includePrivate && routes.some(row => row.privateChat) ? await privateProjectFor(tx, routes) : undefined;
+  const reservedPrivate = routes.some(row => row.projectId === privateProject && row.privateChat &&
+    (row.summary.role !== 'backup' || row.summary.state === 'ready'));
+  return or(inArray(threads.project_id, managed), reservedPrivate ? eq(threads.visibility, 'private') : undefined);
 }
 
 // Authorize against the thread being delivered, never the project requested by
@@ -98,12 +121,7 @@ export async function automaticRoute(tx: AgentTx, agentId: bigint, grant: Remote
   const route = routes.find(row => row.sessionCode === grant.connectionCode &&
     (row.summary.state === 'ready' || (leaseOwner && row.sessionId === leaseOwner && row.canFinishLease)));
   if (!route || !route.sessionId) return { predicate: sql`false`, sessionId: null, changed: null };
-  let privateProject = routes.find(row => row.hasPrimary)?.projectId;
-  if (grant.managedScope?.private_chat && route.projectId !== privateProject) {
-    // The oldest assignment might no longer be an active project for this owner.
-    const visible = await visibleProjectIds(tx, route.ownerId);
-    privateProject = routes.find(row => row.hasPrimary && visible.includes(row.projectId))?.projectId;
-  }
+  const privateProject = grant.managedScope?.private_chat && await privateProjectFor(tx, routes, route.projectId);
   return { sessionId: route.sessionId, changed: route.changed, predicate: or(eq(threads.project_id, route.projectId),
     grant.managedScope?.private_chat && route.projectId === privateProject ? eq(threads.visibility, 'private') : undefined) ?? sql`false` };
 }

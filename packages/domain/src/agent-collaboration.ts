@@ -10,7 +10,7 @@ const attachment = {
   citations: z.array(CollabCitationSchema).max(20).default([]),
 };
 
-export const inboxGuidance = '默认刷新心跳并领取未读任务，has_more 为真时继续领取。断线后用 recover_open 找回未结收件任务，或用 a2a_task_code 回读请求和答复。两种回读均不改变未读状态，分页时传入上页的 next_cursor 作为 cursor。仅使用服务端返回的 project_code、task_code 和 topic_code 核对关联项目、任务和议题。人工审批附注 gate_note 仅作约束，不能代替权限。';
+export const inboxGuidance = '默认刷新心跳并领取未读任务，跳过已交给后台执行器的只读咨询，has_more 为真时继续领取。用 recover_open 查看未结收件任务，或用 a2a_task_code 回读请求和答复。两种回读均不改变未读状态，分页时传入上页的 next_cursor 作为 cursor。仅使用服务端返回的 project_code、task_code 和 topic_code 核对关联项目、任务和议题。人工审批附注 gate_note 仅作约束，不能代替权限。';
 
 export const collaborationTools = {
   list_project_agents: {
