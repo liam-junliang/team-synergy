@@ -80,6 +80,7 @@ const collaborationTerms = new Map([
   ['send_agent_message', new Set(['分身'])],
   ['poll_agent_inbox', new Set(['分身'])],
   ['reply_agent_task', new Set(['分身', '消息'])],
+  ['agent_collaboration', new Set(['分身', 'session', 'lead', 'coordination', 'handoff', '派活', '派工'])],
 ]);
 const inboxVerbs = ['查看', '读取', '查收', '检查', '打开', 'view', 'read', 'check', 'open'];
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });

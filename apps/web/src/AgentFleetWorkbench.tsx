@@ -1,13 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import type { AgentHarnessKind, RegisteredAgentSummary, UpdateRegisteredAgentInput } from '../../../packages/contracts/src/agent-network';
+import type { RegisteredAgentSummary, UpdateRegisteredAgentInput } from '../../../packages/contracts/src/agent-network';
 import { AgentExecutors, wakeLabels } from './AgentExecutors';
 import {
   agentCollabKey, agentFleetKey, createRegisteredAgent, getAgentProtocolCard, listRegisteredAgents,
   setAgentProjectBinding, updateRegisteredAgent,
 } from './agentNetworkApi';
 import {
-  agentHarnessLabels, AgentHarnessOptions, AgentRequestPolicies, agentProfileLabels, AgentRegistrationFields, type AgentPolicySource,
+  agentHarnessLabels, AgentClientFields, AgentRequestPolicies, agentProfileLabels, AgentRegistrationFields, type AgentPolicySource,
   readAgentRegistration,
 } from './AgentRegistrationFields';
 import type { AuthUser, ProjectSummary } from './api';
@@ -22,7 +22,7 @@ import { navigateWorkspace } from './workspaceNavigation';
 import { AgentStudio, FirstCompanion } from './AgentStudio';
 import { portrait } from './agentPortrait';
 import { AgentStarter, ProjectStart, safeCode, type ProjectDiscovery } from './AgentStarter';
-import { agentCollabWorkspacePath, agentFleetWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { agentCollabWorkspacePath, agentFleetWorkspacePath, agentSessionWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 
 interface AgentFleetProps {
   discovery?: ProjectDiscovery;
@@ -216,7 +216,7 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
     if (justCreated) notice.current?.focus();
   }, [justCreated]);
   const settings = useMutation({
-    mutationFn: (patch: Pick<UpdateRegisteredAgentInput, 'harness_kind' | AgentPolicySource>) => updateRegisteredAgent(agent.agent_code, patch),
+    mutationFn: (patch: Pick<UpdateRegisteredAgentInput, 'harness_kind' | 'wake_session_mode' | AgentPolicySource>) => updateRegisteredAgent(agent.agent_code, patch),
     onSuccess: refresh,
     gcTime: 0,
   });
@@ -256,14 +256,6 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
           <code className="break-all rounded bg-cyan-50 px-2 py-0.5 text-xs text-cyan-900">{agent.handle}</code>
           <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{t(agentProfileLabels[agent.default_profile])}</span>
         </div>
-        <label className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-slate-600" title={t('协作记录优先显示发送消息时使用的客户端。无法识别时显示默认客户端。')}>
-          {t('默认客户端')}
-          <select className="max-w-full rounded-md border border-slate-200 bg-white px-1 py-1 text-xs text-slate-800"
-            name="agent_harness_kind" value={current.harness_kind} disabled={locked}
-            onChange={event => settings.mutate({ harness_kind: event.target.value as AgentHarnessKind })}>
-            <AgentHarnessOptions />
-          </select>
-        </label>
       </div>
       <div className="flex flex-wrap items-center gap-2 text-xs font-semibold" title={agent.last_heartbeat_at ? `${t('最后心跳')} · ${formatDateTime(agent.last_heartbeat_at)}` : undefined}>
         <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-1 ${agent.online ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-100 text-slate-700'}`}>
@@ -278,6 +270,8 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
       {t('分身已创建，尚未共享给任何项目。')}
     </p>}
     {agent.description && <p className="break-words text-sm text-slate-600">{agent.description}</p>}
+    <AgentClientFields agent={current} disabled={locked} onChange={patch => settings.mutate(patch)} />
+    <SkillError error={settings.error} />
     {!agent.revoked_at && <div className="flex flex-wrap items-center justify-between gap-2">
       <p className="ui-help min-w-0">{t('核对分身编码')} <code className="select-all break-all text-slate-800">{agent.agent_code}</code></p>
       <CopyCommand compact command={agent.agent_code} copyLabel={t('复制分身编码')} />
@@ -308,7 +302,7 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
         <button type="button" className="ui-button ui-button-secondary" disabled={!!agent.revoked_at} onClick={onPreview}>{t('查看 A2A AgentCard')}</button>
       </div>
     </div>
-    <SkillError error={settings.error ?? binding.error} />
+    <SkillError error={binding.error} />
     {inProject && !agent.revoked_at && unshareProject === project.code && <WorkspaceDialog id={'unshare-' + agent.agent_code}
       title={t('取消项目共享？')} description={agent.handle + ' · ' + project.name} onClose={() => setUnshareProject(undefined)}
       footer={<div className="flex flex-wrap justify-end gap-2">
@@ -339,6 +333,10 @@ function FleetAgentCard({ agent, project, route, justCreated, refresh, onPreview
         <a className="ui-next-action" href={inProject ? agentCollabWorkspacePath(route) : agentCollabWorkspacePath({}, { scope: 'private' })}>
           {t(inProject ? '打开项目协作' : '打开内部对话')} <span aria-hidden="true">→</span>
         </a>
+        {inProject && route.projectCode === project.code && <a className="ui-next-action"
+          href={agentSessionWorkspacePath(route, { create: true, initiatorCode: agent.agent_code })}>
+          {t('发起工作会话')} <span aria-hidden="true">→</span>
+        </a>}
       </>}
     </div>}
   </article>;

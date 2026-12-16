@@ -60,6 +60,13 @@ export interface WorkspaceRoute {
   agentConnectCode?: string;
   agentPanel?: 'equipment';
   agentCollabScope?: A2ACollabScope;
+  agentSessions?: true;
+  agentSessionFilter?: 'pending' | 'active' | 'closed';
+  agentSessionCode?: string;
+  agentSessionPanel?: 'messages' | 'decisions' | 'activity';
+  createAgentSession?: true;
+  sessionInitiatorCode?: string;
+  invalidAgentSession?: true;
   agentThreadCode?: string;
   agentCollabSearch?: string;
   authorizationCode?: string;
@@ -139,6 +146,31 @@ export function parseWorkspacePath(pathname: string): WorkspaceRoute {
     const route: WorkspaceRoute = { view: 'agent', agentTab: parts[1], ...(projectCode ? { projectCode } : {}), ...(teamCode ? { teamCode } : {}),
       ...(returnPath && safeAgentReturnPath(returnPath, projectCode) === returnPath ? { agentReturnPath: returnPath } : {}) };
     if (route.agentTab === 'collab') {
+      if (params.get('view') === 'sessions') {
+        route.agentSessions = true;
+        const task = singleCode(params, 'task');
+        const session = singleCode(params, 'session');
+        const filter = singleCode(params, 'filter');
+        const panel = singleCode(params, 'panel');
+        const agent = singleCode(params, 'agent');
+        const create = singleCode(params, 'create') === '1';
+        // A stale or ambiguous deep link must never silently pick another project, session or initiator.
+        if (params.getAll('view').length !== 1 || (params.has('project') && !singleCode(params, 'project'))
+          || (params.has('task') && !task) || (params.has('session') && (!session || create))
+          || (params.has('create') && !create) || (params.has('agent') && (!agent || !create))) {
+          route.invalidAgentSession = true;
+          return route;
+        }
+        if (task) route.taskCode = task;
+        if (!session && !create && (filter === 'pending' || filter === 'active' || filter === 'closed')) route.agentSessionFilter = filter;
+        if (session) {
+          route.agentSessionCode = session;
+          if (panel === 'messages' || panel === 'decisions' || panel === 'activity') route.agentSessionPanel = panel;
+        }
+        if (create) route.createAgentSession = true;
+        if (agent) route.sessionInitiatorCode = agent;
+        return route;
+      }
       const scope = params.get('scope');
       if (scope === 'all' || scope === 'pending' || scope === 'public' || scope === 'private') route.agentCollabScope = scope;
       const task = params.get('task');
@@ -375,6 +407,24 @@ export function agentCollabWorkspacePath(context: AgentWorkspaceContext = {}, se
   if (selection.threadCode) url.searchParams.set('thread', selection.threadCode);
   if (selection.scope) url.searchParams.set('scope', selection.scope);
   if (selection.q) url.searchParams.set('q', selection.q);
+  return url.pathname + url.search;
+}
+
+export function agentSessionWorkspacePath(context: AgentWorkspaceContext = {}, selection: {
+  taskCode?: string; sessionCode?: string; create?: boolean; initiatorCode?: string; panel?: WorkspaceRoute['agentSessionPanel'];
+  filter?: WorkspaceRoute['agentSessionFilter'];
+} = {}): string {
+  const url = new URL(agentCollabWorkspacePath(context, { taskCode: selection.taskCode }), 'https://workspace.invalid');
+  url.searchParams.set('view', 'sessions');
+  if (selection.create) {
+    url.searchParams.set('create', '1');
+    if (selection.initiatorCode) url.searchParams.set('agent', selection.initiatorCode);
+  } else if (selection.sessionCode) {
+    url.searchParams.set('session', selection.sessionCode);
+    if (selection.panel) url.searchParams.set('panel', selection.panel);
+  } else if (selection.filter) {
+    url.searchParams.set('filter', selection.filter);
+  }
   return url.pathname + url.search;
 }
 

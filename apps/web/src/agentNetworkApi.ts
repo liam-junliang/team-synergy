@@ -5,6 +5,9 @@ import type {
   TaskAgentCollabSummary, UpdateRegisteredAgentInput,
 } from '../../../packages/contracts/src/agent-network';
 import type { AgentSkills, AgentSkillsInput } from '../../../packages/contracts/src/agent-skills';
+import type {
+  AgentCollaborationAction, AgentCollaborationDetail, AgentCollaborationOptions, AgentCollaborationSummary, CreateAgentCollaboration,
+} from '../../../packages/contracts/src/agent-collaboration';
 import type { WorkEventInput, WorkThread, WorkThreadDetail, WorkEvent } from '../../../packages/contracts/src/agent-work';
 import { isPublicCode } from '../../../packages/contracts/src/public-code';
 import { fetchEnvelope, fetchWebResource } from './api';
@@ -12,6 +15,7 @@ import { ApiError } from './apiError';
 
 export const agentFleetKey = (userCode: string) => ['agent-fleet', userCode] as const;
 export const agentCollabKey = (userCode: string) => ['agent-collab', userCode] as const;
+export const agentSessionKey = (userCode: string, project: string) => [...agentCollabKey(userCode), 'sessions', project] as const;
 export const taskAgentCollabKey = (userCode: string, taskCode: string) => [...agentCollabKey(userCode), 'task-summary', taskCode] as const;
 
 function querySuffix(params: Record<string, string | undefined>): string {
@@ -129,7 +133,7 @@ export async function getAgentProtocolCard(agentCode: string, signal?: AbortSign
 }
 
 export function getPendingThreadCount(project?: string, signal?: AbortSignal) {
-  return fetchEnvelope<{ thread_count: number }>(`/agent-collab/pending-count${querySuffix({ project })}`, { signal, cache: 'no-store' });
+  return fetchEnvelope<{ thread_count: number; session_count?: number }>(`/agent-collab/pending-count${querySuffix({ project })}`, { signal, cache: 'no-store' });
 }
 
 export function pendingThreadQuery(userCode: string, project?: string) {
@@ -174,6 +178,31 @@ export function adoptThreadConclusion(code: string, input: AdoptThreadConclusion
 
 export function getTaskAgentCollabSummary(taskCode: string, signal?: AbortSignal) {
   return fetchEnvelope<TaskAgentCollabSummary>(`/tasks/${encodeURIComponent(taskCode)}/agent-collab-summary`, { signal, cache: 'no-store' });
+}
+
+const sessionsPath = '/agent-collab/sessions';
+
+export async function listAgentSessions(project: string, task?: string, signal?: AbortSignal) {
+  const data = await fetchEnvelope<{ sessions: AgentCollaborationSummary[] }>(
+    sessionsPath + querySuffix({ project, task }), { signal, cache: 'no-store' });
+  return data.sessions;
+}
+
+export function getAgentSessionOptions(project: string, signal?: AbortSignal) {
+  return fetchEnvelope<AgentCollaborationOptions>(sessionsPath + '/options' + querySuffix({ project }), { signal, cache: 'no-store' });
+}
+
+export function getAgentSession(project: string, code: string, signal?: AbortSignal) {
+  return fetchEnvelope<AgentCollaborationDetail>(`${sessionsPath}/${encodeURIComponent(code)}${querySuffix({ project })}`, { signal, cache: 'no-store' });
+}
+
+export function startAgentSession(input: CreateAgentCollaboration) {
+  return write<AgentCollaborationDetail>(sessionsPath, 'POST', input);
+}
+
+export function updateAgentSession(project: string, input: AgentCollaborationAction) {
+  return write<AgentCollaborationDetail>(
+    `${sessionsPath}/${encodeURIComponent(input.collaboration_code)}/actions${querySuffix({ project })}`, 'POST', input);
 }
 
 export function readIdentityHistory(code: string, signal?: AbortSignal) {

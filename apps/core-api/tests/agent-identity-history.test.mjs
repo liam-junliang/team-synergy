@@ -22,8 +22,8 @@ async function fixture(t) {
     await query('INSERT INTO devices(principal_id, device_name, credential_hash, created_at) VALUES ($1,$2,$3,$4)',
       [actor.id, 'test CLI', hashToken(actor.account), created_at]);
   }
-  const call = (method, url, payload, token = 'owner') => app.inject({
-    method, url, headers: token ? { authorization: 'Bearer ' + token } : {}, ...(payload === undefined ? {} : { payload }),
+  const call = (method, url, payload, token = 'owner', headers = {}) => app.inject({
+    method, url, headers: token ? { authorization: 'Bearer ' + token, ...headers } : {}, ...(payload === undefined ? {} : { payload }),
   });
   const create = async input => data(await call('POST', '/agents', input), 201);
   const profile = { display_name: '砾', persona: '先看数据，再提建议。', agreements: ['涉及发布先确认'], skills: ['design'], portrait: 0 };
@@ -41,7 +41,7 @@ test('portrait persists for the owner and can be reset to automatic with revisio
   assert.equal((await f.runtime()).portrait, 0);
   assert.equal(data(await f.call('GET', '/agents'))[0].portrait, 0);
   assert.equal((await f.create({ display_name: '默认' })).agent.portrait, null);
-  for (const portrait of [-1, 4, 1.5, '1']) {
+  for (const portrait of [-1, 8, 1.5, '1']) {
     assert.equal((await f.patch({ portrait, base_revision: 1 })).statusCode, 400);
     assert.equal((await f.call('POST', '/agents', { display_name: '无效', portrait })).statusCode, 400);
   }
@@ -61,6 +61,41 @@ test('portrait persists for the owner and can be reset to automatic with revisio
   assert.equal(data(await f.patch({ portrait: null, base_revision: 2 })).portrait, null);
   assert.equal((await f.runtime()).revision, 3);
   assert.deepEqual((await f.history()).map(row => row.portrait), [winner, 0]);
+});
+
+test('new portraits survive revision history and wake session retention is an independent owner preference', async t => {
+  const f = await fixture(t);
+  assert.equal(f.agent.wake_session_mode, 'ephemeral');
+  assert.equal((await f.runtime()).wake_session_mode, 'ephemeral');
+  for (const wake_session_mode of ['permanent', true, null]) {
+    assert.equal((await f.patch({ wake_session_mode })).statusCode, 400);
+    assert.equal((await f.call('POST', '/agents', { display_name: '无效', wake_session_mode })).statusCode, 400);
+  }
+  const saved = data(await f.patch({ wake_session_mode: 'client', harness_kind: 'antigravity' }));
+  assert.equal(saved.harness_kind, 'antigravity');
+  assert.equal(saved.wake_session_mode, 'client');
+  assert.equal((await f.runtime()).revision, 1);
+  assert.equal(data(await f.call('GET', '/agents'))[0].wake_session_mode, 'client');
+  assert.equal((await f.call('PATCH', f.base, { wake_session_mode: 'ephemeral' }, 'admin')).statusCode, 404);
+  assert.equal((await f.runtime()).wake_session_mode, 'client');
+  for (const portrait of [4, 5, 6, 7]) {
+    const current = await f.runtime();
+    assert.equal(data(await f.patch({ portrait, base_revision: current.revision })).portrait, portrait);
+  }
+  assert.equal((await f.runtime()).portrait, null, 'legacy CLI must still be able to load this identity');
+  const modern = data(await f.call('GET', f.base + '/runtime', undefined, 'owner', { 'x-tsp-portrait-count': '8' }));
+  assert.equal(modern.portrait, 7);
+  assert.equal(modern.wake_session_mode, 'client');
+  assert.equal(data(await f.call('GET', '/agents'))[0].portrait, 7);
+  data(await f.patch({ portrait: null, base_revision: 5 }));
+  const revisions = await f.history();
+  assert.deepEqual(revisions.map(r => r.portrait), [7, 6, 5, 4, 0]);
+  assert.ok(revisions.every(r => !('wake_session_mode' in r)));
+  assert.equal((await f.runtime()).wake_session_mode, 'client');
+  assert.equal(data(await f.patch({ wake_session_mode: 'ephemeral' })).harness_kind, 'antigravity');
+  assert.equal((await f.runtime()).wake_session_mode, 'ephemeral');
+  const fresh = await f.create({ display_name: '可保留', portrait: 7, wake_session_mode: 'client' });
+  assert.equal(fresh.agent.wake_session_mode, 'client');
 });
 
 test('the previous profile can be restored or forked without copying consent, equipment or connections', async t => {
@@ -108,7 +143,7 @@ test('owner-only history stays private after sharing, and the owner may erase it
   data(await f.patch({ display_name: '已更名' }));
   const directory = data(await f.call('GET', shared + '/agents', undefined, 'admin'));
   assert.equal(directory.length, 1);
-  assert.doesNotMatch(JSON.stringify(directory), /portrait|persona|agreements|equipped_skills|先看数据|涉及发布|revisions/);
+  assert.doesNotMatch(JSON.stringify(directory), /portrait|persona|agreements|equipped_skills|先看数据|涉及发布|revisions|wake_session_mode/);
   const session = data(await f.call('POST', '/agents/sessions/derive', { handle: f.agent.handle }));
   for (const method of ['GET', 'DELETE']) {
     for (const token of [null, f.inbound_token, session.session_token])

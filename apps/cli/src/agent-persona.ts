@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { AgentHandleSchema, PublicCodeSchema, type AgentRuntime, type RegisteredAgentSummary } from '@team-synergy/contracts';
+import { AGENT_PORTRAIT_COUNT, AgentHandleSchema, AgentWakeSessionModeSchema, CreateRegisteredAgentInputSchema, PublicCodeSchema,
+  type AgentRuntime, type RegisteredAgentSummary } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { identifyWorkspace } from '@team-synergy/integrations';
 import { z } from 'zod';
@@ -16,12 +17,15 @@ import { identifyBoundProject } from './project-binding.js';
 
 const instanceSchema = z.strictObject({
   owner: z.string().regex(/^[a-f0-9]{64}$/u),
-  harness: z.enum(['codex', 'dsh', 'opencode', 'claudecode']),
+  harness: z.enum(['codex', 'dsh', 'opencode', 'claudecode', 'antigravity']),
   home: z.string().refine(value => path.isAbsolute(value)),
   runtime: z.string().refine(value => path.isAbsolute(value)).optional(),
   wake: z.boolean(), privateChat: z.boolean(), readOnly: z.boolean(), requireMemoryTurn: z.boolean(),
   allowPersonalExperienceWrite: z.boolean(), allowProjectExperienceWrite: z.boolean(),
-  background: z.strictObject({ dailyLimit: z.int().min(1).max(1000), executorCode: PublicCodeSchema.optional() }).optional(),
+  background: z.strictObject({
+    dailyLimit: z.int().min(1).max(1000), executorCode: PublicCodeSchema.optional(),
+    openCodeDb: z.string().refine(value => path.isAbsolute(value) && !/\p{Cc}/u.test(value)).optional(),
+  }).optional(),
 });
 const choiceSchema = z.strictObject({
   id: z.uuid(), agent_code: PublicCodeSchema, handle: AgentHandleSchema, project_code: PublicCodeSchema.nullable(),
@@ -41,7 +45,8 @@ export const skillInput = z.strictObject({
 });
 const runtimeSchema: z.ZodType<AgentRuntime> = z.object({
   agent_code: PublicCodeSchema, handle: AgentHandleSchema, revision: z.int().nonnegative(),
-  display_name: z.string().max(80), portrait: z.int().min(0).max(3).nullable().optional(), persona: z.string().max(1800),
+  display_name: z.string().max(80), portrait: CreateRegisteredAgentInputSchema.shape.portrait, persona: z.string().max(1800),
+  wake_session_mode: AgentWakeSessionModeSchema.optional(),
   agreements: z.array(z.string().max(240)).max(12), skills: z.array(z.string().max(48)).max(20),
   equipped_skills: z.array(skillManifest).max(64).optional(),
   project_code: PublicCodeSchema.nullable(), project_bound: z.boolean(),
@@ -128,7 +133,8 @@ function assertUnchanged(scope: AgentScope, expected?: AgentChoice, switching = 
 // binding from the active, owner-only endpoint before exposing it to a host.
 async function resolveRuntime(scope: AgentScope, choice: AgentChoice) {
   const query = choice.project_code ? '?project=' + choice.project_code : '';
-  const result = valueOf(await scope.client.request('GET', '/agents/' + choice.agent_code + '/runtime' + query));
+  const result = valueOf(await scope.client.request('GET', '/agents/' + choice.agent_code + '/runtime' + query, undefined,
+    { 'x-tsp-portrait-count': String(AGENT_PORTRAIT_COUNT) }));
   const parsed = runtimeSchema.safeParse(result);
   if (!parsed.success || parsed.data.agent_code !== choice.agent_code || parsed.data.project_code !== choice.project_code ||
       handleKey(parsed.data.handle) !== handleKey(choice.handle)) throw changed();

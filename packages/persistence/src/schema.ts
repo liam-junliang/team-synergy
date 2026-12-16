@@ -842,7 +842,8 @@ export const registeredAgents = pgTable('registered_agents', {
   equipped_skills_json: jsonb('equipped_skills_json').$type<{ code: string; revision: number; project_code: string | null }[]>().notNull().default([]),
   identity_revision: integer('identity_revision').notNull().default(1),
   sleep_model_enabled: boolean('sleep_model_enabled').notNull().default(false),
-  harness_kind: text('harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'remote_a2a', 'custom'] }).notNull().default('custom'),
+  wake_session_mode: text('wake_session_mode', { enum: ['ephemeral', 'client'] }).notNull().default('ephemeral'),
+  harness_kind: text('harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'antigravity', 'remote_a2a', 'custom'] }).notNull().default('custom'),
   default_profile: text('default_profile', { enum: ['general', 'planner', 'builder', 'verifier'] }).notNull().default('general'),
   inbound_policy: text('inbound_policy', { enum: ['auto_readonly', 'confirm_write', 'inbox_only'] }).notNull().default('confirm_write'),
   same_account_inbound_policy: text('same_account_inbound_policy', { enum: ['auto_readonly', 'confirm_write', 'inbox_only'] }),
@@ -863,14 +864,15 @@ export const registeredAgents = pgTable('registered_agents', {
   check('ck_registered_agents_handle', sql`${t.handle} ~ '^@?[A-Za-z0-9][A-Za-z0-9._/-]{1,63}$' AND ${t.handle_key} = lower(ltrim(${t.handle}, '@'))`),
   check('ck_registered_agents_card', sql`char_length(btrim(${t.display_name})) BETWEEN 1 AND 80 AND char_length(${t.description}) <= 500
     AND (${t.endpoint_url} IS NULL OR char_length(${t.endpoint_url}) <= 1024)`),
-  check('ck_registered_agents_harness', sql`${t.harness_kind} IN ('claudecode','codex','dsh','opencode','remote_a2a','custom')`),
+  check('ck_registered_agents_wake_session', sql`${t.wake_session_mode} IN ('ephemeral','client')`),
+  check('ck_registered_agents_harness', sql`${t.harness_kind} IN ('claudecode','codex','dsh','opencode','antigravity','remote_a2a','custom')`),
   check('ck_registered_agents_profile', sql`${t.default_profile} IN ('general','planner','builder','verifier')`),
   check('ck_registered_agents_policy', sql`${t.inbound_policy} IN ('auto_readonly','confirm_write','inbox_only')`),
   check('ck_registered_agents_same_account_policy', sql`${t.same_account_inbound_policy} IN ('auto_readonly','confirm_write','inbox_only')`),
   check('ck_registered_agents_other_account_policy', sql`${t.other_account_inbound_policy} IN ('auto_readonly','confirm_write','inbox_only')`),
   check('ck_registered_agents_skills', sql`jsonb_typeof(${t.skills_json}) = 'array' AND octet_length(${t.skills_json}::text) <= 8192`),
   check('ck_registered_agents_persona', sql`char_length(${t.persona}) <= 1800 AND ${t.identity_revision} >= 1`),
-  check('ck_registered_agents_portrait', sql`${t.portrait} BETWEEN 0 AND 3`),
+  check('ck_registered_agents_portrait', sql`${t.portrait} BETWEEN 0 AND 7`),
   check('ck_registered_agents_equipped', sql`jsonb_typeof(${t.equipped_skills_json}) = 'array' AND octet_length(${t.equipped_skills_json}::text) <= 65536`),
   check('ck_registered_agents_agreements', sql`jsonb_typeof(${t.agreements_json}) = 'array' AND jsonb_array_length(${t.agreements_json}) <= 12
     AND octet_length(${t.agreements_json}::text) <= 16384`),
@@ -896,7 +898,7 @@ export const agentIdentityHistory = pgTable('agent_identity_history', {
     foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }).onDelete('cascade'),
   uniqueIndex('uq_agent_identity_history_revision').on(t.agent_id, t.revision),
   check('ck_agent_identity_history_profile', sql`${t.revision} > 0 AND char_length(btrim(${t.display_name})) BETWEEN 1 AND 80
-    AND char_length(${t.persona}) <= 1800 AND ${t.portrait} BETWEEN 0 AND 3`),
+    AND char_length(${t.persona}) <= 1800 AND ${t.portrait} BETWEEN 0 AND 7`),
   check('ck_agent_identity_history_agreements', sql`jsonb_typeof(${t.agreements_json}) = 'array' AND jsonb_array_length(${t.agreements_json}) <= 12
     AND octet_length(${t.agreements_json}::text) <= 16384`),
   check('ck_agent_identity_history_skills', sql`jsonb_typeof(${t.skills_json}) = 'array' AND octet_length(${t.skills_json}::text) <= 8192`),
@@ -925,7 +927,7 @@ export const agentExecutors = pgTable('agent_executors', {
   project_id: bigint('project_id', { mode: 'bigint' }).notNull().references(() => projects.id),
   device_id: bigint('device_id', { mode: 'bigint' }).notNull(),
   instance_id: text('instance_id').notNull(),
-  harness_kind: text('harness_kind', { enum: ['codex', 'claudecode', 'opencode', 'dsh'] }).notNull(),
+  harness_kind: text('harness_kind', { enum: ['codex', 'claudecode', 'opencode', 'dsh', 'antigravity'] }).notNull(),
   role: text('role', { enum: ['fixed', 'preferred', 'backup'] }).notNull().default('fixed'),
   paused: boolean('paused').notNull().default(false),
   revoked_at: timestamp('revoked_at', { withTimezone: true }),
@@ -935,7 +937,7 @@ export const agentExecutors = pgTable('agent_executors', {
 }, t => [
   ...codeConstraints('agent_executors', t),
   check('ck_agent_executors_instance', sql`${t.instance_id} ~ '^[a-f0-9]{64}$'`),
-  check('ck_agent_executors_harness', sql`${t.harness_kind} IN ('codex','claudecode','opencode','dsh')`),
+  check('ck_agent_executors_harness', sql`${t.harness_kind} IN ('codex','claudecode','opencode','dsh','antigravity')`),
   check('ck_agent_executors_role', sql`${t.role} IN ('fixed','preferred','backup')`),
   check('ck_agent_executors_release', sql`${t.released_at} IS NULL OR ${t.revoked_at} IS NOT NULL`),
   foreignKey({ name: 'fk_agent_executors_agent_owner', columns: [t.agent_id, t.principal_id], foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }),
@@ -951,7 +953,7 @@ export const agentDerivedSessions = pgTable('agent_derived_sessions', {
   code: publicCode(),
   managed_scope: jsonb('managed_scope').$type<AgentSessionScope>(),
   executor_id: bigint('executor_id', { mode: 'bigint' }),
-  harness_kind: text('harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'remote_a2a', 'custom'] }),
+  harness_kind: text('harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'antigravity', 'remote_a2a', 'custom'] }),
   wake_status: text('wake_status', { enum: ['disabled', 'starting', 'listening', 'responding', 'manual',
     'unsupported', 'unavailable', 'model_required', 'limit_reached', 'stopped'] }),
   wake_reported_at: timestamp('wake_reported_at', { withTimezone: true }),
@@ -968,7 +970,7 @@ export const agentDerivedSessions = pgTable('agent_derived_sessions', {
 }, t => [
   ...codeConstraints('agent_derived_sessions', t),
   check('ck_agent_derived_sessions_scope', sql`jsonb_typeof(${t.managed_scope}) = 'object' AND octet_length(${t.managed_scope}::text) <= 512`),
-  check('ck_agent_derived_sessions_harness', sql`${t.harness_kind} IN ('claudecode','codex','dsh','opencode','remote_a2a','custom')`),
+  check('ck_agent_derived_sessions_harness', sql`${t.harness_kind} IN ('claudecode','codex','dsh','opencode','antigravity','remote_a2a','custom')`),
   check('ck_agent_derived_sessions_wake', sql`${t.wake_status} IN ('disabled','starting','listening','responding','manual','unsupported','unavailable','model_required','limit_reached','stopped')`),
   foreignKey({ name: 'fk_derived_session_agent_owner', columns: [t.agent_id, t.principal_id], foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }),
   foreignKey({ name: 'fk_derived_session_device_owner', columns: [t.device_id, t.principal_id], foreignColumns: [devices.id, devices.principal_id] }),
@@ -2298,7 +2300,7 @@ export const agentPluginArtifacts = pgTable('agent_plugin_artifacts', {
 
 export const agentPluginTargets = pgTable('agent_plugin_targets', {
   plugin_version_id: bigint('plugin_version_id', { mode: 'bigint' }).notNull().references(() => agentPluginVersions.id, { onDelete: 'cascade' }),
-  host: text('host', { enum: ['codex', 'dsh', 'claudecode'] }).notNull(),
+  host: text('host', { enum: ['codex', 'dsh', 'claudecode', 'antigravity'] }).notNull(),
   source_url: text('source_url'),
   installation_instructions: text('installation_instructions').notNull().default(''),
   host_version: text('host_version'),
@@ -2307,7 +2309,7 @@ export const agentPluginTargets = pgTable('agent_plugin_targets', {
 }, t => [
   primaryKey({ columns: [t.plugin_version_id, t.host] }),
   index('idx_agent_plugin_targets_artifact').on(t.artifact_id),
-  check('ck_agent_plugin_targets_host', sql`${t.host} IN ('codex','dsh','claudecode')`),
+  check('ck_agent_plugin_targets_host', sql`${t.host} IN ('codex','dsh','claudecode','antigravity')`),
 ]);
 
 export const agentPluginSaves = pgTable('agent_plugin_saves', {
@@ -2401,7 +2403,7 @@ export const a2aMessages = pgTable('a2a_messages', {
   sender_principal_id: bigint('sender_principal_id', { mode: 'bigint' }).references(() => users.id),
   sender_agent_id: bigint('sender_agent_id', { mode: 'bigint' }),
   sender_profile: text('sender_profile', { enum: ['general', 'planner', 'builder', 'verifier'] }),
-  sender_harness_kind: text('sender_harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'remote_a2a', 'custom'] }),
+  sender_harness_kind: text('sender_harness_kind', { enum: ['claudecode', 'codex', 'dsh', 'opencode', 'antigravity', 'remote_a2a', 'custom'] }),
   content: text('content').notNull(),
   artifact_title: text('artifact_title'),
   artifact_code: text('artifact_code'),
@@ -2413,7 +2415,7 @@ export const a2aMessages = pgTable('a2a_messages', {
   created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [
   ...codeConstraints('a2a_messages', t),
-  check('ck_a2a_messages_sender_harness', sql`${t.sender_harness_kind} IN ('claudecode','codex','dsh','opencode','remote_a2a','custom')`),
+  check('ck_a2a_messages_sender_harness', sql`${t.sender_harness_kind} IN ('claudecode','codex','dsh','opencode','antigravity','remote_a2a','custom')`),
   foreignKey({ name: 'fk_a2a_messages_task_thread', columns: [t.a2a_task_id, t.thread_id], foreignColumns: [a2aTasks.id, a2aTasks.thread_id] }),
   foreignKey({ name: 'fk_a2a_messages_sender_owner', columns: [t.sender_agent_id, t.sender_principal_id], foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }),
   uniqueIndex('uq_a2a_messages_sender_idempotency').on(t.sender_agent_id, t.idempotency_key)
@@ -2427,4 +2429,93 @@ export const a2aMessages = pgTable('a2a_messages', {
   check('ck_a2a_messages_artifact', sql`octet_length(${t.artifact_code}) <= 65536`),
   check('ck_a2a_messages_parts', sql`jsonb_typeof(${t.parts_json}) = 'array' AND octet_length(${t.parts_json}::text) <= 65536`),
   check('ck_a2a_messages_citations', sql`jsonb_typeof(${t.citations_json}) = 'array' AND octet_length(${t.citations_json}::text) <= 65536`),
+]);
+
+// Leadership belongs to a project collaboration, independently of agents and their clients.
+export const agentCollaborations = pgTable('agent_collaborations', {
+  id: identityId(),
+  code: publicCode(),
+  project_id: bigint('project_id', { mode: 'bigint' }).notNull().references(() => projects.id),
+  creator_principal_id: bigint('creator_principal_id', { mode: 'bigint' }).notNull().references(() => users.id),
+  initiator_agent_id: bigint('initiator_agent_id', { mode: 'bigint' }).notNull(),
+  lead_agent_id: bigint('lead_agent_id', { mode: 'bigint' }).notNull().references(() => registeredAgents.id),
+  pending_lead_agent_id: bigint('pending_lead_agent_id', { mode: 'bigint' }).references(() => registeredAgents.id),
+  lead_revision: integer('lead_revision').notNull().default(1),
+  title: text('title').notNull(),
+  status: text('status', { enum: ['active', 'closed'] }).notNull().default('active'),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  ...codeConstraints('agent_collaborations', t),
+  foreignKey({ name: 'fk_agent_collaborations_initiator_owner', columns: [t.initiator_agent_id, t.creator_principal_id], foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }),
+  index('idx_agent_collaborations_project').on(t.project_id, t.status, t.updated_at.desc(), t.id.desc()),
+  check('ck_agent_collaborations_revision', sql`${t.lead_revision} >= 1`),
+  check('ck_agent_collaborations_pending', sql`${t.pending_lead_agent_id} IS NULL OR (${t.status} = 'active' AND ${t.pending_lead_agent_id} <> ${t.lead_agent_id})`),
+  check('ck_agent_collaborations_title', sql`btrim(${t.title}) <> '' AND char_length(${t.title}) <= 200`),
+  check('ck_agent_collaborations_status', sql`${t.status} IN ('active','closed')`),
+]);
+
+export const agentCollaborationMembers = pgTable('agent_collaboration_members', {
+  collaboration_id: bigint('collaboration_id', { mode: 'bigint' }).notNull().references(() => agentCollaborations.id),
+  agent_id: bigint('agent_id', { mode: 'bigint' }).notNull().references(() => registeredAgents.id),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  primaryKey({ columns: [t.collaboration_id, t.agent_id] }),
+  index('idx_agent_collaboration_members_agent').on(t.agent_id, t.collaboration_id),
+]);
+
+export const agentCollaborationTasks = pgTable('agent_collaboration_tasks', {
+  id: identityId(),
+  code: publicCode(),
+  collaboration_id: bigint('collaboration_id', { mode: 'bigint' }).notNull().references(() => agentCollaborations.id),
+  task_id: bigint('task_id', { mode: 'bigint' }).notNull().references(() => tasks.id),
+  agent_id: bigint('agent_id', { mode: 'bigint' }).notNull(),
+  brief: text('brief').notNull(),
+  state: text('state', { enum: ['offered', 'accepted', 'declined', 'reported', 'cancelled'] }).notNull().default('offered'),
+  result: text('result'),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  ...codeConstraints('agent_collaboration_tasks', t),
+  foreignKey({ name: 'fk_agent_collaboration_tasks_member', columns: [t.collaboration_id, t.agent_id], foreignColumns: [agentCollaborationMembers.collaboration_id, agentCollaborationMembers.agent_id] }),
+  uniqueIndex('uq_agent_collaboration_tasks_scope').on(t.collaboration_id, t.id),
+  index('idx_agent_collaboration_tasks_task').on(t.collaboration_id, t.task_id),
+  uniqueIndex('uq_agent_collaboration_tasks_open').on(t.task_id).where(sql`${t.state} IN ('offered','accepted')`),
+  check('ck_agent_collaboration_tasks_state', sql`${t.state} IN ('offered','accepted','declined','reported','cancelled')`),
+  check('ck_agent_collaboration_tasks_brief', sql`btrim(${t.brief}) <> '' AND char_length(${t.brief}) <= 2000`),
+  check('ck_agent_collaboration_tasks_result', sql`char_length(${t.result}) <= 6000`),
+]);
+
+export const agentCollaborationEvents = pgTable('agent_collaboration_events', {
+  id: identityId(),
+  code: publicCode(),
+  collaboration_id: bigint('collaboration_id', { mode: 'bigint' }).notNull().references(() => agentCollaborations.id),
+  actor_principal_id: bigint('actor_principal_id', { mode: 'bigint' }).notNull().references(() => users.id),
+  actor_agent_id: bigint('actor_agent_id', { mode: 'bigint' }),
+  kind: text('kind').notNull(),
+  content: text('content').notNull(),
+  target_agent_id: bigint('target_agent_id', { mode: 'bigint' }),
+  assignment_id: bigint('assignment_id', { mode: 'bigint' }),
+  affected_assignment_codes: text('affected_assignment_codes').array().notNull().default(sql`'{}'::text[]`),
+  parent_event_id: bigint('parent_event_id', { mode: 'bigint' }),
+  a2a_task_id: bigint('a2a_task_id', { mode: 'bigint' }).references(() => a2aTasks.id),
+  idempotency_key: text('idempotency_key').notNull(),
+  request_hash: text('request_hash').notNull(),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  ...codeConstraints('agent_collaboration_events', t),
+  uniqueIndex('uq_agent_collaboration_events_scope').on(t.collaboration_id, t.id),
+  uniqueIndex('uq_agent_collaboration_events_command').on(t.actor_principal_id, t.idempotency_key),
+  uniqueIndex('uq_agent_collaboration_events_a2a').on(t.a2a_task_id).where(sql`${t.a2a_task_id} IS NOT NULL`),
+  index('idx_agent_collaboration_events_parent').on(t.parent_event_id).where(sql`${t.parent_event_id} IS NOT NULL`),
+  index('idx_agent_collaboration_events_assignment').on(t.assignment_id, t.id).where(sql`${t.assignment_id} IS NOT NULL`),
+  foreignKey({ name: 'fk_agent_collaboration_events_actor_owner', columns: [t.actor_agent_id, t.actor_principal_id], foreignColumns: [registeredAgents.id, registeredAgents.principal_id] }),
+  foreignKey({ name: 'fk_agent_collaboration_events_actor', columns: [t.collaboration_id, t.actor_agent_id], foreignColumns: [agentCollaborationMembers.collaboration_id, agentCollaborationMembers.agent_id] }),
+  foreignKey({ name: 'fk_agent_collaboration_events_target', columns: [t.collaboration_id, t.target_agent_id], foreignColumns: [agentCollaborationMembers.collaboration_id, agentCollaborationMembers.agent_id] }),
+  foreignKey({ name: 'fk_agent_collaboration_events_assignment', columns: [t.collaboration_id, t.assignment_id], foreignColumns: [agentCollaborationTasks.collaboration_id, agentCollaborationTasks.id] }),
+  foreignKey({ name: 'fk_agent_collaboration_events_parent', columns: [t.collaboration_id, t.parent_event_id], foreignColumns: [t.collaboration_id, t.id] }),
+  check('ck_agent_collaboration_events_parent', sql`${t.id} IS DISTINCT FROM ${t.parent_event_id}`),
+  check('ck_agent_collaboration_events_affected', sql`cardinality(${t.affected_assignment_codes}) <= 50`),
+  check('ck_agent_collaboration_events_content', sql`char_length(${t.content}) <= 6000`),
+  check('ck_agent_collaboration_events_command', sql`btrim(${t.idempotency_key}) <> '' AND char_length(${t.idempotency_key}) <= 200 AND btrim(${t.request_hash}) <> ''`),
 ]);

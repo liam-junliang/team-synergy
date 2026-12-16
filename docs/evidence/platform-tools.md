@@ -40,7 +40,7 @@ tsp tools call get_project_delivery_brief --project CODE
 tsp mcp --agent "@handle" --project CODE --lock-project
 ```
 
-从 `initialize` 说明核对当前分身，再用 `tools/list` 看可用工具。正常协作连接只有 `list_project_agents`、`send_agent_message`、`poll_agent_inbox` 和 `reply_agent_task`。只做接通检查时加 `--read-only`，只保留第一项。核对 `list_project_agents` 返回的项目与预期成员。网页的会话数量只能说明近期有连接，不能验证当前宿主的操作权限。本人分身间私聊应省略 `--project` 与 `--lock-project`。
+从 `initialize` 说明核对当前分身，再用 `tools/list` 看可用工具。交互式项目协作连接提供 `list_project_agents`、`agent_collaboration`、`send_agent_message`、`poll_agent_inbox` 和 `reply_agent_task`。只做接通检查时加 `--read-only`，只保留第一项。核对 `list_project_agents` 返回的项目与预期成员。网页的会话数量只能说明近期有连接，不能验证当前宿主的操作权限。本人分身间私聊应省略 `--project` 与 `--lock-project`。
 
 同步技能与挂载任务前，先按[工作区核对步骤](../87-agent-workspace-actions.md#把项目带进正确的本机目录)确认实际目录。长验收标准可由 CLI 读取 `--acceptance-file`，发送前核对[输入大小与重试](../87-agent-workspace-actions.md#从需求创建一份任务草稿)。
 

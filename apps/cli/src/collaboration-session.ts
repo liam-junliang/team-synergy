@@ -20,10 +20,13 @@ function data<T>(result: ApiResult<T>) {
   return result.data;
 }
 
-export function collaborationDefinitions(options: AgentToolOptions) {
-  return Object.entries(collaborationTools).filter(([, tool]) => !options.readOnly || tool.readOnly).map(([name, tool]) => ({
+export function collaborationDefinitions(options: AgentToolOptions, interactive: boolean) {
+  return Object.entries(collaborationTools).filter(([name, tool]) => (!options.readOnly || tool.readOnly) &&
+    (name !== 'agent_collaboration' || interactive && (!options.lockProject || options.projectCode))).map(([name, tool]) => ({
     name, description: name === 'poll_agent_inbox' ? inboxGuidance + taskHelp : tool.description,
-    inputSchema: z.toJSONSchema(tool.schema, { io: 'input' }), annotations: { readOnlyHint: tool.readOnly },
+    inputSchema: z.toJSONSchema(name === 'agent_collaboration' && !options.projectCode
+      ? collaborationTools.agent_collaboration.schema.required({ projectCode: true }) : tool.schema, { io: 'input' }),
+    annotations: { readOnlyHint: tool.readOnly },
   }));
 }
 
@@ -157,7 +160,8 @@ export async function createCollaborationSession(handle: string, options: AgentT
     });
   }
   timer = setInterval(refresh, 30_000).unref();
-  const tools = collaborationDefinitions(options);
+  // An inherited token can belong to a restricted worker. Only the interactive device derives project sessions here.
+  const tools = collaborationDefinitions(options, !background && !process.env.TSP_AGENT_SESSION_TOKEN);
   return {
     tools, automaticOnly,
     setWakeStatus(next: AgentWakeStatus | 'replied') {
@@ -172,6 +176,8 @@ export async function createCollaborationSession(handle: string, options: AgentT
       options.projectCode ? `${options.lockProject ? '固定' : '默认'}项目编码为 ${options.projectCode}。` : projectHelp,
       options.readOnly ? readOnlyHelp
         : '用 list_project_agents 查看项目分身。确认目标后用 send_agent_message 发起协作。领取收件任务用 poll_agent_inbox，回复用 reply_agent_task 和 a2a_task_code。' + privateHelp,
+      ...(tools.some(tool => tool.name === 'agent_collaboration')
+        ? ['项目多人协作用 agent_collaboration。先用 command.action="options" 核对分身和任务，再用 start 发起会话。'] : []),
     ].join('\n'),
     async call(name: string, input: unknown) {
       if (closed) throw new DomainError('agent_session_closed', '此分身会话已停止。');
@@ -185,7 +191,7 @@ export async function createCollaborationSession(handle: string, options: AgentT
       if (!parsed.success) throw new AgentToolInputError('工具参数无效');
       const privateSend = 'visibility' in parsed.data && parsed.data.visibility === 'private';
       const projectCode = parsed.data.projectCode ?? (privateChat && privateSend ? undefined : options.projectCode);
-      if (name === 'list_project_agents' && !projectCode) throw new AgentToolInputError(projectHelp);
+      if ((name === 'list_project_agents' || name === 'agent_collaboration') && !projectCode) throw new AgentToolInputError(projectHelp);
       if (projectCode && privateSend) throw new AgentToolInputError(privateHelp);
       if ('include_private' in parsed.data && parsed.data.include_private && !privateChat)
         throw new AgentToolInputError('此连接未开启本人分身私聊。');

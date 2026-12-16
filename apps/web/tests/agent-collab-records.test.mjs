@@ -28,7 +28,7 @@ const thread = {
   base_snapshot: null,
 };
 
-function render({ current, scope = 'all', selected, detail = selected, q, taskCode } = {}) {
+function render({ current, scope = 'all', selected, detail = selected, q, taskCode, sessionCount } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const route = { view: 'agent', agentTab: 'collab', projectCode: current?.code, agentCollabScope: scope,
     agentCollabSearch: q, taskCode, agentThreadCode: selected?.thread_code };
@@ -36,7 +36,7 @@ function render({ current, scope = 'all', selected, detail = selected, q, taskCo
     const key = api.agentCollabKey(user.code);
     client.setQueryData([...key, 'list', scope, scope === 'private' ? undefined : current?.code, taskCode, q], selected ? [selected] : []);
     if (selected) client.setQueryData([...key, 'detail', current?.code, selected.thread_code], detail);
-    client.setQueryData(api.pendingThreadQuery(user.code, current?.code).queryKey, { thread_count: 17 });
+    client.setQueryData(api.pendingThreadQuery(user.code, current?.code).queryKey, { thread_count: 17, session_count: sessionCount });
     i18n.setLocale('en-US', false);
     return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(
       workbench.AgentCollabWorkbench, { user, project: current, route },
@@ -46,6 +46,15 @@ function render({ current, scope = 'all', selected, detail = selected, q, taskCo
     client.clear();
   }
 }
+
+test('the work-session badge links to pending sessions without mixing project counts into private or task filters', () => {
+  const props = { current: project, sessionCount: 3 };
+  const html = render(props);
+  assert.match(html, /3 pending/);
+  assert.ok(html.includes(routing.agentSessionWorkspacePath({ projectCode: project.code }, { filter: 'pending' })));
+  assert.doesNotMatch(render({ ...props, scope: 'private' }), /3 pending/);
+  assert.doesNotMatch(render({ ...props, taskCode: '0123456789ABCDEFGHJK' }), /3 pending/);
+});
 
 test('the empty collaboration space offers one scoped action without an empty list or timeline', () => {
   const personal = render();
@@ -73,6 +82,17 @@ test('the thread page groups messages by local date and exposes the correct auth
   assert.doesNotMatch(stale, /Ready for review|Include the screenshots/);
 });
 
+test('a project consultation links to its originating questions without carrying private thread identifiers', () => {
+  const collaboration_code = '0123456789ABCDEFGHJK';
+  const linked = { ...thread, collaboration_code };
+  const html = render({ current: project, selected: linked });
+  const path = routing.agentSessionWorkspacePath({ projectCode: project.code }, { sessionCode: collaboration_code, panel: 'messages' });
+  assert.ok(html.includes('href="' + path + '"'));
+  assert.doesNotMatch(render({ current: project, selected: { ...linked, collaboration_code: 'invalid' } }), /Back to work session/);
+  const privateThread = { ...linked, visibility: 'private', project_code: null, owner_user_code: user.code };
+  assert.doesNotMatch(render({ scope: 'private', selected: privateThread }), /Back to work session|session=012345/);
+});
+
 test('a personal portrait follows its speaker into the timeline and graph, while other people and notes keep their initials', () => {
   const node = thread.topology.nodes[0];
   const view = (owner, portrait) => render({ current: project, selected: thread, detail: { ...thread,
@@ -82,7 +102,11 @@ test('a personal portrait follows its speaker into the timeline and graph, while
   assert.match(own, /<image[^>]+href="\/agent\/companion-0.webp"/);
   assert.match(own, /data-kind="human_note"[\s\S]*?class="collab-avatar"[^>]*>L<\/span>/);
   assert.doesNotMatch(view('someone-else', 0), /companion-/);
-  assert.doesNotMatch(view(user.code, 7), /companion-7/);
+  for (const index of [4, 5, 6, 7]) {
+    assert.ok(view(user.code, index).includes('/agent/companion-' + index + '.webp'));
+    assert.doesNotMatch(view('someone-else', index), /companion-/);
+  }
+  for (const invalid of [8, 4.5, '6', -1]) assert.match(view(user.code, invalid), /companion-[0-3]\.webp/);
   assert.match(view(user.code, null), /companion-[0-3]\.webp/);
 });
 

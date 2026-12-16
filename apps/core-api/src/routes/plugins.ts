@@ -7,7 +7,7 @@ import { maxPluginArtifactBytes, pluginActions, pluginHosts, pluginKinds, plugin
 import { DomainError } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { unauthorized } from '../auth.js';
-import { bundledArtifacts, readCollabPlugin, readVerifiedArtifacts } from '../bundled-plugins.js';
+import { diagramArtifacts, readCollabPlugin, readVerifiedArtifacts } from '../bundled-plugins.js';
 import { inspectPluginArchive } from '../plugin-archive-inspection.js';
 
 const code = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{20}$/u);
@@ -50,7 +50,7 @@ const diagramDesignManifest = z.object({
   upstream: z.object({
     repository: z.literal('https://github.com/cathrynlavery/diagram-design'), commit: z.string().regex(/^[a-f\d]{40}$/u),
   }),
-  artifacts: bundledArtifacts,
+  artifacts: diagramArtifacts,
 });
 const nativeSmoke = {
   version: '2.6.192', commit: '8a6398c954b61fd98e0a7cfbd4f384ec10e1b7d6',

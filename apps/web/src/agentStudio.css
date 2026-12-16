@@ -13,6 +13,10 @@
 .studio-sky[data-look="1"] { --sky: #ffccaa; --air: #fff0e5; --ink: #a0431e }
 .studio-sky[data-look="2"] { --sky: #9be4ca; --air: #e2f8f0; --ink: #11664a }
 .studio-sky[data-look="3"] { --sky: #e1bff5; --air: #f5eaff; --ink: #7332a4 }
+.studio-sky[data-look="4"] { --sky: #ffc0cc; --air: #fff0f4; --ink: #a52e56 }
+.studio-sky[data-look="5"] { --sky: #ffe589; --air: #fffae2; --ink: #785410 }
+.studio-sky[data-look="6"] { --sky: #c5ea90; --air: #f0fbdc; --ink: #40620d }
+.studio-sky[data-look="7"] { --sky: #97e0fb; --air: #e3f7ff; --ink: #035f83 }
 .studio-body {
   display: grid;
   grid-template-columns: 48% minmax(0, 1fr);
@@ -62,9 +66,11 @@
 @media (prefers-reduced-motion: reduce) { .companion img { animation: none } }
 .studio-about { min-width: 0; max-width: 490px; display: grid; gap: 16px; padding: 1rem 1rem 1rem 0; justify-items: start }
 .studio-eyebrow { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; font-size: 13px; color: #485674 }
-.studio-eyebrow span:first-child { display: inline-flex; align-items: center; gap: .4rem }
-.studio-eyebrow span:first-child::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #8794ac }
-.studio-eyebrow span.is-online:first-child::before { background: #059669; box-shadow: 0 0 0 4px #10b98119 }
+.studio-eyebrow > span:first-child { display: inline-flex; align-items: center; gap: .4rem }
+.studio-eyebrow > span:first-child::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #8794ac }
+.studio-eyebrow > span.is-online:first-child::before { background: #059669; box-shadow: 0 0 0 4px #10b98119 }
+.studio-client-settings { color: var(--ink); background: #ffffffad; border: 1px solid #ffffffca; border-radius: 20px; padding: 5px 10px; font-weight: 600 }
+.studio-client-settings:hover { background: #fff }
 .studio-about h2 { font-size: clamp(32px, 4.7cqw, 56px); font-weight: 800; line-height: 1.13; letter-spacing: -.045em; max-width: 100% }
 .studio-first h2 { font-size: clamp(28px, 3.8cqw, 44px) }
 .studio-about p { font-size: 16px; line-height: 1.8; color: #3a4b68; white-space: pre-line }

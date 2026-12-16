@@ -198,7 +198,9 @@ export function RemoteMcpConnectionGuide({ accountCode, projects, target, onLoca
               </div>
               <div>
                 <p className="mb-1 text-xs font-semibold text-slate-800">Antigravity <span className="font-normal text-slate-500">(mcp_config.json)</span></p>
-                <CopyCommand command={JSON.stringify({ mcpServers: { teamsynergy: { serverUrl: endpoint } } }, null, 2)} copyLabel={t('复制 Antigravity 配置')} />
+                <CopyCommand command={JSON.stringify({ mcpServers: { teamsynergy: {
+                  serverUrl: endpoint, headers: { 'X-TSP-Harness-Kind': 'antigravity' },
+                } } }, null, 2)} copyLabel={t('复制 Antigravity 配置')} />
               </div>
               <div>
                 <p className="mb-1 text-xs font-semibold text-slate-800">{t('通用远程 HTTP MCP（mcp.json）')}</p>

@@ -10,6 +10,7 @@ import { DomainError } from '@team-synergy/domain';
 import { schema } from '@team-synergy/persistence';
 
 export type Actor = { id: bigint; code: string };
+export type CollabProject = Awaited<ReturnType<typeof projectAccess>>;
 export type Thread = {
   id: string; code: string; visibility: 'public' | 'private'; owner_principal_id: string; project_id: string | null;
   project_code: string | null; task_id: string | null; topic_id: string | null; base_snapshot: number | null;
@@ -33,7 +34,7 @@ export async function projectAccess(db: AccessDb, actor: Actor, code: string, mo
   if (!project) throw new DomainError('project_not_found', '项目不存在');
   if (mode === 'write') await lockProjectWriteRows(db, project.id, actor.id);
   const access = await assertProjectAccess(db, project.id, actor.id, mode);
-  return { ...project, canWrite: access.role !== 'viewer' && project.status === 'active' };
+  return { ...project, role: access.role, canWrite: access.role !== 'viewer' && project.status === 'active' };
 }
 
 export async function threadAccess(db: AccessDb, actor: Actor, code: string, lock = false): Promise<Thread> {
@@ -121,9 +122,8 @@ function pendingFor(actor: Actor, canRule: SQL) {
     or (t.status='awaiting_ruling' and t.owner_principal_id=${actor.id} and ${canRule}))`;
 }
 
-async function visibleThreads(db: AccessDb, actor: Actor, projectCode: string | undefined, pending: boolean) {
-  if (projectCode) {
-    const project = await projectAccess(db, actor, projectCode, 'read');
+async function visibleThreads(db: AccessDb, actor: Actor, project: CollabProject | undefined, pending: boolean) {
+  if (project) {
     const visible = publicThreads([project.id]);
     return pending ? sql`${visible} and ${pendingFor(actor, sql`${project.canWrite}`)}` : visible;
   }
@@ -134,15 +134,16 @@ async function visibleThreads(db: AccessDb, actor: Actor, projectCode: string | 
   return sql`${accessible(visible)} and ${pendingFor(actor, accessible(writable))}`;
 }
 
-export async function pendingThreadCount(db: AccessDb, actor: Actor, projectCode?: string) {
-  const visible = await visibleThreads(db, actor, projectCode, true);
+export async function pendingThreadCount(db: AccessDb, actor: Actor, project?: CollabProject) {
+  const visible = await visibleThreads(db, actor, project, true);
   const [result] = await rows<{ thread_count: number }>(db, sql`
     select count(*)::int as thread_count from a2a_threads t where ${visible}`);
   return result;
 }
 
 export async function listThreads(db: AccessDb, actor: Actor, filter: CollabThreadFilters) {
-  const conditions = [await visibleThreads(db, actor, filter.project, filter.scope === 'pending')];
+  const project = filter.project ? await projectAccess(db, actor, filter.project, 'read') : undefined;
+  const conditions = [await visibleThreads(db, actor, project, filter.scope === 'pending')];
   if (filter.task) conditions.push(sql`k.code=${filter.task}`);
   if (filter.scope === 'private' || filter.scope === 'public') conditions.push(sql`t.visibility=${filter.scope}`);
   if (filter.q) conditions.push(sql`(strpos(lower(t.title), lower(${filter.q}))>0 or t.code=${filter.q} or
@@ -186,7 +187,11 @@ export async function threadDetail(db: AccessDb, actor: Actor, thread: Thread): 
   const requirements = task ? await rows<CollabThreadDetail['linked_requirements'][number]>(db, sql`select r.code as requirement_code, r.title
     from tasks k join requirements r on r.id=k.requirement_id or exists(select 1 from task_requirements l where l.task_id=k.id and l.requirement_id=r.id)
     where k.id=${thread.task_id} order by (r.id=k.requirement_id) desc nulls last, r.id`) : [];
-  return { ...summary, messages, topology: { nodes, edges }, linked_task: task ?? null, linked_requirements: requirements,
+  const [session] = thread.visibility === 'public' && thread.project_id ? await rows<{ collaboration_code: string }>(db, sql`
+    select s.code collaboration_code from a2a_tasks d join agent_collaboration_events e on e.a2a_task_id=d.id
+    join agent_collaborations s on s.id=e.collaboration_id
+    where d.thread_id=${thread.id} and s.project_id=${thread.project_id} limit 1`) : [];
+  return { ...summary, ...session, messages, topology: { nodes, edges }, linked_task: task ?? null, linked_requirements: requirements,
     can_viewer_ruling: thread.canWrite, can_viewer_publish_excerpt: thread.visibility === 'private' && thread.excerpt_published_thread_id === null,
     can_viewer_adopt: thread.visibility === 'public' && thread.canWrite,
     can_viewer_propose_experience: thread.visibility === 'public' && thread.canWrite && process.env.TSP_MEMORY_ENABLED === '1' };

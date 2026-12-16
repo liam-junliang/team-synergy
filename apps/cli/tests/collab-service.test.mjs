@@ -39,6 +39,7 @@ async function fixture(t) {
     "if (process.argv.includes('--help')) { console.log('--ignore-user-config --ephemeral --sandbox --json --strict-config'); process.exit(0); }",
     "if (process.argv[2] === 'login') process.exit(0);",
     "appendFileSync(" + JSON.stringify(calls) + ", readFileSync(0,'utf8') + '\\n');",
+    "if (!process.argv.includes('--ephemeral')) console.log(JSON.stringify({type:'thread.started',thread_id:'e4c1a584-3333-4fba-8121-c9a5d40a091b'}));",
     "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'fixture-reply'}}));",
     "console.log(JSON.stringify({type:'turn.completed'}));",
   ].join('\n'));
@@ -61,7 +62,7 @@ async function fixture(t) {
         const item = { a2a_task_code: 'A'.repeat(20), task_kind: 'readonly_consult', state: 'working', project_code: project,
           gate_status: 'not_required', inbound_policy: 'auto_readonly', messages: [
             { message_code: 'H'.repeat(20), kind: 'agent_message', role: 'requester', content: 'earlier-question' },
-            { message_code: 'Q'.repeat(20), kind: 'agent_message', role: 'requester', content: 'private-question' },
+            { message_code: state.question ?? 'Q'.repeat(20), kind: 'agent_message', role: 'requester', content: 'private-question' },
           ] };
         return ok({ items: client === luke && !answers.length && state.reply ? [item] : [], has_more: false, capabilities });
       }
@@ -81,7 +82,7 @@ async function fixture(t) {
         background_instance: state.legacy ? undefined : body.background_instance });
     }
     const agent = agents.find(row => route.startsWith('/agents/' + row.agent_code + '/'));
-    if (agent && route.endsWith('/runtime')) return ok(agent);
+    if (agent && route.endsWith('/runtime')) return ok({ ...agent, wake_session_mode: state.preserve ? 'client' : 'ephemeral' });
     if (agent && route.endsWith('/executors')) {
       if (state.reject) return fail('agent_executor_conflict');
       return ok({ executor_code: state.executorCode ?? 'E'.repeat(20), project_code: project, harness_kind: body.harness_kind, role: body.role ?? 'fixed',
@@ -118,7 +119,7 @@ async function fixture(t) {
   });
   const connect = (agent = luke, ...extra) => ['agent', 'connect', '--harness', 'codex', '--background',
     '--project', project, '--agent', agent.handle, '--agent-code', agent.agent_code, '--runtime', runtime, ...extra];
-  return { home, host, cwd, connect, invoke, run, events, state, answers, calls, login, env };
+  return { home, host, cwd, connect, invoke, run, events, state, answers, calls, login, env, runtime };
 }
 
 test('a missing or mismatched tspd fails preflight before registering a route or stopping the old service', async t => {
@@ -143,6 +144,7 @@ test('a missing or mismatched tspd fails preflight before registering a route or
 
 test('one service per login, separate personas on one executor and no changes to native MCP', async t => {
   const f = await fixture(t);
+  f.state.preserve = true;
   const result = await f.invoke(...f.connect(luke, '--private-chat', '--daily-limit', '1'));
   assert.equal(result.role, 'fixed');
   assert.equal(result.background, true);
@@ -168,7 +170,7 @@ test('one service per login, separate personas on one executor and no changes to
   const status = await f.invoke('service', 'status');
   assert.equal(status.pid, a.pid);
   assert.equal(status.bindings.length, 2);
-  assert.doesNotMatch(JSON.stringify(status), /device-fixture|scoped-@|private-question|persona-|fixture-reply/);
+  assert.doesNotMatch(JSON.stringify(status), /device-fixture|scoped-@|private-question|persona-|fixture-reply|e4c1a584/);
   assert.equal((await f.run('agent', 'doctor', '--background', '--harness', 'codex')).error.code, 'agent_executor_ambiguous');
   const current = await f.invoke('agent', 'current', '--background', '--harness', 'codex', '--agent-code', mia.agent_code);
   assert.equal(current.handle, mia.handle);
@@ -179,6 +181,15 @@ test('one service per login, separate personas on one executor and no changes to
   assert.equal(doc.dailyLimit, 1);
   assert.equal(doc.wake, 'limit_reached');
   assert.ok(doc.lastReply);
+  const id = 'e4c1a584-3333-4fba-8121-c9a5d40a091b';
+  assert.equal(doc.sessionMode, 'client');
+  assert.equal(doc.sessionHistory, 'saved');
+  assert.deepEqual(doc.lastClientSession, { id, resume: 'codex resume ' + id,
+    runtime: f.runtime, environment: { CODEX_HOME: f.host } });
+  f.state.preserve = false;
+  const disabled = await f.invoke('agent', 'doctor', ...single);
+  assert.equal(disabled.sessionMode, 'ephemeral');
+  assert.equal(disabled.lastClientSession, undefined);
   const restart = await f.invoke('service', 'restart');
   assert.notEqual(restart.pid, a.pid);
   assert.equal((await f.invoke('agent', 'doctor', ...single)).usedToday, 1);
@@ -196,6 +207,53 @@ test('one service per login, separate personas on one executor and no changes to
   assert.equal((await f.invoke('service', 'stop')).running, false);
   assert.equal((await f.invoke('service', 'doctor')).running, false);
   assert.equal(f.answers.length, 1);
+});
+
+test('OpenCode remembers the selected history location across service restarts and respects in-memory mode', async t => {
+  const f = await fixture(t);
+  const db = path.join(f.cwd, 'custom.db');
+  writeFileSync(db, '');
+  f.env.OPENCODE_DB = db;
+  f.state.preserve = true;
+  f.state.reply = false;
+  writeFileSync(path.join(f.host, 'opencode.json'), JSON.stringify({
+    model: 'fixture/loop', provider: { fixture: { npm: '@ai-sdk/openai-compatible',
+      options: { baseURL: 'http://127.0.0.1:1/v1' }, models: { loop: {} } } },
+  }));
+  writeFileSync(f.runtime, [
+    "import { appendFileSync } from 'node:fs';",
+    "if (process.argv[2] === '--version') console.log('1.14.21');",
+    "else if (process.argv[2] === 'models') console.log('fixture/loop');",
+    "else if (process.argv[2] === 'run') {",
+    "  appendFileSync(" + JSON.stringify(f.calls) + ", process.env.OPENCODE_DB + '\\n');",
+    "  for (const [type,part] of [['step_start',{}],['text',{text:'ok'}],['step_finish',{reason:'stop'}]])",
+    "    console.log(JSON.stringify({ type, sessionID:'ses_1234567890abc', part }));",
+    "}",
+  ].join('\n'));
+  const options = [...f.connect(), '--host-home', f.host];
+  options[options.indexOf('codex')] = 'opencode';
+  await f.invoke(...options);
+  await f.invoke('service', 'stop');
+  f.env.OPENCODE_DB = path.join(f.cwd, 'unrelated.db');
+  f.state.reply = true;
+  await f.invoke('service', 'start');
+  await until(() => f.answers.length);
+  const doc = (await f.invoke('service', 'doctor')).bindings[0];
+  assert.equal(doc.sessionHistory, 'saved');
+  assert.equal(doc.lastClientSession.resume, 'opencode --session ses_1234567890abc');
+  assert.deepEqual(doc.lastClientSession.environment, { OPENCODE_DB: db });
+  assert.ok(!JSON.stringify(f.events).includes('custom.db'));
+  assert.equal(readFileSync(f.calls, 'utf8').trim(), db);
+  await f.invoke('service', 'stop');
+  f.env.OPENCODE_DB = ':memory:';
+  f.state.question = 'W'.repeat(20);
+  f.answers.length = 0;
+  await f.invoke(...options, '--switch');
+  await until(() => f.answers.length);
+  const temporary = (await f.invoke('service', 'doctor')).bindings[0];
+  assert.equal(temporary.sessionHistory, 'not_saved');
+  assert.equal(temporary.lastClientSession, undefined);
+  assert.equal(readFileSync(f.calls, 'utf8').trim().split('\n').at(-1), ':memory:');
 });
 
 test('reconnecting after web removal recreates only the revoked listener and preserves the daily ledger', async t => {

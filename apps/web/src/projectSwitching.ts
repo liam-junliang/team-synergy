@@ -1,5 +1,5 @@
 import type { ProjectSummary, TeamSummary } from './api';
-import { PROJECT_SECTIONS, agentCollabWorkspacePath, agentFleetWorkspacePath, agentMemoryWorkspacePath, agentWorkspacePath, pluginWorkspacePath, projectHomeWorkspacePath, projectWorkspacePath, requirementWorkspacePath, taskBoardPath, testingWorkspacePath, type WorkspaceRoute } from './workspaceRouting.ts';
+import { PROJECT_SECTIONS, agentCollabWorkspacePath, agentFleetWorkspacePath, agentMemoryWorkspacePath, agentSessionWorkspacePath, agentWorkspacePath, pluginWorkspacePath, projectHomeWorkspacePath, projectWorkspacePath, requirementWorkspacePath, taskBoardPath, testingWorkspacePath, type WorkspaceRoute } from './workspaceRouting.ts';
 
 /** Carry navigation context across projects, never identifiers owned by the previous project. */
 export function projectSwitchPath(route: WorkspaceRoute, projectCode: string): string {
@@ -13,7 +13,8 @@ export function projectSwitchPath(route: WorkspaceRoute, projectCode: string): s
       });
       case 'authorize':
       case 'mcp-consent': return agentFleetWorkspacePath({ projectCode }, { drawer: 'connect' });
-      case 'collab': return agentCollabWorkspacePath({ projectCode }, { scope: route.agentCollabScope, q: route.agentCollabSearch });
+      case 'collab': return route.agentSessions ? agentSessionWorkspacePath({ projectCode })
+        : agentCollabWorkspacePath({ projectCode }, { scope: route.agentCollabScope, q: route.agentCollabSearch });
       default: return agentWorkspacePath(route.agentTab, { projectCode });
     }
   }

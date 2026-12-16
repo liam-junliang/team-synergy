@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useRef, useState, type ReactNode } from 'react';
 import { AgentHandleSchema, type RegisteredAgentSummary } from '../../../packages/contracts/src/agent-network';
 import { portrait } from './agentPortrait';
+import { agentHarnessLabels } from './AgentRegistrationFields';
 import { AgentEquipment } from './AgentEquipment';
 import { AgentIdentityHistory } from './AgentIdentityHistory';
 import { AgentPersonality, type IdentityDraft } from './AgentPersonality';
@@ -11,7 +12,7 @@ import { safeCode } from './AgentStarter';
 import type { ProjectSummary } from './api';
 import { t } from './i18n';
 import { CopyCommand, SkillError } from './SkillShared';
-import { agentFleetWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { agentFleetWorkspacePath, agentSessionWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 import './agentStudio.css';
 
 function Companion({ look }: { look: number }) {
@@ -35,6 +36,17 @@ export function FirstCompanion({ create }: { create: () => void }) {
   </section>;
 }
 
+// Changing agents remounts the gallery. Keep its selection visible without scrolling the rest of the page.
+function revealSelection(button: HTMLButtonElement | null) {
+  const roster = button?.parentElement;
+  if (!button || !roster) return;
+  const item = button.getBoundingClientRect();
+  const view = roster.getBoundingClientRect();
+  if (item.left < view.left || item.right > view.right) {
+    roster.scrollLeft += item.left - view.left + (item.width - view.width) / 2;
+  }
+}
+
 type Section = 'history' | 'equipment' | 'local' | 'sharing' | 'revisions';
 const sections: Record<Section, string> = { history: '工作经历', equipment: '已装备技能', local: '本机接入', sharing: '连接与共享', revisions: '成长史' };
 
@@ -56,6 +68,7 @@ export function AgentStudio({ agent, roster, select, project, projects, children
   const profile = runtime.isSuccess && !runtime.isPaused && runtime.data.agent_code === agent.agent_code &&
     runtime.data.project_code === (projectCode ?? null) && !agent.revoked_at ? runtime.data : undefined;
   const look = portrait(agent);
+  const client = t(agentHarnessLabels[agent.harness_kind] ?? agentHarnessLabels.custom);
   const bound = !!projectCode && !!agent.shared_in_current_project && agent.shared_project_codes.includes(projectCode) && !!profile?.project_bound;
   const pins = (profile?.equipped_skills ?? []).filter(skill => skill.scope_type === 'platform' || (bound && skill.project_code === projectCode));
   const openPanel = (tab: 'history' | 'equipment' | 'sharing') => {
@@ -73,6 +86,9 @@ export function AgentStudio({ agent, roster, select, project, projects, children
             <span className={agent.online && !agent.revoked_at ? 'is-online' : undefined}>{t(agent.revoked_at ? '已吊销' : agent.online ? '在线' : '离线')}</span>
             <span>{agent.handle}</span>
             {profile && <span>v{profile.revision}</span>}
+            {!agent.revoked_at && <button type="button" className="studio-client-settings" onClick={() => openPanel('sharing')}>
+              {t('客户端设置 · {client}', { client })}<span aria-hidden="true"> ↓</span>
+            </button>}
           </div>
           <h2>{agent.display_name}</h2>
           {runtime.isError ? <div className="space-y-2">
@@ -96,11 +112,14 @@ export function AgentStudio({ agent, roster, select, project, projects, children
               {t('继续昨天的工作')}<span aria-hidden="true">↗</span>
             </button>
             <button type="button" className="studio-secondary" disabled={!profile} onClick={() => setEditing({})}>{t('人格与默契')}</button>
+            {bound && context.projectCode === projectCode && <a className="studio-secondary"
+              href={agentSessionWorkspacePath(context, { create: true, initiatorCode: agent.agent_code })}>{t('发起工作会话')} ↗</a>}
           </div>}
         </div>
       </div>
       {roster.length > 1 && <div className="studio-roster" role="group" aria-label={t('切换 Agent')}>
         {roster.map(item => <button type="button" key={item.agent_code} aria-pressed={item.agent_code === agent.agent_code}
+          ref={item.agent_code === agent.agent_code ? revealSelection : undefined}
           onClick={() => select(item.agent_code)} title={item.handle}>
           <img alt="" src={`/agent/companion-${portrait(item)}.webp`} width="56" height="56" />
           <span className="min-w-0"><strong className="block truncate">{item.display_name}</strong>
@@ -127,7 +146,7 @@ export function AgentStudio({ agent, roster, select, project, projects, children
         {bound && <div className="ui-surface flex flex-wrap items-center justify-between gap-4 p-5">
           <div className="min-w-0 flex-1 basis-72">
             <h3 className="ui-section-title [overflow-wrap:anywhere]">{t('在本机使用 {agent}', { agent: agent.display_name })}</h3>
-            <p className="ui-help mt-2">{t('选择 Codex、DSH、OpenCode 或 Claude Code，复制一条命令接入当前项目。')}</p>
+            <p className="ui-help mt-2">{t('选择客户端，复制一条命令即可接入当前项目。')}</p>
             {Array.isArray(agent.executors) && <button type="button" className="ui-next-action mt-2" onClick={() => openPanel('sharing')}>
               {t('查看后台执行器')} <span aria-hidden="true">→</span>
             </button>}

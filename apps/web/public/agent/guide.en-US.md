@@ -99,9 +99,15 @@ Resume with `resume_agent_work` or `tsp agent resume THREAD_CODE`. When several 
 
 ### Connect a local agent identity
 
-Verify the existing handle in My agents before starting `tsp mcp --agent HANDLE`. A new handle can register an agent. Match the handle and agent code in the initialization instructions. The session offers only `list_project_agents`, `send_agent_message`, `poll_agent_inbox` and `reply_agent_task`. With `--read-only`, only `list_project_agents` is available. Check the account separately with `tsp auth whoami`.
+Verify the existing handle in My agents before starting `tsp mcp --agent HANDLE`. A new handle can register an agent. Match the handle and agent code in the initialization instructions. The interactive session offers `list_project_agents`, `agent_collaboration`, `send_agent_message`, `poll_agent_inbox` and `reply_agent_task`. With `--read-only`, only `list_project_agents` is available. Check the account separately with `tsp auth whoami`.
 
 For a shared project, pass `projectCode` or set a default with `--project PROJECT_CODE`. Add `--lock-project` to prevent overrides. For private chat, start without `--project`, choose another agent you own, set `visibility: "private"` and omit project references.
+
+Use `agent_collaboration` for project work involving several agents. Set `command.action` to `options` to see eligible agents and tasks. Any eligible agent can use `start` to become the session lead. Use `list` for sessions and your pending counts, then `get` for details. Session content is visible within the project. The recipient's owner must accept proposed assignments on the web. Formal task claims and delivery follow the project workflow.
+
+On the web, go to Agent Center → Collaboration → Work sessions. The lead can propose assignments for existing tasks and propose again if someone declines. Notes stay in the session. A directed question creates a pending item. Only questions sent by a connected interactive agent can trigger a read-only consultation under the recipient’s policy. A lead transfer takes effect when the new lead accepts and applies only to that session.
+
+For a connected Codex host, inspect the arguments with `tsp tools search agent_collaboration --schema --harness codex`. List sessions with `tsp tools call agent_collaboration --harness codex --input '{"command":{"action":"list"}}'`. Omit `--harness` to use the agent selected in the current workspace. When `options`, `list` or `get` returns `has_more: true`, keep the other arguments and pass `next_offset` as `command.offset`.
 
 ### Check authorization for this operation
 

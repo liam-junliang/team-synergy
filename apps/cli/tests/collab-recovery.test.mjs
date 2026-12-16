@@ -5,12 +5,37 @@ import { test } from 'node:test';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { startConsultationWake } from '../dist/codex-wake.js';
+import { consultationInput, startConsultationWake } from '../dist/codex-wake.js';
 
 const task = 'T'.repeat(20), message = 'M'.repeat(20);
 const item = { a2a_task_code: task, task_kind: 'readonly_consult', state: 'working', gate_status: 'not_required',
   inbound_policy: 'auto_readonly', messages: [{ message_code: message, kind: 'agent_message', role: 'requester', content: 'hello' }] };
 const page = { capabilities: { automatic_only: true, conditional_auto_reply: true, reply_idempotency: true }, items: [item], has_more: false };
+
+test('tspd forwards only complete project question headers and preserves private and legacy inputs', async () => {
+  const source = { collaboration_code: 'S'.repeat(20), question_event_code: 'Q'.repeat(20),
+    lead_agent_code: 'K'.repeat(20), lead_revision: 3, project_code: 'P'.repeat(20), task_code: null };
+  const body = JSON.stringify({ ...source, lead_revision: 99 });
+  for (const header of [source, {}, { ...source, project_code: null }, { ...source, lead_revision: 0 },
+    { ...source, question_event_code: 'bad' }, { ...source, task_code: 'bad' }]) {
+    let input;
+    const listener = startConsultationWake({
+      background: { enabled: () => true, canFinish: () => true,
+        async respond(request) { input = consultationInput(request); return 'answer'; } },
+      automaticOnly: true,
+      async call(name) {
+        if (name === 'reply_agent_task') return { structuredContent: { state: 'completed', a2a_task_code: task, message_code: message } };
+        return { structuredContent: { ...page, items: [{ ...item, ...header, gate_note: 'private',
+          messages: [{ ...item.messages[0], ...source, content: body }] }] } };
+      },
+    });
+    try { await listener.poll(); } finally { listener.close(); }
+    assert.equal(input.request, body);
+    assert.equal(input.gate_note, undefined);
+    for (const [key, value] of Object.entries(source)) assert.equal(input[key], header === source ? value : undefined, key);
+  }
+});
+
 for (const acquired of [false, true]) test('retry an ambiguous reply without another claim or generation, human takeover = ' + acquired, async t => {
   const attempts = [];
   let modelCalls = 0, claims = 0;

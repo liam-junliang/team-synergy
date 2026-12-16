@@ -1,17 +1,20 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { maxPluginArtifactBytes, pluginHosts } from '@team-synergy/contracts';
+import { diagramDesignHosts, maxPluginArtifactBytes, pluginHosts, type PluginHost } from '@team-synergy/contracts';
 import { DomainError } from '@team-synergy/domain';
 import { z } from 'zod';
 
-export const bundledArtifacts = z.array(z.object({
-  host: z.enum(pluginHosts), format: z.enum(['zip', 'tgz']), filename: z.string(),
+const artifactSchema = z.object({
+  format: z.enum(['zip', 'tgz']), filename: z.string(),
   size_bytes: z.number().int().positive().max(maxPluginArtifactBytes), sha256: z.string().regex(/^[a-f\d]{64}$/u),
   installation_instructions: z.string().max(4000),
-})).length(pluginHosts.length);
+});
+export const diagramArtifacts = z.array(artifactSchema.extend({ host: z.enum(diagramDesignHosts) })).length(diagramDesignHosts.length);
+const collabArtifacts = z.array(artifactSchema.extend({ host: z.enum(pluginHosts) })).length(pluginHosts.length);
 
-export async function readVerifiedArtifacts(directory: URL, prefix: string, artifacts: z.infer<typeof bundledArtifacts>) {
-  if (new Set(artifacts.map(artifact => artifact.host)).size !== pluginHosts.length) throw new Error('duplicate targets');
+export async function readVerifiedArtifacts<T extends PluginHost>(directory: URL, prefix: string,
+  artifacts: (z.infer<typeof artifactSchema> & { host: T })[]) {
+  if (new Set(artifacts.map(artifact => artifact.host)).size !== artifacts.length) throw new Error('duplicate targets');
   return Promise.all(artifacts.map(async artifact => {
     const format = artifact.host === 'dsh' ? 'tgz' : 'zip';
     if (artifact.format !== format || artifact.filename !== `${prefix}-${artifact.host}.${format}`) {
@@ -27,7 +30,7 @@ export async function readVerifiedArtifacts(directory: URL, prefix: string, arti
 
 const collabManifest = z.object({
   schema_version: z.literal(1), plugin: z.literal('team-synergy-collab'), version: z.string().regex(/^\d+\.\d+\.\d+$/u),
-  artifacts: bundledArtifacts,
+  artifacts: collabArtifacts,
   signature: z.object({ algorithm: z.literal('ed25519'), value: z.string().base64() }).optional(),
 });
 

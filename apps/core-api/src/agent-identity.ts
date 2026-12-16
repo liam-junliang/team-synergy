@@ -44,7 +44,7 @@ export async function insertAgent(tx: AgentTx, principalId: bigint, input: Creat
   const handleKey = input.handle?.replace(/^@/, '').toLowerCase() ?? 'agent-' + randomBytes(6).toString('hex');
   const [row] = await tx.insert(agents).values({
     principal_id: principalId, handle: '@' + handleKey, handle_key: handleKey, display_name: input.display_name,
-    persona: input.persona, agreements_json: input.agreements, portrait: input.portrait,
+    persona: input.persona, agreements_json: input.agreements, portrait: input.portrait, wake_session_mode: input.wake_session_mode,
     description: input.description ?? '', harness_kind: input.harness_kind, default_profile: input.default_profile,
     inbound_policy: input.inbound_policy, skills_json: input.skills, endpoint_url: input.endpoint_url ?? null,
     same_account_inbound_policy: input.same_account_inbound_policy, other_account_inbound_policy: input.other_account_inbound_policy,
@@ -85,6 +85,7 @@ export function allowedInboxTask(allowTaskWrite: boolean, writableProjects: bigi
 export async function listOwnedAgents(db: Store, principalCode: string, currentProject?: string, onlyCode?: string): Promise<RegisteredAgentSummary[]> {
   const rows = await db.select({
     ...cardFields, endpoint: agents.endpoint_url, created: agents.created_at, portrait: agents.portrait,
+    wake_session_mode: agents.wake_session_mode,
     managed: currentProject ? sql<boolean>`exists (select 1 from agent_executors e join projects p on p.id = e.project_id
       where e.agent_id = ${agents.id} and p.code = ${currentProject} and e.released_at is null)` : sql<null>`null`,
     inbound: sql<boolean>`${agents.inbound_token_hash} is not null`,
@@ -130,6 +131,7 @@ export async function listOwnedAgents(db: Store, principalCode: string, currentP
     const codes = byAgent.get(row.id)?.codes ?? [];
     const same = inboundPolicy(row, true), other = inboundPolicy(row, false);
     return { ...card(row), portrait: row.portrait, endpoint_url: row.endpoint, shared_project_codes: codes,
+      wake_session_mode: row.wake_session_mode,
       inbound_policy: legacyInboundPolicy([same, other]), same_account_inbound_policy: same, other_account_inbound_policy: other,
       shared_in_current_project: currentProject !== undefined && codes.includes(currentProject),
       bound_grant_count: row.grants, active_session_count: row.sessions.active, unread_inbox_count: byAgent.get(row.id)?.count ?? 0,
@@ -152,7 +154,7 @@ export async function readAgentRuntime(tx: AgentTx, principalCode: string, agent
   const owner = await agentOwner(tx, principalCode);
   const [profile] = await tx.select({
     persona: agents.persona, agreements: agents.agreements_json, revision: agents.identity_revision, portrait: agents.portrait,
-    sleep_model_enabled: agents.sleep_model_enabled,
+    sleep_model_enabled: agents.sleep_model_enabled, wake_session_mode: agents.wake_session_mode,
   }).from(agents).where(and(eq(agents.code, agentCode), eq(agents.principal_id, owner.id), isNull(agents.revoked_at))).limit(1);
   if (!profile) throw new DomainError('agent_not_found', '未找到可用的 Agent');
   if (projectCode) await agentProjectAccess(tx, { principalCode, projectCode: null, allowTaskWrite: false }, projectCode);
@@ -179,6 +181,17 @@ export async function agentProjectAccess(db: Store, grant: ProjectViewer, projec
     if (!bound) throw denied();
   }
   return { project, role: access.role };
+}
+
+// Historical text stays readable under its thread ACL. Only attach a live profile
+// while the sender is still visible in that project or belongs to the private owner.
+export function visibleInboxSender(projectId: bigint | null, ownerId: bigint) {
+  const visible = projectId === null ? eq(agents.principal_id, ownerId) : sql`exists (
+    select 1 from ${projects} join lateral (${projectRosterIds}) roster on roster.principal_id=${agents.principal_id}
+    join ${bindings} on ${bindings.project_id}=${projects.id} and ${bindings.agent_id}=${agents.id}
+    where ${projects.id}=${projectId} and ${bindings.enabled})`;
+  return and(isNull(agents.revoked_at), visible, sql`exists (
+    select 1 from ${users} where ${users.id}=${agents.principal_id} and ${activeUser})`);
 }
 
 export async function listProjectAgents(db: Db, grant: ProjectViewer, projectCode: string, page?: Pick<ListProjectAgents, 'cursor' | 'limit'>) {

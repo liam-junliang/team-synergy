@@ -11,7 +11,7 @@ import { AgentStarter } from './AgentStarter';
 import { TaskBaselinePanel } from './TaskBaselinePanel';
 import { TaskWorkflowPanel } from './TaskWorkflowPanel';
 import { EVIDENCE_RESULT_LABEL } from './taskWebWorkflow';
-import { agentCollabWorkspacePath, parseWorkspacePath, projectHomeWorkspacePath, requirementWorkspacePath, taskArtifactTestingPath, taskWorkspacePath } from './workspaceRouting';
+import { agentCollabWorkspacePath, agentSessionWorkspacePath, parseWorkspacePath, projectHomeWorkspacePath, requirementWorkspacePath, taskArtifactTestingPath, taskWorkspacePath } from './workspaceRouting';
 import { getTaskAgentCollabSummary, taskAgentCollabKey } from './agentNetworkApi';
 
 /** 审计动作中文映射 */
@@ -325,13 +325,18 @@ export function TaskDetail({ task, events, stale, staleHint, canManageWorkflow, 
         </details>
       </section>
 
-      {collabSummary.isSuccess && collabSummary.data.message_count > 0 && <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700" aria-label={t('任务协作摘要')}>
-        <span>
-          {t('{count} 条 Agent 协作消息', { count: collabSummary.data.message_count })}
-          <span className={collabSummary.data.pending_action_count ? 'font-semibold text-amber-800' : 'text-slate-500'}> · {t('{count} 项待确认', { count: collabSummary.data.pending_action_count })}</span>
-        </span>
-        <a className="ui-context-action" href={agentCollabWorkspacePath({ projectCode: task.project_code, agentReturnPath: boardPath }, { taskCode: task.code })}>
-          {t('在 Agent 中心查看完整脉络 ↗')}
+      {viewerCode && collabSummary.isSuccess && collabSummary.data.task_code === task.code && <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700" aria-label={t('任务协作摘要')}>
+        {collabSummary.data.message_count > 0 && <>
+          <span>
+            {t('{count} 条 Agent 协作消息', { count: collabSummary.data.message_count })}
+            <span className={collabSummary.data.pending_action_count ? 'font-semibold text-amber-800' : 'text-slate-500'}> · {t('{count} 项待确认', { count: collabSummary.data.pending_action_count })}</span>
+          </span>
+          <a className="ui-context-action" href={agentCollabWorkspacePath({ projectCode: task.project_code, agentReturnPath: boardPath }, { taskCode: task.code })}>
+            {t('在 Agent 中心查看完整脉络 ↗')}
+          </a>
+        </>}
+        <a className="ui-context-action" href={agentSessionWorkspacePath({ projectCode: task.project_code, agentReturnPath: boardPath }, { taskCode: task.code })}>
+          {t('工作会话 · 分工与答疑')} ↗
         </a>
       </div>}
 

@@ -1,8 +1,8 @@
-import { existsSync } from 'node:fs';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
-import { hostEnvironment, instructions, run } from './responder-process.js';
+import { hostEnvironment, instructions, modelInput, run, type Responder } from './responder-process.js';
 
 // OpenCode merges machine-managed settings after OPENCODE_CONFIG_CONTENT.
 // Do not start a turn where a later source could enable plugins or tools.
@@ -42,7 +42,27 @@ async function localModel(home: string) {
   return { provider, model: config.model, settings: JSON.stringify(settings) };
 }
 
-async function invoke(runtime: string, signal: AbortSignal, args: string[], settings?: string, prompt?: string) {
+// Resolve the path only when the owner binds this profile, not from the daemon's environment.
+export function openCodeHistoryPath(home: string) {
+  const configured = process.env.OPENCODE_DB;
+  if (configured !== undefined) return path.isAbsolute(configured) ? configured : undefined;
+  const defaultHome = path.join(process.env.XDG_CONFIG_HOME ?? path.join(homedir(), '.config'), 'opencode');
+  if (path.relative(home, defaultHome)) return;
+  const data = process.env.XDG_DATA_HOME ?? path.join(homedir(), '.local', 'share');
+  const file = path.join(data, 'opencode', 'opencode.db');
+  if (path.isAbsolute(file)) return file;
+}
+
+function writableHistory(file?: string) {
+  if (!file) return;
+  try {
+    if (!statSync(file).isFile()) return;
+    accessSync(file, constants.R_OK | constants.W_OK);
+    return file;
+  } catch { return; }
+}
+
+async function invoke(runtime: string, signal: AbortSignal, args: string[], settings?: string, prompt?: string, db?: string) {
   signal.throwIfAborted();
   if (managed()) throw new Error('opencode_managed');
   const home = await mkdtemp(path.join(tmpdir(), 'tsp-opencode-'));
@@ -52,7 +72,7 @@ async function invoke(runtime: string, signal: AbortSignal, args: string[], sett
       HTTPS_PROXY: undefined, HTTP_PROXY: undefined, NO_PROXY: 'localhost,127.0.0.1,::1',
       XDG_CONFIG_HOME: path.join(home, 'config'), XDG_CACHE_HOME: path.join(home, 'cache'),
       XDG_DATA_HOME: path.join(home, 'data'), XDG_STATE_HOME: path.join(home, 'state'),
-      OPENCODE_DB: ':memory:', OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
+      OPENCODE_DB: db ?? ':memory:', OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
       OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_DEFAULT_PLUGINS: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1',
       OPENCODE_DISABLE_EXTERNAL_SKILLS: '1', OPENCODE_PURE: '1', OPENCODE_PERMISSION: '{"*":"deny"}',
       OPENCODE_CONFIG_CONTENT: settings,
@@ -71,10 +91,10 @@ function finalText(output: string) {
       events.some(event => event.sessionID !== first.sessionID || event.type !== 'text' || typeof event.part?.text !== 'string')) {
     throw new Error('opencode_incomplete');
   }
-  return events.map(event => event.part.text).join('\n');
+  return { text: events.map(event => event.part.text).join('\n'), id: first.sessionID };
 }
 
-export async function openOpenCode(runtime: string, signal: AbortSignal, check: AbortSignal, hostHome?: string) {
+export async function openOpenCode(runtime: string, signal: AbortSignal, check: AbortSignal, hostHome?: string, historyFile?: string) {
   if (managed()) return { status: 'unsupported' as const, detail: '当前设备的 OpenCode 受管理配置可能覆盖只读限制。' };
   if ((await invoke(runtime, check, ['--version'])).trim() !== '1.14.21') {
     return { status: 'unsupported' as const, detail: '目前仅验证了 OpenCode 1.14.21 的工具隔离。' };
@@ -88,8 +108,12 @@ export async function openOpenCode(runtime: string, signal: AbortSignal, check: 
     return { status: 'model_required' as const, detail: '请在 OpenCode 中明确配置可用的默认模型。' };
   }
   const args = ['run', '--format', 'json', '--model', route.model, '--agent', 'tsp', '--title', 'Team Synergy'];
-  return { status: 'ready' as const, respond: async (content: string) => {
+  const respond: Responder = async (content, mode, saved) => {
     const turn = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
-    return finalText(await invoke(runtime, turn, args, route.settings, JSON.stringify({ consultation: content })));
-  } };
+    const db = mode === 'client' ? writableHistory(historyFile) : undefined;
+    const result = finalText(await invoke(runtime, turn, args, route.settings, modelInput(content), db));
+    if (mode === 'client') saved?.(!!db, db ? result.id : undefined);
+    return result.text;
+  };
+  return { status: 'ready' as const, respond };
 }

@@ -68,7 +68,7 @@ function workspaceClient(t, api, projectCode) {
   return { cwd, command, mcp, tool };
 }
 
-test('AC-S1-03 tsp mcp --agent isolates the four collaboration tools and keeps the derived token in process', async t => {
+test('AC-S1-03 tsp mcp --agent isolates collaboration tools and keeps the derived token in process', async t => {
   const observed = [];
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -83,9 +83,16 @@ test('AC-S1-03 tsp mcp --agent isolates the four collaboration tools and keeps t
     { id: 4, method: 'tools/call', params: { name: 'poll_agent_inbox', arguments: { recover_open: true, cursor: run } } },
     { id: 5, method: 'tools/call', params: { name: 'poll_agent_inbox', arguments: { a2a_task_code: run } } },
     { id: 6, method: 'tools/call', params: { name: 'reply_agent_task', arguments: { a2a_task_code: run, content: 'OK', idempotency_key: 'reply-1' } } },
-    { id: 7, method: 'tools/call', params: { name: 'list_project_agents', arguments: { projectCode: project, limit: 5, cursor: run } } }],
+    { id: 7, method: 'tools/call', params: { name: 'list_project_agents', arguments: { projectCode: project, limit: 5, cursor: run } } },
+    { id: 8, method: 'tools/call', params: { name: 'agent_collaboration', arguments: { command: { action: 'list' } } } },
+    { id: 9, method: 'tools/call', params: { name: 'agent_collaboration', arguments: { projectCode: project, command: { action: 'list' } } } }],
   ['--agent', '@alice/codex']);
-  assert.deepEqual(frames[1].result.tools.map(v => v.name).sort(), ['list_project_agents', 'poll_agent_inbox', 'reply_agent_task', 'send_agent_message']);
+  assert.deepEqual(frames[1].result.tools.map(v => v.name).sort(),
+    ['agent_collaboration', 'list_project_agents', 'poll_agent_inbox', 'reply_agent_task', 'send_agent_message']);
+  const sessions = frames[1].result.tools.find(v => v.name === 'agent_collaboration');
+  assert.deepEqual(sessions.inputSchema.required.sort(), ['command', 'projectCode']);
+  assert.match(frames[7].error.message, /projectCode/);
+  assert.equal(frames[8].result.structuredContent.ok, true);
   assert.match(frames[0].result.instructions, /@alice\/codex/);
   assert.ok(frames[0].result.instructions.includes(source));
   assert.match(frames[0].result.instructions, /list_project_agents/);
@@ -106,9 +113,11 @@ test('AC-S1-03 tsp mcp --agent isolates the four collaboration tools and keeps t
     ['/agents/tools/poll_agent_inbox', 'Bearer derived-only-secret'],
     ['/agents/tools/reply_agent_task', 'Bearer derived-only-secret'],
     ['/agents/tools/list_project_agents', 'Bearer derived-only-secret'],
+    ['/agents/tools/agent_collaboration', 'Bearer derived-only-secret'],
   ]);
   assert.deepEqual(observed[2].input, { projectCode: project }, 'omit new arguments when talking to an older service');
   assert.deepEqual(observed[6].input, { projectCode: project, limit: 5, cursor: run });
+  assert.deepEqual(observed[7].input, { projectCode: project, command: { action: 'list' } });
   assert.equal(observed[3].input.recover_open, true);
   assert.equal(observed[3].input.cursor, run);
   assert.equal(observed[4].input.a2a_task_code, run);
@@ -163,6 +172,7 @@ test('local collaboration separates directory-only sessions, explicit project se
   const [normal, standard] = await f.mcp([{ id: 2, method: 'tools/list' }]);
   assert.match(normal.result.instructions, /get_connection_context/);
   assert.equal(standard.result.tools.some(tool => tool.name === 'poll_agent_inbox'), false);
+  assert.equal(standard.result.tools.some(tool => tool.name === 'agent_collaboration'), false);
   const help = await f.command(['mcp', '--help']);
   for (const step of ['get_connection_context', 'list_project_agents', 'tsp project list', 'tsp task status']) assert.ok(help.out.includes(step));
 });

@@ -48,6 +48,12 @@ function fromEntry(entry: unknown, expected: Stdio): boolean {
     isDeepStrictEqual(entry.args, expected.args) && isDeepStrictEqual(entry.env, expected.env);
 }
 
+function previousSources(managed?: ManagedHostPlan) {
+  const { project, previous } = managed ?? {};
+  const previousProject = previous && project && { ...previous, args: previous.args.slice(0, 1).concat(project.args.slice(1)) };
+  return [previous, project, previousProject];
+}
+
 function planCodex(source: Stdio, root: string, home: string, runtime: string, managed?: ManagedHostPlan): Change {
   const env = { ...process.env, CODEX_HOME: home };
   const list = (): unknown => {
@@ -66,12 +72,11 @@ function planCodex(source: Stdio, root: string, home: string, runtime: string, m
     hostsRun(runtime, ['mcp', 'add', name, '--env', 'TSP_HOME=' + spec.env.TSP_HOME,
       '--', spec.command, ...spec.args], root, env);
   };
-  const { previous, project } = managed ?? {};
+  const previous = managed?.previous;
   const matches = expected(prior) || Boolean(managed?.disconnect && previous && expected(prior, previous));
   // Match exact managed or project-only commands, including the previous
   // installed launcher. Wrappers and custom tool settings remain untouched.
-  const previousProject = previous && project && { ...previous, args: previous.args.slice(0, 1).concat(project.args.slice(1)) };
-  const migrate = matches ? undefined : [previous, project, previousProject].find(spec => spec && expected(prior, spec));
+  const migrate = matches ? undefined : previousSources(managed).find(spec => spec && expected(prior, spec));
   if (migrate && !managed?.replace) throw new DomainError('agent_mcp_conflict',
     '已存在标准 Codex 连接。确认要用当前版本接入此分身时，请在完整接入命令后加 --switch。');
   if (prior !== undefined && !matches && !migrate) conflict();
@@ -132,6 +137,39 @@ function planOpenCode(source: Stdio, root: string, home: string): Change {
   } };
 }
 
+function planAntigravity(source: Stdio, root: string, home: string, managed?: ManagedHostPlan): Change {
+  const servers = (config: ConfigRecord): ConfigRecord => {
+    if (config.mcpServers === undefined) return {};
+    if (!object(config.mcpServers)) throw new DomainError('agent_config_invalid', 'Antigravity 的 mcpServers 必须为对象。');
+    return config.mcpServers;
+  };
+  // CLI and IDE read both the global config and a workspace override. Never silently shadow a user entry.
+  const workspace = path.join(root, '.agents');
+  if (!managed?.disconnect && !sameHarnessWorkspace(workspace, home) &&
+      servers(jsonObject(readConfig(path.join(workspace, 'mcp_config.json'))))[name] !== undefined) conflict();
+  const file = path.join(home, 'mcp_config.json'), existed = existsSync(file);
+  const before = readConfig(file), config = jsonObject(before), mcp = servers(config);
+  const prior = mcp[name];
+  const matches = isDeepStrictEqual(prior, source) || Boolean(managed?.disconnect && managed.previous && isDeepStrictEqual(prior, managed.previous));
+  if (prior !== undefined && !matches) {
+    if (!previousSources(managed).some(spec => spec && isDeepStrictEqual(prior, spec))) conflict();
+    if (!managed?.replace) throw new DomainError('agent_mcp_conflict',
+      '已识别 Antigravity 原有连接。确认切换时，请在完整接入命令后加 --switch。');
+  }
+  const encode = (mcpServers: ConfigRecord) => JSON.stringify({ ...config, mcpServers }, null, 2) + '\n';
+  const updated = encode({ ...mcp, [name]: source });
+  return { matches, apply() { writeHarnessConfig(file, updated, before); }, remove() {
+    if (!matches) conflict();
+    const copy = { ...mcp };
+    delete copy[name];
+    writeHarnessConfig(file, encode(copy), before);
+  }, rollback() {
+    if (readConfig(file) !== updated) return;
+    if (existed) writeHarnessConfig(file, before, updated);
+    else unlinkSync(file);
+  } };
+}
+
 function planClaude(source: Stdio, root: string, runtime: string): Change {
   // Let Claude retain ownership of its own account state and project path normalization.
   // Local-scope configuration is documented in ~/.claude.json; alternate config dirs are ambiguous.
@@ -174,9 +212,10 @@ function hostPlan(location: ReturnType<typeof hostLocation>, source: Stdio, runt
   const { harness, home } = location;
   const workspace = realpathSync.native(process.cwd());
   if (harness === 'opencode') return planOpenCode(source, workspace, home);
-  if (!runtime) throw new Error('Missing harness runtime');
   const prior = managed && previousCliLauncher();
   if (prior && managed) managed.previous = { ...source, command: prior.node, args: [prior.cli, ...source.args.slice(1)] };
+  if (harness === 'antigravity') return planAntigravity(source, workspace, home, managed);
+  if (!runtime) throw new Error('Missing harness runtime');
   if (harness === 'codex') return planCodex(source, workspace, home, runtime, managed);
   if (harness === 'dsh') return managed ? planDshWeb(source, home, runtime, managed) : planDsh(source, home, runtime);
   return planClaude(source, workspace, runtime);
@@ -238,6 +277,9 @@ export async function connectAgent(options: Options) {
   const { harness, home } = location;
   const code = PublicCodeSchema.safeParse(options.project);
   if (!code.success) throw new DomainError('invalid_project_code', '项目编码必须为 20 位公开编码');
+  if (harness === 'antigravity' && (options.background || options.wake)) {
+    throw new DomainError('agent_executor_unsupported', 'Antigravity 暂不支持隔离自动应答。请移除 --background 和 --wake，使用本机 MCP 接入。');
+  }
   validateBackground(options, !!(options.capture || options.readOnly || options.requireMemoryTurn || options.wake || experienceWriteScopes(options).length));
   if (!options.agent && (options.agent !== undefined || options.agentCode !== undefined || options.switch || options.privateChat || options.wake) ||
       options.readOnly && (options.privateChat || options.wake) ||
@@ -249,8 +291,9 @@ export async function connectAgent(options: Options) {
   }
   const experienceScopes = experienceWriteScopes(options);
   if (options.readOnly && experienceScopes.length) throw new DomainError('agent_options_conflict', '仅查看模式不能开放经验写入');
-  if (harness === 'claudecode' && options.capture) {
-    throw new DomainError('agent_capture_unsupported', 'Claude Code 当前支持 MCP，其原生采集尚未通过宿主验证');
+  if ((harness === 'claudecode' || harness === 'antigravity') && options.capture) {
+    const label = harness === 'claudecode' ? 'Claude Code' : 'Antigravity';
+    throw new DomainError('agent_capture_unsupported', label + ' 当前支持 MCP，其原生采集尚未通过宿主验证');
   }
   const projectCode = code.data;
   if (options.api || options.web || options.agent) await ensureDeviceLogin(options.api, options.web, options.browser === false);
@@ -273,7 +316,8 @@ export async function connectAgent(options: Options) {
     'mcp', '--project', projectCode, '--lock-project', ...(options.readOnly ? ['--read-only'] : []),
     ...(options.requireMemoryTurn ? ['--require-memory-turn'] : []),
     ...experienceScopes.map(scope => `--allow-${scope}-experience-write`)], env: { TSP_HOME: memberHome } };
-  const runtime = harness !== 'opencode' || options.capture ? harnessRuntimePath(harness, options.runtime) : undefined;
+  const runtime = (harness !== 'opencode' && harness !== 'antigravity') || options.capture
+    ? harnessRuntimePath(harness, options.runtime) : undefined;
   const instance = options.agent ? await prepareInstance(location.id, options.agent, projectCode, {
     harness, home, ...(runtime && { runtime }), readOnly: !!options.readOnly, wake: !!options.wake, privateChat: !!options.privateChat,
     requireMemoryTurn: !!options.requireMemoryTurn, allowPersonalExperienceWrite: !!options.allowPersonalExperienceWrite,

@@ -126,7 +126,7 @@ test('a signed-in member discovers and downloads all three built-in collaboratio
   const { ok, data: { manifest, downloads } } = await metadata.json();
   assert.equal(ok, true);
   assert.deepEqual(manifest, expected);
-  assert.deepEqual(Object.keys(downloads).sort(), ['claudecode', 'codex', 'dsh']);
+  assert.deepEqual(Object.keys(downloads).sort(), ['antigravity', 'claudecode', 'codex', 'dsh']);
   for (const artifact of manifest.artifacts) {
     const download = base + downloads[artifact.host];
     assert.equal((await fetch(download)).status, 401);
@@ -143,6 +143,28 @@ test('a signed-in member discovers and downloads all three built-in collaboratio
     assert.deepEqual(bytes, readFileSync(new URL(artifact.filename, directory)));
   }
   assert.equal((await fetch(base + path + '/targets/other/download', { headers })).status, 422);
+});
+
+test('a project can publish and retrieve the Antigravity collaboration skill for the correct client', async () => {
+  const c = await fixture();
+  const { member, owner, viewer } = c.users;
+  const host = 'antigravity';
+  const directory = new URL('../dist/collab-plugins/', import.meta.url);
+  const file = JSON.parse(readFileSync(new URL('manifest.json', directory), 'utf8')).artifacts.find(item => item.host === host);
+  const bytes = readFileSync(new URL(file.filename, directory));
+  const candidate = data(await request(c, member, 'POST', '/plugins', {
+    scope_type: 'project', project_code: c.project.code, kind: 'hosted',
+    release: { name: 'Agent collaboration', version: '1.3.0', targets: [{ host }] },
+  }));
+  const target = `/plugins/${candidate.code}/versions/${candidate.revision}/targets/${host}`;
+  data(await request(c, member, 'PUT', target + '/upload', bytes, {
+    'content-type': 'application/octet-stream', 'x-plugin-filename': file.filename,
+  }));
+  data(await transition(c, member, candidate, 'submit'));
+  data(await transition(c, owner, candidate, 'publish'));
+  const response = await request(c, viewer, 'GET', target + '/download');
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.rawPayload, bytes);
 });
 
 test('project members submit an uploaded package, and project approval and revocation govern download', async () => {

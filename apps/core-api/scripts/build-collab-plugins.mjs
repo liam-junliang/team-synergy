@@ -6,7 +6,7 @@ import { hostFiles } from './collab-plugin/host-files.js';
 import { writeNpmTarball, writeZip } from './diagram-design/archives.mjs';
 
 const plugin = 'team-synergy-collab';
-const version = '1.2.0';
+const version = '1.3.0';
 const defaultOutput = fileURLToPath(new URL('../dist/collab-plugins/', import.meta.url));
 const skillDirectory = new URL(`../../../skills/${plugin}/`, import.meta.url);
 const license = 'LICENSE';
@@ -22,7 +22,7 @@ export async function buildCollabPlugins(outputDirectory = defaultOutput, { sign
     name, data: await readFile(new URL(name, skillDirectory), 'utf8'),
   })));
   const common = [skill[0], ...skill.map(({ name, data }) => ({ name: `skills/${plugin}/${name}`, data }))];
-  const packages = await Promise.all(['codex', 'claudecode', 'dsh'].map(async host => {
+  const packages = await Promise.all(['codex', 'claudecode', 'dsh', 'antigravity'].map(async host => {
     const { files, install, pluginRoot, marketplace = [] } = await hostFiles({ host, plugin, version, mcpUrl });
     const contents = [...marketplace, ...[...files, ...common].map(entry => ({
       name: pluginRoot + entry.name, data: entry.data,

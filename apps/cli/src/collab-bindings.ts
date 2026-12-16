@@ -11,6 +11,7 @@ import { authDirectory, readInteractiveAuthConfig } from './auth-store.js';
 import { probeExecutor } from './collab-executors.js';
 import { personalMemoryContext, valueOf } from './memory.js';
 import { harnessRuntimePath, writeHarnessConfig } from './memory-harness-install.js';
+import { openCodeHistoryPath } from './opencode-responder.js';
 
 export type BackgroundOptions = HostSelection & { role?: string; dailyLimit?: number; runtime?: string;
   agent?: string; privateChat?: boolean; switch?: boolean };
@@ -65,10 +66,12 @@ export async function connectBackground(options: BackgroundOptions, project: str
   const { harness, home, id } = hostLocation(options);
   const runtime = harnessRuntimePath(harness, options.runtime);
   const dailyLimit = options.dailyLimit ?? defaultLimit;
+  // A running tspd can host several profiles and may have been started by a different shell.
+  const openCodeDb = harness === 'opencode' ? openCodeHistoryPath(home) : undefined;
   const instance = await prepareInstance(id, options.agent, project, {
     harness, home, runtime, wake: true, privateChat: !!options.privateChat, readOnly: false, requireMemoryTurn: false,
     allowPersonalExperienceWrite: false, allowProjectExperienceWrite: false,
-    background: { dailyLimit },
+    background: { dailyLimit, ...(openCodeDb && { openCodeDb }) },
   }, !!options.switch, options.agentCode);
   const { scope, choice } = instance;
   const mapping = choice.instance?.background;

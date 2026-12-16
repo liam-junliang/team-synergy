@@ -59,6 +59,10 @@ test('fleet web client creates a card, changes inbound policy and toggles the pr
   assert.equal(agent.unread_inbox_count, 0);
   assert.equal(agent.active_session_count, 0);
   assert.equal(agent.online, false);
+  const runtime = await network.getAgentRuntime(code);
+  await network.updateRegisteredAgent(code, { portrait: 7, base_revision: runtime.revision, wake_session_mode: 'client' });
+  assert.equal((await network.getAgentRuntime(code)).portrait, 7, 'browser cookie clients see the saved portrait');
+  assert.equal((await network.getAgentRuntime(code)).wake_session_mode, 'client');
 
   const card = await network.getAgentProtocolCard(code);
   assert.equal(card.name, registration.display_name);

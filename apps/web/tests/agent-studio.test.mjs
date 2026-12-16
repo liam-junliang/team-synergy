@@ -104,6 +104,39 @@ test('a name alone starts an independent Agent with optional persona and no inbo
   assert.equal(requests[0].url, '/api/agents?issue_inbound_token=false');
 });
 
+test('registration offers all eight portraits, a visible default client and an opt-in wake session history', async t => {
+  const { render } = fixture(t);
+  const html = render(registration.AgentRegistrationFields, { disabled: false });
+  const visible = html.split('<details')[0];
+  assert.match(visible, /默认客户端[\s\S]*name="agent_harness_kind"[\s\S]*value="antigravity">Antigravity/);
+  assert.match(visible, /name="agent_wake_session_mode"[\s\S]*value="ephemeral" selected/);
+  assert.doesNotMatch(visible, /value="client" selected/);
+  assert.doesNotMatch(html, /已绑定的执行器|哪些客户端支持/);
+  function EnableHistory() {
+    const [selected, choose] = useState(false);
+    const preferences = registration.AgentClientFields({});
+    if (!selected) {
+      choose(true);
+      elements(preferences).find(node => node.props.name === 'agent_wake_session_mode').props.onChange({ target: { value: 'client' } });
+    }
+    return preferences;
+  }
+  assert.match(render(EnableHistory), /value="client" selected[\s\S]*哪些客户端支持[\s\S]*未分组[\s\S]*Team Synergy/);
+  assert.equal((visible.match(/name="agent_portrait"/g) ?? []).length, 9);
+  assert.match(visible, /aria-label="自动选择"[^>]*checked/);
+  assert.match(visible, /珊瑚粉花[\s\S]*金色星星[\s\S]*双叶小芽[\s\S]*翘尾蓝鲸/);
+  for (const portrait of [4, 5, 6, 7]) {
+    const picker = render(registration.AgentPortraitPicker, { value: portrait });
+    assert.ok(picker.includes('/agent/companion-' + portrait + '.webp'));
+    assert.equal(picker.match(/name="agent_portrait"[^>]*checked="" value="(\d)"/)?.[1], String(portrait));
+  }
+  fields(t, { agent_display_name: 'Echo', agent_harness_kind: 'antigravity', agent_wake_session_mode: 'client', agent_portrait: '7' });
+  const created = registration.readAgentRegistration({});
+  assert.equal(created.portrait, 7);
+  assert.equal(created.harness_kind, 'antigravity');
+  assert.equal(created.wake_session_mode, 'client');
+});
+
 test('fleet separates presence, listener state and actual automatic replies for each client', async t => {
   const { client, render } = fixture(t);
   const locale = await vite.ssrLoadModule('/src/i18n.ts');
@@ -229,11 +262,13 @@ test('removing project visibility warns about losing executor bindings before wr
     [['/api/projects/' + project.code + '/agents/' + code + '/binding', { enabled: false }]]);
 });
 
-test('changing the default client or one account policy only patches the selected setting', async t => {
+test('changing the default client, wake session mode or account policy only patches the selected setting', async t => {
   const { client, render } = fixture(t);
   const requests = await mockApi(t, () => agent);
   client.setQueryData([...network.agentFleetKey(user.code), project.code], [agent]);
-  for (const [name, value] of [['harness_kind', 'dsh'], ['same_account_inbound_policy', 'auto_readonly'], ['other_account_inbound_policy', 'inbox_only']]) {
+  const changes = [['harness_kind', 'dsh'], ['harness_kind', 'antigravity'], ['wake_session_mode', 'client'],
+    ['wake_session_mode', 'ephemeral'], ['same_account_inbound_policy', 'auto_readonly'], ['other_account_inbound_policy', 'inbox_only']];
+  for (const [name, value] of changes) {
     let change;
     function Settings() {
       const workbench = fleet.AgentFleetWorkbench({ user, project, route, connection: noop });
@@ -241,7 +276,8 @@ test('changing the default client or one account policy only patches the selecte
       const panel = card.type(card.props);
       const controls = elements(panel);
       const policies = controls.find(node => node.type === registration.AgentRequestPolicies);
-      const inputs = [...controls, ...elements(policies.type(policies.props))];
+      const preferences = controls.find(node => node.type === registration.AgentClientFields);
+      const inputs = [...elements(preferences.type(preferences.props)), ...elements(policies.type(policies.props))];
       change = inputs.find(node => node.props.name === 'agent_' + name).props.onChange;
       return panel;
     }
@@ -253,7 +289,63 @@ test('changing the default client or one account policy only patches the selecte
     assert.equal(request.method, 'PATCH');
     assert.deepEqual(request.body, { [name]: value });
   }
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, changes.length);
+});
+
+test('gallery and fleet links start a work session only for the selected agent shared in the current project', t => {
+  const { client, render } = fixture(t);
+  function show(overrides = {}) {
+    client.setQueryData([...network.agentFleetKey(user.code), project.code], [{ ...agent, ...overrides }]);
+    return render(fleet.AgentFleetWorkbench, { user, project, route, connection: noop }).replaceAll('&amp;', '&');
+  }
+  const startPath = routing.agentSessionWorkspacePath(route, { create: true, initiatorCode: agent.agent_code });
+  assert.ok(show().includes(startPath));
+  client.setQueryData(runtimeKey(), runtime);
+  assert.ok(show().split('class="studio-panel"')[0].includes(startPath));
+  assert.doesNotMatch(show({ shared_in_current_project: false, shared_project_codes: [] }), /发起工作会话/);
+  assert.doesNotMatch(show({ revoked_at: when }), /发起工作会话/);
+});
+
+test('gallery offers the client settings of the active agent and older records keep temporary wake sessions', async t => {
+  const { client, render } = fixture(t);
+  const locale = await vite.ssrLoadModule('/src/i18n.ts');
+  t.after(() => locale.setLocale('zh-CN', false));
+  function show(overrides = {}) {
+    client.setQueryData([...network.agentFleetKey(user.code), project.code], [{ ...agent, harness_kind: 'antigravity', ...overrides }]);
+    return render(fleet.AgentFleetWorkbench, { user, project, route, connection: noop });
+  }
+  const gallery = show({ wake_session_mode: 'client', portrait: 7 });
+  assert.match(gallery.split('class="studio-panel"')[0], /客户端设置[^<]*Antigravity/);
+  assert.match(gallery, /name="agent_harness_kind"[\s\S]*value="antigravity" selected/);
+  assert.match(gallery, /name="agent_wake_session_mode"[\s\S]*value="client" selected/);
+  assert.match(gallery, /data-look="7"/);
+  assert.match(gallery, /tspd/);
+  assert.match(gallery, /已绑定的执行器[\s\S]*未分组[\s\S]*CLI 历史[\s\S]*1\.14\.21[\s\S]*桌面端是否同步/);
+  assert.match(gallery, /codex resume --all --include-non-interactive[\s\S]*tsp service doctor/);
+  assert.match(gallery, /Antigravity 通过 agy 接入本地 MCP，暂不支持后台自动唤醒/);
+  function OpenClientSettings() {
+    const [opened, setOpened] = useState(false);
+    const workbench = fleet.AgentFleetWorkbench({ user, project, route, connection: noop });
+    const active = elements(workbench.type(workbench.props)).find(node => node.type === studio.AgentStudio);
+    const view = active.type(active.props);
+    if (!opened) {
+      setOpened(true);
+      elements(view).find(node => node.props.className === 'studio-client-settings').props.onClick();
+    }
+    return view;
+  }
+  const opened = render(OpenClientSettings);
+  assert.match(opened, /aria-pressed="true">连接与共享<\/button>/);
+  assert.doesNotMatch(opened, /<div hidden=""><article/);
+  assert.match(show(), /name="agent_wake_session_mode"[\s\S]*value="ephemeral" selected/);
+  assert.doesNotMatch(show(), /哪些客户端支持/);
+  assert.doesNotMatch(show({ revoked_at: when }).split('class="studio-panel"')[0], /客户端设置/);
+  assert.match(show({ revoked_at: when }), /<fieldset disabled=""[^>]*>[\s\S]*name="agent_harness_kind"/);
+  locale.setLocale('en-US', false);
+  assert.match(show(), /Client settings[^<]*Antigravity/);
+  assert.match(show(), /Default client[\s\S]*Temporary session/);
+  assert.match(show({ wake_session_mode: 'client' }), /Which clients support this[\s\S]*Ungrouped[\s\S]*CLI history/);
+  assert.doesNotMatch(render(registration.AgentRegistrationFields, { disabled: false }), /[\u4e00-\u9fff]/);
 });
 
 test('gallery isolates the active owner, responds to revoke and does not render stale runtime after denied refresh', async t => {

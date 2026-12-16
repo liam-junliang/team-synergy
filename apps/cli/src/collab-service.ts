@@ -33,10 +33,14 @@ function current() {
   } catch { return; }
 }
 
+function listenerFor(selected: BackgroundBinding, state?: State) {
+  return state && state.owner === selected.scope.owner && Date.now() - state.updated < 45_000
+    ? state.listeners.find(item => item.generation === selected.choice.id) : undefined;
+}
+
 function display(selected: BackgroundBinding, state?: State) {
   const { choice, host } = selected;
-  const live = state && state.owner === selected.scope.owner && Date.now() - state.updated < 45_000
-    ? state.listeners.find(item => item.generation === choice.id) : undefined;
+  const live = listenerFor(selected, state);
   let usage;
   try { usage = usageToday(selected); } catch { /* Invalid accounting blocks new model calls. */ }
   return {
@@ -45,7 +49,7 @@ function display(selected: BackgroundBinding, state?: State) {
     role: live?.role, state: live?.online ? live.state : undefined, protocol: live?.protocol,
     wake: live?.wake ?? (state ? 'starting' : 'stopped'), heartbeat: live?.heartbeat,
     issue: usage ? live?.issue : 'usage_invalid', usedToday: usage?.charged.length, dailyLimit: selected.dailyLimit,
-    lastReply: usage?.lastReply,
+    lastReply: usage?.lastReply, sessionHistory: live?.sessionHistory,
   };
 }
 
@@ -54,13 +58,29 @@ export async function inspectBinding(selected: BackgroundBinding, state = curren
   const info = display(selected, state);
   const check = await probeExecutor(host.harness, host.runtime, host.home);
   let projectBound = false;
-  try { projectBound = (await selected.runtime()).project_bound; } catch { /* Report the local check separately. */ }
-  return { ...info, projectBound, protocol: check.protocol, capability: check.status,
+  let sessionMode;
+  try {
+    const agent = await selected.runtime();
+    projectBound = agent.project_bound;
+    sessionMode = agent.wake_session_mode ?? 'ephemeral';
+  } catch { /* Report the local check separately. */ }
+  const id = projectBound && sessionMode === 'client' ? listenerFor(selected, state)?.clientConversation : undefined;
+  const resume = host.harness === 'codex' ? 'codex resume' : host.harness === 'claudecode' ? 'claude --resume'
+    : host.harness === 'opencode' ? 'opencode --session' : undefined;
+  const environment = host.harness === 'codex' ? { CODEX_HOME: host.home }
+    : host.harness === 'claudecode' ? { CLAUDE_CONFIG_DIR: host.home }
+      : host.harness === 'opencode' ? { OPENCODE_DB: host.background?.openCodeDb } : { DSH_HOME: host.home };
+  return { ...info, projectBound, sessionMode, protocol: check.protocol, capability: check.status,
+    ...(id && { lastClientSession: { id, runtime: host.runtime, environment, ...(resume && { resume: resume + ' ' + id }) } }),
     nextStep: !projectBound ? '请核对本机登录、网络和项目共享。'
       : check.detail ?? (!state ? '用 tsp service start 启动服务。'
         : info.issue === 'unauthorized' ? '请核对设备登录和平台授权。确认后运行 tsp service restart。'
         : info.issue === 'usage_invalid' ? '此绑定已暂停应答。请核对本地用量记录、文件权限和磁盘空间。'
         : info.issue ? '检查平台版本、执行器绑定和登录权限后重试。'
+        : info.sessionHistory === 'unconfirmed' ? '客户端未返回可用的会话编号。请在客户端历史或平台协作记录中核对。'
+        : info.sessionHistory === 'not_saved' && host.harness === 'opencode'
+          ? '未保存 OpenCode 会话。请确认历史库可用，在设置 OPENCODE_DB 的终端重新接入对应执行器。'
+        : info.sessionHistory === 'not_saved' ? '上次自动应答未能保存客户端会话。请查看平台协作记录，核对客户端版本及存储配置。'
         : info.wake === 'limit_reached' ? '已达当日上限，请人工处理剩余咨询。'
         : info.state === 'paused' ? '该执行器已暂停，请在 Agent 中心管理。'
         : info.state === 'standby' ? '当前处于待命状态，请在 Agent 中心核对选中的执行器。'
