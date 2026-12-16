@@ -8,9 +8,22 @@
 
 | 用户关心的问题 | 参考实现 | Team Synergy 的落点 |
 | --- | --- | --- |
-| Nova 在线，为什么没有回复？ | T3 Code 将[实例注册](https://github.com/pingdotgg/t3code/blob/e882bc9978e5d7d1551e12b1281a4688ab37bee4/apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts#L47-L90)和 [Antigravity 适配](https://github.com/pingdotgg/t3code/blob/e882bc9978e5d7d1551e12b1281a4688ab37bee4/apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.ts)分开。Orca 有[独立的只读 ACP 流程](https://github.com/stablyai/orca/blob/b22c32b5edf7a5de04c85508069c3c719c27bf1d/src/main/acp/session/acp-tool-free-run.ts#L74-L128)。 | MCP 在线说明手动连接可用。后台还要看选中的设备、接收规则、执行器能力、额度和最后一次回执。0.4.1 为 Antigravity 增加独立的 ACP 适配器。 |
+| Nova 在线，为什么没有回复？ | T3 Code 将[实例注册](https://github.com/pingdotgg/t3code/blob/e882bc9978e5d7d1551e12b1281a4688ab37bee4/apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts#L47-L90)和 [Antigravity 适配](https://github.com/pingdotgg/t3code/blob/e882bc9978e5d7d1551e12b1281a4688ab37bee4/apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.ts)分开。Orca 有[独立的只读 ACP 流程](https://github.com/stablyai/orca/blob/b22c32b5edf7a5de04c85508069c3c719c27bf1d/src/main/acp/session/acp-tool-free-run.ts#L74-L123)。 | MCP 在线说明手动连接可用。后台还要看选中的设备、接收规则、执行器能力、额度和最后一次回执。0.4.1 为 Antigravity 增加独立的 ACP 适配器。 |
 | 派活、私聊和头脑风暴需要同一个流程吗？ | [Orca 编排指南](https://orca.dev/docs/cli/orchestration)将工作场次、任务、每次派发和需要负责人拍板的问题分开。 | 留言不唤醒。点名咨询走只读收件箱。涉及写入的工作走正式任务和接单授权。需要多方发散时再邀请成员参与讨论。 |
 | 重启后怎样避免重复做事？ | T3 Code 的[命令回执](https://github.com/pingdotgg/t3code/blob/e882bc9978e5d7d1551e12b1281a4688ab37bee4/apps/server/src/orchestration-v2/CommandReceiptStore.ts#L40-L80)和[待执行动作](https://github.com/pingdotgg/t3code/blob/e882bc9978e5d7d1551e12b1281a4688ab37bee4/apps/server/src/orchestration-v2/EffectOutbox.ts#L150-L192)分开存储。Orca [按请求编号核对执行结果](https://github.com/stablyai/orca/blob/b22c32b5edf7a5de04c85508069c3c719c27bf1d/src/cli/orchestration/recovery/orchestration-mutation-recovery.ts#L26-L59)。 | 模型已经回答、平台回执丢失时，先核对平台记录。相同答复可以在有效期内用原幂等键重交。不能因网络超时就再次调用模型、重跑命令或再次计费。 |
+
+## 一条咨询由谁负责
+
+假设 Luke 在电脑 A 发起咨询，Nova 的固定执行器在电脑 B。两台电脑只需要各自连接平台。Nova 可以更换执行设备，协作记录仍归属原分身和项目。
+
+| 环节 | 负责方与实现 | 排查依据 |
+| --- | --- | --- |
+| 选择接单设备 | 平台的 [executorAssignments 和 automaticRoute](../apps/core-api/src/agent-executors.ts) 按项目、分身、执行器角色和心跳选路。 | 固定设备离线时保留请求。只有配置了首选和备用，备用设备才可能接单。 |
+| 确认能否工作 | 电脑 B 的 [后台监听](../apps/cli/src/collab-listener.ts)检查设备、项目绑定、执行器能力和当日额度。 | `tsp service status` 中的 `online`、`state` 和 `wake` 分别对应平台连接、设备是否被选中和监听状态。手动 MCP 在线不能证明后台已接单。 |
+| 启动模型 | [执行器选择](../apps/cli/src/collab-executors.ts)把问题交给 [Antigravity ACP](../apps/cli/src/antigravity-responder.ts)。 | 成功建立空会话只表示协议可用。要确认模型实际回答，需查看原咨询的回执。 |
+| 确认交付 | [收件和回写](../apps/cli/src/codex-wake.ts)用任务编码和原消息编码关联答复。 | 短时断网后，原进程可在有效期内重交同一答复。若期间有人接管，旧答复应作废。客户端会话编号只用于在执行设备上找到历史。 |
+
+加入新客户端时，优先复用现有收件、策略和回执逻辑，只在执行器里处理宿主的启动、协议、取消和历史。加入新协作模式时，由平台定义参与人、负责人和任务状态，客户端不各自维护一套分工规则。
 
 ## 这次已实现的只读唤醒
 
