@@ -36,6 +36,45 @@ test('all translated UI literals have an English entry and JSX has no untranslat
   }
 });
 
+test('stale styles and lazy scripts offer a localized, user-initiated page refresh', async t => {
+  const { PageError } = await vite.ssrLoadModule('/src/App.tsx');
+  const reload = t.mock.fn();
+  const onRetry = t.mock.fn();
+  globalThis.window = { location: { reload } };
+  t.after(() => { delete globalThis.window; });
+  const errors = [
+    new Error('Unable to preload CSS for /assets/AgentWorkspace-ByuHERNi.css'),
+    new TypeError('Failed to fetch dynamically imported module: https://example.org/assets/AgentWorkspace-old.js'),
+    new TypeError('error loading dynamically imported module: https://example.org/assets/AgentWorkspace-old.js'),
+    new TypeError('Importing a module script failed.'),
+    Object.assign(new Error('Loading chunk 123 failed.'), { name: 'ChunkLoadError' }),
+  ];
+  for (const error of errors) {
+    const html = renderToStaticMarkup(createElement(PageError, { error, onRetry }));
+    assert.match(html, /刷新页面/);
+    assert.doesNotMatch(html, /页面渲染出错|重试|<pre|\/assets\//);
+  }
+  await i18n.setLocale('en-US', false);
+  const tree = PageError({ error: errors[0], onRetry });
+  assert.match(renderToStaticMarkup(tree), /Refresh page/);
+  assert.equal(reload.mock.callCount(), 0);
+  elements(tree).find(node => node.type === 'button').props.onClick();
+  assert.equal(reload.mock.callCount(), 1);
+  assert.equal(onRetry.mock.callCount(), 0);
+});
+
+test('ordinary rendering failures keep the local retry action', async t => {
+  const { PageError } = await vite.ssrLoadModule('/src/App.tsx');
+  const onRetry = t.mock.fn();
+  const tree = PageError({ error: new TypeError('Failed to fetch'), onRetry });
+  const html = renderToStaticMarkup(tree);
+  assert.match(html, /页面渲染出错/);
+  assert.match(html, /重试/);
+  assert.doesNotMatch(html, /刷新页面/);
+  elements(tree).find(node => node.type === 'button').props.onClick();
+  assert.equal(onRetry.mock.callCount(), 1);
+});
+
 test('login switches language while retaining the current account and password drafts', async () => {
   const { LoginPage } = await vite.ssrLoadModule('/src/LoginPage.tsx');
   let stage = 0;

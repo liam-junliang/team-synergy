@@ -87,16 +87,42 @@ function useWorkspaceRoute(): WorkspaceRoute {
 /** 错误边界：单个页面崩溃不影响导航（TASK-219 AC-5 防御） */
 function ErrorBoundary({ children }: { children: ReactNode }) {
   const [error, setError] = useState<Error | null>(null);
-  if (error) {
+  if (error) return <PageError error={error} onRetry={() => setError(null)} />;
+  return <CatchBoundary onError={setError}>{children}</CatchBoundary>;
+}
+
+export function PageError({ error, onRetry }: { error: Error; onRetry: () => void }) {
+  // React.lazy caches the failed import. Reload the document only on request to get the current asset URLs.
+  const assetFailed = error.name === 'ChunkLoadError'
+    || /^Unable to preload CSS for /i.test(error.message)
+    || /^(?:Failed to fetch|error loading) dynamically imported module\b/i.test(error.message)
+    || /^Importing a module script failed\b/i.test(error.message)
+    || /^Loading (?:CSS )?chunk \S+ failed\b/i.test(error.message);
+  if (assetFailed) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-        <div className="text-sm font-semibold text-rose-700">{t("页面渲染出错")}</div>
-        <pre className="max-w-full overflow-auto rounded-lg bg-slate-100 p-3 text-left text-xs text-slate-600">{error.message}</pre>
-        <button onClick={() => setError(null)} className="ui-button ui-button-secondary ui-button-compact">{t("重试")}</button>
-      </div>
+      <main className="flex min-h-0 flex-1 overflow-auto p-4 sm:p-8">
+        <div className="ui-surface m-auto w-full max-w-md p-6 text-center sm:p-8">
+          <div className="mx-auto mb-4 grid size-12 place-items-center rounded-full bg-cyan-50 text-cyan-700" aria-hidden="true">
+            <svg className="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21 12A9 9 0 0 0 5.6 5.6L3 8m0-5v5h5M3 12a9 9 0 0 0 15.4 6.4L21 16m0 5v-5h-5" />
+            </svg>
+          </div>
+          <div role="alert">
+            <h1 className="ui-page-title">{t('页面需要刷新')}</h1>
+            <p className="ui-page-description mt-2 text-balance">{t('部分资源未能加载，系统可能刚刚更新。')}<br />{t('刷新后会回到当前页面。')}</p>
+          </div>
+          <button type="button" onClick={() => window.location.reload()} className="ui-button ui-button-primary ui-button-roomy mt-5">{t('刷新页面')}</button>
+        </div>
+      </main>
     );
   }
-  return <CatchBoundary onError={setError}>{children}</CatchBoundary>;
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+      <div className="text-sm font-semibold text-rose-700">{t("页面渲染出错")}</div>
+      <pre className="max-w-full overflow-auto rounded-lg bg-slate-100 p-3 text-left text-xs text-slate-600">{error.message}</pre>
+      <button type="button" onClick={onRetry} className="ui-button ui-button-secondary ui-button-compact">{t("重试")}</button>
+    </div>
+  );
 }
 
 class CatchBoundary extends Component<{ onError: (e: Error) => void; children: ReactNode }> {

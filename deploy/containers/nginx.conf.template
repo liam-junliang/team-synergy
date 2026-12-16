@@ -41,6 +41,8 @@ http {
             proxy_set_header Host $http_host;
         }
         location /assets/ { try_files $uri =404; }
+        # Revalidate the entry bundle on deep-link reloads without overriding the server headers.
+        location = /index.html { expires -1; }
         location ~ ^/agent/guide\.(zh-CN|en-US)\.md$ {
             types { text/markdown md; }
             charset utf-8;
