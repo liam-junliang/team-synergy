@@ -277,8 +277,8 @@ export async function connectAgent(options: Options) {
   const { harness, home } = location;
   const code = PublicCodeSchema.safeParse(options.project);
   if (!code.success) throw new DomainError('invalid_project_code', '项目编码必须为 20 位公开编码');
-  if (harness === 'antigravity' && (options.background || options.wake)) {
-    throw new DomainError('agent_executor_unsupported', 'Antigravity 暂不支持隔离自动应答。请移除 --background 和 --wake，使用本机 MCP 接入。');
+  if (harness === 'antigravity' && options.wake) {
+    throw new DomainError('agent_executor_unsupported', 'Antigravity 请将 --wake 换成 --background，由 tspd 通过官方 ACP 自动应答。');
   }
   validateBackground(options, !!(options.capture || options.readOnly || options.requireMemoryTurn || options.wake || experienceWriteScopes(options).length));
   if (!options.agent && (options.agent !== undefined || options.agentCode !== undefined || options.switch || options.privateChat || options.wake) ||

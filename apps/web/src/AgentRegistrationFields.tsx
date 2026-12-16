@@ -103,7 +103,7 @@ export function AgentClientFields({ agent, disabled, onChange }: {
         <ul className="mt-1 space-y-1">
           <li>{t('DSH 与 npm 版共用配置目录时，可在「未分组」或「Team Synergy」中查找。')}</li>
           <li>{t('Codex、Claude Code 和 OpenCode 可在各自的 CLI 历史中查找。OpenCode 目前支持 1.14.21 版指定的本地模型。')}</li>
-          <li>{t('Antigravity 通过 agy 接入本地 MCP，暂不支持后台自动唤醒。')}</li>
+          <li>{t('Antigravity 通过 ACP 保存独立会话。可运行 agy conversations list 查看 CLI 历史。')}</li>
           <li>{t('Codex 默认隐藏后台会话。查看全部会话可运行')}
             <code className="block break-words font-mono text-slate-700">codex resume --all --include-non-interactive</code></li>
           <li>{t('服务运行时，在执行设备上查看最近保留的会话编号和可用的恢复命令')}

@@ -1,26 +1,19 @@
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { A2A_MAX_JSON_BYTES } from '@team-synergy/contracts';
+import { openAntigravity } from './antigravity-responder.js';
 import { prepareCodexResponder } from './codex-responder.js';
 import { harnessRuntimePath } from './memory-harness-install.js';
 import { openOpenCode } from './opencode-responder.js';
-import { hostEnvironment, instructions, modelInput, run, type ConsultationInput, type Responder } from './responder-process.js';
+import { hostEnvironment, instructions, modelInput, run, validAnswer, type ConsultationInput, type Responder } from './responder-process.js';
 
 export type ExecutorKind = 'codex' | 'dsh' | 'opencode' | 'claudecode' | 'antigravity';
 type Probe = { status: 'ready' | 'unsupported' | 'unavailable' | 'model_required'; protocol: string; detail?: string };
 const protocols = { codex: 'codex-exec', dsh: 'dsh-llm', opencode: 'opencode-run', claudecode: 'claude-print',
-  antigravity: 'antigravity-mcp' };
+  antigravity: 'antigravity-acp' };
 const claudeFlags = ['--print', '--safe-mode', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   '--tools', '', '--disallowedTools', 'mcp__*', '--permission-mode', 'dontAsk', '--no-session-persistence',
   '--max-turns', '1', '--output-format', 'json', '--system-prompt', instructions];
-
-function validAnswer(value: unknown) {
-  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || Buffer.byteLength(value) > A2A_MAX_JSON_BYTES) {
-    throw new Error('executor_incomplete');
-  }
-  return value.trim();
-}
 
 export async function openExecutor(kind: ExecutorKind, signal: AbortSignal, runtime?: string, hostHome?: string, openCodeDb?: string):
     Promise<Probe & { respond?: Responder }> {
@@ -28,15 +21,16 @@ export async function openExecutor(kind: ExecutorKind, signal: AbortSignal, runt
   const protocol = protocols[kind];
   const rejected = (status: Exclude<Probe['status'], 'ready'>, detail: string) => ({ status, protocol, detail });
   const ready = (respond: Responder) => ({ status: 'ready' as const, protocol, respond });
-  if (kind === 'antigravity') {
-    return rejected('unsupported', 'Antigravity 可通过本地 MCP 协作。当前 agy 尚未验证无工具、无插件的临时只读执行。');
-  }
-  // Each OpenCode check boots an empty home to verify the CLI and model separately.
-  const check = AbortSignal.any([signal, AbortSignal.timeout(kind === 'opencode' ? 35_000 : 15_000)]);
+  // OpenCode and ACP probes bootstrap an isolated host before any work can be claimed.
+  const check = AbortSignal.any([signal, AbortSignal.timeout(kind === 'opencode' || kind === 'antigravity' ? 35_000 : 15_000)]);
   const turn = () => AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
   try {
     const executable = harnessRuntimePath(kind, runtime);
     if (hostHome !== undefined && !path.isAbsolute(hostHome)) return rejected('unavailable', '宿主目录需要绝对路径。');
+    if (kind === 'antigravity') {
+      const result = await openAntigravity(executable, check, turn);
+      return { protocol, ...result };
+    }
     if (kind === 'codex') {
       const respond = await prepareCodexResponder(signal, executable, hostHome);
       return respond ? ready(respond) : rejected('unsupported', '当前 Codex 缺少临时只读执行能力。');

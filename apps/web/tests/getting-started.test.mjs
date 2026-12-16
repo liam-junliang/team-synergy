@@ -593,6 +593,9 @@ test('background setup is project scoped, opt-in and independent of host wake an
     return render(Interact, {}, [[['platform-client-config'], {}]]);
   }
   assert.match(setup({ ...agent, executors: undefined }), /当前平台暂未提供后台协作/);
+  const olderAntigravity = setup({ ...agent, harness_kind: 'antigravity', executors: undefined });
+  assert.match(olderAntigravity, /当前平台暂未提供后台协作/);
+  assert.doesNotMatch(olderAntigravity, /请选择「后台协作」|--background|name="background"/);
   for (const target of [{ ...agent, executors: undefined }, { ...agent, revoked_at: '2026-12-01' },
     { ...agent, shared_project_codes: [] }, { ...agent, handle: 'unsafe " handle' }]) {
     assert.doesNotMatch(setup(target), /name="background"|--background/);
@@ -629,12 +632,11 @@ test('background setup is project scoped, opt-in and independent of host wake an
   assert.match(switched, /--harness claudecode .*--background<\/code>/);
   assert.match(switched, /请先登录 Claude Code CLI/);
   assert.doesNotMatch(switched, /--private-chat|--switch|--role|--wake/);
-  const mcpOnly = setup(paired, 'background', 'executor_role=backup', 'private_chat', 'local_harness=antigravity');
-  assert.match(mcpOnly, /--harness antigravity/);
-  assert.match(mcpOnly, /<button(?=[^>]*name="background")(?=[^>]* disabled="")[^>]*>/);
-  assert.match(mcpOnly, /Antigravity 通过 agy 接入本地 MCP/);
-  assert.doesNotMatch(mcpOnly, /--background|--private-chat|--switch|--role|--wake|tsp service autostart/);
-  assert.doesNotMatch(setup({ ...agent, harness_kind: 'antigravity' }, 'background'), /--background/);
+  const acp = setup(paired, 'background', 'executor_role=backup', 'private_chat', 'local_harness=antigravity');
+  assert.match(acp, /--harness antigravity .*--background<\/code>/);
+  assert.match(acp, /Antigravity CLI.*agy acp/);
+  assert.doesNotMatch(acp, /--private-chat|--switch|--role|--wake|暂不支持后台/);
+  assert.match(setup({ ...agent, harness_kind: 'antigravity' }, 'background'), /--harness antigravity .*--background/);
   assert.match(setup({ ...agent, harness_kind: 'antigravity' }, 'private_chat'), /--harness antigravity .*--private-chat<\/code>/);
   const local = setup(agent, 'background', 'executor_role=preferred', 'private_chat', 'local_mcp');
   assert.match(local, /name="wake"/);
@@ -646,7 +648,10 @@ test('background setup is project scoped, opt-in and independent of host wake an
   assert.match(english, /loopback/);
   assert.match(english, /sign-in is off by default/);
   assert.doesNotMatch(english, /[\u4e00-\u9fff]/);
-  assert.match(setup({ ...agent, harness_kind: 'antigravity' }), /Antigravity uses agy for local MCP/);
+  const agy = { ...agent, harness_kind: 'antigravity' };
+  assert.match(setup(agy), /Antigravity.*local MCP/);
+  assert.doesNotMatch(setup(agy), /--background|--wake|name="wake"/);
+  assert.match(setup(agy, 'background'), /Antigravity CLI.*agy acp/);
 });
 
 test('a private agent can verify its identity without a project or a side effect', async () => {

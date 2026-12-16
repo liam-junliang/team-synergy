@@ -131,7 +131,7 @@ export function registerAgentToolCommands(program: Command, print: Print) {
     .option('--web <url>', '浏览器授权页面的站点地址')
     .option('--no-browser', '首次接入时仅打印设备授权地址，不自动打开浏览器')
     .option('--wake', '开启 Codex 或 DSH Web 只读咨询自动应答')
-    .option('--background', '由 tspd 后台应答，默认固定执行器，不安装原生 MCP 或插件。Antigravity 暂仅支持 MCP')
+    .option('--background', '由 tspd 后台应答，默认固定执行器，不安装原生 MCP 或插件。Antigravity 使用官方 agy acp')
     .option('--role <role>', '后台执行器角色 fixed / preferred / backup')
     .option('--daily-limit <count>', '后台每天每个绑定的模型尝试次数，默认 50', Number)
     .option('--private-chat', '允许该客户端协作工具处理本人分身私聊')
@@ -139,7 +139,7 @@ export function registerAgentToolCommands(program: Command, print: Print) {
     .requiredOption('--project <code>', '固定项目编号').option('--capture', '显式注册已验证的原生会话采集')
     .option('--read-only', '仅开放查询工具，与 --capture 互斥')
     .option('--require-memory-turn', '为该连接安装严格记忆轮次协议')
-    .option('--host-home <directory>', '宿主配置目录绝对路径，Antigravity 默认为 ~/.gemini/config，Claude Code 仅限后台协作')
+    .option('--host-home <directory>', '宿主配置目录绝对路径。Antigravity 仅本地 MCP 可指定，默认 ~/.gemini/config。Claude Code 仅限后台协作')
     .option('--runtime <file>', '宿主可执行文件绝对路径')
     .action(async opts => {
       const { connectAgent } = await import('./agent-connect.js');

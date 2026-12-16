@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { mkdtemp, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import type { AgentWakeSessionMode } from '@team-synergy/contracts';
+import { A2A_MAX_JSON_BYTES, type AgentWakeSessionMode } from '@team-synergy/contracts';
 import type { consultationInput } from './codex-wake.js';
 
 export type ConsultationInput = ReturnType<typeof consultationInput> | string;
@@ -12,6 +12,13 @@ export type Responder = (content: ConsultationInput, mode?: AgentWakeSessionMode
 
 export function modelInput(content: ConsultationInput) {
   return JSON.stringify(typeof content === 'string' ? { consultation: content } : content);
+}
+
+export function validAnswer(value: unknown) {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || Buffer.byteLength(value) > A2A_MAX_JSON_BYTES) {
+    throw new Error('executor_incomplete');
+  }
+  return value.trim();
 }
 
 export const instructions = 'Answer one Team Synergy read-only consultation concisely, in the requester’s language. ' +

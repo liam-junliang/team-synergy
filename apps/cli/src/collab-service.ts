@@ -66,10 +66,11 @@ export async function inspectBinding(selected: BackgroundBinding, state = curren
   } catch { /* Report the local check separately. */ }
   const id = projectBound && sessionMode === 'client' ? listenerFor(selected, state)?.clientConversation : undefined;
   const resume = host.harness === 'codex' ? 'codex resume' : host.harness === 'claudecode' ? 'claude --resume'
-    : host.harness === 'opencode' ? 'opencode --session' : undefined;
+    : host.harness === 'opencode' ? 'opencode --session' : host.harness === 'antigravity' ? 'agy --conversation' : undefined;
   const environment = host.harness === 'codex' ? { CODEX_HOME: host.home }
     : host.harness === 'claudecode' ? { CLAUDE_CONFIG_DIR: host.home }
-      : host.harness === 'opencode' ? { OPENCODE_DB: host.background?.openCodeDb } : { DSH_HOME: host.home };
+      : host.harness === 'opencode' ? { OPENCODE_DB: host.background?.openCodeDb }
+      : host.harness === 'dsh' ? { DSH_HOME: host.home } : undefined;
   return { ...info, projectBound, sessionMode, protocol: check.protocol, capability: check.status,
     ...(id && { lastClientSession: { id, runtime: host.runtime, environment, ...(resume && { resume: resume + ' ' + id }) } }),
     nextStep: !projectBound ? '请核对本机登录、网络和项目共享。'

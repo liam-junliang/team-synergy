@@ -17,23 +17,16 @@ async function fixture(t) {
 
 test('unknown, missing and unsafe runtimes fail closed before claiming a consultation', async t => {
   const { home, runtime, signal } = await fixture(t);
-  for (const kind of ['codex', 'claudecode', 'dsh', 'opencode']) {
+  for (const kind of ['codex', 'claudecode', 'dsh', 'opencode', 'antigravity']) {
     assert.equal((await probeExecutor(kind, runtime, home)).status, 'unavailable');
     assert.equal(await prepareExecutor(kind, signal, runtime, home), undefined);
   }
   await writeFile(runtime, "console.log('acp --help --print');");
-  for (const kind of ['codex', 'claudecode', 'dsh', 'opencode']) {
+  for (const kind of ['codex', 'claudecode', 'dsh', 'opencode', 'antigravity']) {
     assert.equal((await probeExecutor(kind, runtime, home)).status, 'unsupported');
     assert.equal(await prepareExecutor(kind, signal, runtime, home), undefined);
   }
   await assert.rejects(prepareExecutor('dsh', AbortSignal.abort(), runtime, home), { name: 'AbortError' });
-});
-
-test('Antigravity MCP does not fall through to a different background executor', async () => {
-  const probe = await probeExecutor('antigravity');
-  assert.equal(probe.status, 'unsupported');
-  assert.equal(probe.protocol, 'antigravity-mcp');
-  assert.match(probe.detail, /MCP/);
 });
 
 test('Codex uses the existing sandboxed responder and does not run inference during discovery', async t => {

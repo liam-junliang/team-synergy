@@ -357,16 +357,17 @@ test('a plain Codex project connection needs explicit migration and preserves cu
   assert.equal((await f.connect('codex')).status, 'unchanged');
 });
 
-test('Antigravity shares a scoped MCP connection between CLI and IDE, with no automatic wake or capture', async t => {
+test('Antigravity shares a scoped MCP connection between CLI and IDE, with wake reserved for background ACP', async t => {
   const f = await fixture(t);
   const config = path.join(f.env.HOME, '.gemini', 'config'), file = path.join(config, 'mcp_config.json');
   const options = ['--harness', 'antigravity'];
   const args = ['agent', 'connect', ...options, '--agent', '@luke', '--project', project, '--api', f.api];
-  for (const flag of ['--wake', '--background', '--capture']) {
+  for (const flag of ['--wake', '--capture']) {
     const error = await f.cmd([...args, flag], false);
     assert.equal(error.code, flag === '--capture' ? 'agent_capture_unsupported' : 'agent_executor_unsupported');
-    assert.match(error.message, /Antigravity.*MCP/);
+    assert.match(error.message, flag === '--capture' ? /Antigravity.*MCP/ : /Antigravity.*--background.*ACP/);
   }
+  assert.equal((await f.cmd([...args, '--background', '--host-home', config], false)).code, 'agent_config_invalid');
   assert.equal(f.requests.length, 0);
   assert.equal(existsSync(config), false);
   f.state.runtime = { portrait: 7, wake_session_mode: 'client' };
