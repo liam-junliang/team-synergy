@@ -4,7 +4,7 @@ import { createPublicCode, listCurrentProjectMaterialCandidates, visibleProjectI
 import { A2A_MAX_JSON_BYTES, AGENT_ONLINE_HEARTBEAT_TTL_MS, type CollabCitation } from '@team-synergy/contracts';
 import { DomainError, type PollAgentInbox, type SendAgentMessage, type ReplyAgentTask } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
-import { agentProjectAccess, allowedInboxTask, canAccessPrivateChat, heartbeatAgent, type AgentTx } from './agent-identity.js';
+import { agentProjectAccess, allowedInboxTask, canAccessPrivateChat, heartbeatAgent, visibleInboxSender, type AgentTx } from './agent-identity.js';
 import { inboundPolicy, inboundPolicySql, inboxPagePolicy, wakeableSource } from './agent-inbound-policy.js';
 import { assertCollabCitations } from './agent-collab-citations.js';
 import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
@@ -94,8 +94,13 @@ export function taskQuery(db: AccessDb) {
   // Links belong to the thread's original project. A moved record must disappear, not the consultation.
   const linked = db.select({ id: work.id, code: work.code, projectId: features.project_id }).from(work)
     .innerJoin(features, eq(features.id, work.feature_id)).as('linked_task');
-  return db.select({ task: tasks, thread: threads, projectCode: projects.code, taskCode: linked.code, topicCode: topics.code }).from(tasks)
+  const { agentCollaborations: sessions, agentCollaborationEvents: events } = schema;
+  return db.select({ task: tasks, thread: threads, projectCode: projects.code, taskCode: linked.code, topicCode: topics.code,
+    collaborationCode: sessions.code, questionCode: events.code, leadCode: agents.code, leadRevision: sessions.lead_revision }).from(tasks)
     .innerJoin(threads, eq(tasks.thread_id, threads.id)).leftJoin(projects, eq(projects.id, threads.project_id))
+    .leftJoin(events, eq(events.a2a_task_id, tasks.id))
+    .leftJoin(sessions, and(eq(sessions.id, events.collaboration_id), eq(sessions.project_id, threads.project_id), eq(threads.visibility, 'public')))
+    .leftJoin(agents, eq(agents.id, sessions.lead_agent_id))
     .leftJoin(linked, and(eq(linked.id, threads.task_id), eq(linked.projectId, threads.project_id)))
     .leftJoin(topics, and(eq(topics.id, threads.topic_id), eq(topics.project_id, threads.project_id)));
 }
@@ -211,8 +216,10 @@ export function isAgentReply(message: Pick<typeof messages.$inferSelect, 'kind' 
     (task.requester_agent_id !== task.target_agent_id && message.sender_agent_id === task.target_agent_id));
 }
 
-export function agentTaskContext({ task, thread, projectCode, taskCode, topicCode }: InboxRow) {
+export function agentTaskContext({ task, thread, projectCode, taskCode, topicCode, collaborationCode, questionCode, leadCode, leadRevision }: InboxRow) {
   return { a2a_task_code: task.code, thread_code: thread.code, project_code: projectCode, task_code: taskCode, topic_code: topicCode,
+    ...(collaborationCode && { collaboration_code: collaborationCode, question_event_code: questionCode,
+      lead_agent_code: leadCode, lead_revision: leadRevision }),
     task_kind: task.task_kind, gate_status: task.gate_status, gate_note: task.gate_note };
 }
 
@@ -253,15 +260,18 @@ async function inboxMessages(db: AccessDb, { task, thread }: InboxRow, history?:
   // Only a due automatic retry may claim a read task. Replay its exact request without rewinding the cursor.
   const scope = history ? and(inboxMessageScope(task), gt(messages.id, after)) : task.unread_by_target
     ? pendingInboxMessages(task) : and(inboxMessageScope(task), eq(messages.id, task.inbox_cursor_id));
-  const page = await db.select({ message: messages, registeredKind: agents.harness_kind }).from(messages)
-    .leftJoin(agents, eq(agents.id, messages.sender_agent_id)).where(scope)
+  const page = await db.select({ message: messages, registeredKind: agents.harness_kind,
+    sender_agent_code: agents.code, sender_agent_handle: agents.handle, sender_display_name: agents.display_name }).from(messages)
+    .leftJoin(agents, and(eq(agents.id, messages.sender_agent_id), eq(messages.kind, 'agent_message'),
+      visibleInboxSender(thread.project_id, thread.owner_principal_id))).where(scope)
     .orderBy(asc(messages.id)).limit((history?.limit ?? inboxMessageLimit) + 1);
   const refs = page.flatMap(({ message }) => message.citations_json as CollabCitation[]);
   const sources = thread.project_id && refs.length ? await listCurrentProjectMaterialCandidates(db, {
     projectId: thread.project_id, revisionCodes: [...new Set(refs.map(ref => ref.source_citation))],
   }) : [];
   const allowed = new Set(sources.map(source => source.sourceCitation));
-  return page.map(({ message: m, registeredKind }) => ({ id: m.id, item: { message_code: m.code, kind: m.kind, content: m.content,
+  return page.map(({ message: m, registeredKind, ...sender }) => ({ id: m.id, item: { message_code: m.code, kind: m.kind, content: m.content,
+    ...sender,
     sender_harness_kind: m.sender_harness_kind ?? registeredKind,
     role: m.kind === 'system_event' ? 'system' : m.kind !== 'agent_message' ? 'human' :
       isAgentReply(m, task) ? 'responder' : 'requester',

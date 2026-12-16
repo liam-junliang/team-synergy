@@ -8,7 +8,7 @@ import { useLocale } from './useLocale';
 import { canProject } from './projectManagement';
 import { STATUS_META, taskProgress, taskStatusLabel } from './status';
 import {
-  agentCollabWorkspacePath, agentFleetWorkspacePath, agentMemoryWorkspacePath, projectWorkspacePath,
+  agentCollabWorkspacePath, agentFleetWorkspacePath, agentMemoryWorkspacePath, agentSessionWorkspacePath, projectWorkspacePath,
   requirementWorkspacePath, taskBoardPath, taskWorkspacePath,
 } from './workspaceRouting';
 
@@ -40,6 +40,7 @@ export function ProjectDeliveryPanel({ project, viewerCode }: { project: Project
   });
   const data = delivery.isSuccess && delivery.data.project_code === projectCode ? delivery.data : undefined;
   const count = pending.isSuccess ? pending.data.thread_count : undefined;
+  const sessions = pending.isSuccess ? pending.data.session_count ?? 0 : 0;
   return <section className="ui-surface mb-5" aria-label={t('项目工作概览')}>
     <div className="grid min-w-0 lg:grid-cols-[minmax(0,1fr)_minmax(22rem,34%)]">
       <div className="min-w-0 px-4 py-4 sm:px-5">
@@ -81,6 +82,10 @@ export function ProjectDeliveryPanel({ project, viewerCode }: { project: Project
         {count !== undefined && count > 0 && <a className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs font-semibold leading-5 text-amber-900 hover:bg-amber-100"
           href={agentCollabWorkspacePath(context, { scope: 'pending' })}>
           {t('{count} 条待处理协作', { count })}<span>{t('前往处理')} <span aria-hidden="true">→</span></span>
+        </a>}
+        {sessions > 0 && <a className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs font-semibold leading-5 text-amber-900 hover:bg-amber-100"
+          href={agentSessionWorkspacePath(context, { filter: 'pending' })}>
+          {t('{count} 场工作会话待处理', { count: sessions })}<span>{t('前往处理')} <span aria-hidden="true">→</span></span>
         </a>}
         {pending.isError && <p role="alert" className="ui-help mt-2">{t('协作待办暂不可用。')} <button type="button" onClick={() => void pending.refetch()} className="ui-next-action">{t('重试')}</button></p>}
       </div>

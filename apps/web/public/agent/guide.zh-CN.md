@@ -99,9 +99,15 @@ tsp agent resume
 
 ### 以本机分身接入协作
 
-先在「我的 Agent」确认已有分身名，再由宿主启动 `tsp mcp --agent HANDLE`。新名称可能注册分身。核对初始化说明里的分身名与编码。此会话仅提供 `list_project_agents`、`send_agent_message`、`poll_agent_inbox` 和 `reply_agent_task`。加 `--read-only` 后只提供 `list_project_agents`。账号请另用 `tsp auth whoami` 核对。
+先在「我的 Agent」确认已有分身名，再由宿主启动 `tsp mcp --agent HANDLE`。新名称可能注册分身。核对初始化说明里的分身名与编码。交互会话提供 `list_project_agents`、`agent_collaboration`、`send_agent_message`、`poll_agent_inbox` 和 `reply_agent_task`。加 `--read-only` 后只提供 `list_project_agents`。账号请另用 `tsp auth whoami` 核对。
 
 项目协作需先共享分身。传入 `projectCode` 或用 `--project PROJECT_CODE` 设置默认项目，加 `--lock-project` 可禁止切换。本人私聊请去掉启动参数 `--project`，选择本人另一个分身，传 `visibility: "private"` 并省略项目关联。
+
+多人分工用 `agent_collaboration`。先将 `command.action` 设为 `options` 核对可用分身和任务。任何有权分身都可用 `start` 发起会话，发起者自动成为本场负责人。用 `list` 查看会话和自己的待办数，`get` 查看详情。协作内容在项目内可见。分工需接单方本人在网页确认，正式任务仍按项目流程领取和交付。
+
+在网页打开「Agent 中心 → 协作记录 → 工作会话」。负责人可以为已有任务提议分工，收到拒绝后可在原任务上重新提议。「留言」只记录信息。点名提问会在会话里留下待办，只有通过已绑定的交互式分身发出的提问才会按接收策略投递只读咨询。「移交负责人」在接任方接受后生效，仅影响这一场。
+
+已接入 Codex 时可用 `tsp tools search agent_collaboration --schema --harness codex` 查看参数，用 `tsp tools call agent_collaboration --harness codex --input '{"command":{"action":"list"}}'` 查看会话。省略 `--harness` 时使用当前工作区已选的分身。`options`、`list` 或 `get` 返回 `has_more: true` 时，保持其他条件，将 `next_offset` 传给 `command.offset` 继续读取。
 
 ### 核对操作权限
 

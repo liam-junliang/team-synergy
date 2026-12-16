@@ -205,6 +205,7 @@ export function listAgentTools(options: AgentToolOptions = {}, managedTask = fal
 }
 
 function localToolModule(name: string): AgentToolModule {
+  if (name === 'agent_collaboration') return 'tasks';
   if (name.includes('memory') || name.includes('memories') || name.includes('experience') ||
       name.includes('agent_work') || name === 'record_agent_checkpoint') return 'memory';
   if (name.includes('skill')) return 'skills';
@@ -431,20 +432,28 @@ function clientHarness(client: unknown) {
     case 'dsh': case 'dsh-mcp-client': return 'dsh';
     case 'opencode': return 'opencode';
     case 'claudecode': case 'claude-code': return 'claudecode';
+    case 'antigravity': case 'antigravity-cli': case 'antigravity-ide': case 'agy': return 'antigravity';
   }
+}
+
+// CLI discovery shares the same definitions as stdio without opening a session or sending a heartbeat.
+export function selectedWorkspaceTools(selected: SelectedAgent, options: AgentToolOptions) {
+  const host = selected.choice.instance;
+  const projectCode = selected.choice.project_code ?? undefined;
+  const baseOptions = host ? instanceOptions(selected) : { ...options, projectCode };
+  const personal = personaTools(selected, Boolean(baseOptions.readOnly));
+  const collaboration = collaborationDefinitions({ ...baseOptions, lockProject: true }, !host?.background);
+  const extra = [...personal.map(tool => tool.definition), ...collaboration];
+  const catalog = extra.map(tool => ({ ...tool, module: localToolModule(tool.name) }));
+  return { baseOptions, personal, collaboration, extra, catalog };
 }
 
 // Only a configured host starts a heartbeat on initialization. An ordinary
 // workspace selection continues to derive on the first collaboration call.
 export function selectedWorkspaceSession(selected: SelectedAgent, options: AgentToolOptions) {
   const host = selected.choice.instance;
-  const projectCode = selected.choice.project_code ?? undefined;
-  const baseOptions = host ? instanceOptions(selected) : { ...options, projectCode };
-  const personal = personaTools(selected, Boolean(options.readOnly));
-  const collaboration = collaborationDefinitions(options);
-  const extra = [...personal.map(tool => tool.definition), ...collaboration];
-  const device = createAgentToolSession(baseOptions, undefined, selected.scope.readProfile,
-    extra.map(tool => ({ ...tool, module: localToolModule(tool.name) })), selected);
+  const { baseOptions, personal, collaboration, extra, catalog } = selectedWorkspaceTools(selected, options);
+  const device = createAgentToolSession(baseOptions, undefined, selected.scope.readProfile, catalog, selected);
   let agent: Awaited<ReturnType<typeof createCollaborationSession>> | undefined;
   let listener: ReturnType<typeof startCodexWake> | undefined;
   let harness: ReturnType<typeof clientHarness>;

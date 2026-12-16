@@ -12,6 +12,7 @@ import {
   listRegisteredAgents, pendingThreadQuery, resolveDelegationGate, updateRegisteredAgent,
 } from './agentNetworkApi';
 import { AgentCollabContext, collabFieldClass, collabQuietButton, type RefreshCollab } from './AgentCollabContext';
+import { AgentSessions } from './AgentSessions';
 import {
   agentHarnessLabels, agentInboundPolicyLabels, agentPolicySources, agentProfileLabels, AgentInboundPolicyOptions, type AgentPolicySource,
 } from './AgentRegistrationFields';
@@ -21,7 +22,7 @@ import { CopyCommand, SkillError } from './SkillShared';
 import { useLocale } from './useLocale';
 import { WorkspaceDialog } from './WorkspaceDialog';
 import { navigateWorkspace } from './workspaceNavigation';
-import { agentCollabWorkspacePath, agentFleetWorkspacePath, taskWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
+import { agentCollabWorkspacePath, agentFleetWorkspacePath, agentSessionWorkspacePath, taskWorkspacePath, type WorkspaceRoute } from './workspaceRouting';
 import './agentCollab.css';
 
 const scopes = [
@@ -57,6 +58,7 @@ interface AgentCollabProps {
 }
 
 export function AgentCollabWorkbench(props: AgentCollabProps) {
+  if (props.route.agentSessions) return <AgentSessions key={JSON.stringify([props.user.code, props.route.projectCode])} {...props} />;
   return <AgentCollab key={props.user.code} {...props} />;
 }
 
@@ -147,6 +149,8 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
   const pending = useQuery({ ...pendingThreadQuery(user.code, projectCode), enabled: false });
   const pendingCount = !filtered && canBrowse && (!projectCode || scope !== 'private') && pending.isSuccess
     ? pending.data.thread_count : 0;
+  const sessionCount = !taskCode && canBrowse && projectCode && scope !== 'private' && pending.isSuccess
+    ? pending.data.session_count ?? 0 : 0;
   const currentSpace = scope === 'private' ? t('个人空间') : project?.name ?? (projectCode || t('个人空间'));
 
   return <main ref={main} className="collab-workbench" data-selected={!!selectedCode}>
@@ -156,6 +160,12 @@ function AgentCollab({ user, project, route }: AgentCollabProps) {
         <div className="collab-heading">
           <h1>{t('协作记录')}</h1>
           <span title={currentSpace}>{currentSpace}</span>
+          <a className="inline-flex items-center gap-1 rounded-lg bg-blue-50 px-2.5 py-1.5 text-sm font-semibold text-blue-800 hover:bg-blue-100"
+            href={agentSessionWorkspacePath(route, { taskCode, filter: sessionCount > 0 ? 'pending' : undefined })}>
+            <CollabIcon name="detail" />{t('工作会话')}
+            {sessionCount > 0 && <span className="rounded-full bg-amber-100 px-1.5 text-xs text-amber-900">
+              {t('待处理 {count} 场', { count: sessionCount })}</span>} ↗
+          </a>
         </div>
         <div className="collab-header-actions">
           <form key={q ?? ''} role="search" onSubmit={search} className="collab-search">
@@ -395,6 +405,10 @@ function Timeline({ thread, user, project, contextOpen, toggleContext, refresh }
           {latest && <button type="button" onClick={() => jumpTo(messageId(latest.message_code))}>{t('最新消息')}<CollabIcon name="down" /></button>}
         </div>
         <div className="collab-thread-refs">
+          {thread.visibility === 'public' && isPublicCode(thread.project_code) && isPublicCode(thread.collaboration_code) &&
+            <a className="font-semibold text-cyan-800 hover:underline" href={agentSessionWorkspacePath({ projectCode: thread.project_code }, {
+              sessionCode: thread.collaboration_code, panel: 'messages',
+            })}>← {t('回到工作会话')}</a>}
           {linkedTask && <span>{t('关联任务')} {thread.project_code ? <a className="font-semibold text-cyan-800 hover:underline" href={taskWorkspacePath(thread.project_code, linkedTask)}>{linkedTask}</a> : <code>{linkedTask}</code>}</span>}
           {protocol && <span>A2A Context <code className="text-slate-800">{thread.a2a_context_id}</code></span>}
           {thread.base_snapshot !== null && <span>{t('基线快照 #{revision}', { revision: thread.base_snapshot })}</span>}

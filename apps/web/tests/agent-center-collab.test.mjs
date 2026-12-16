@@ -415,6 +415,10 @@ test('TaskDetail shows collaboration counts and deep link only when the owner-sc
       view: 'agent', agentTab: 'collab', projectCode: project.code, taskCode: task.code, agentReturnPath: returnPath,
     });
     assertCacheTime(client, summaryKey);
+    client.setQueryData(summaryKey, { ...summary, message_count: 0, pending_action_count: 0 });
+    const empty = renderTask().replaceAll('&amp;', '&');
+    assert.ok(empty.includes(routing.agentSessionWorkspacePath({ projectCode: project.code, agentReturnPath: returnPath }, { taskCode: task.code })));
+    assert.doesNotMatch(empty, /条 Agent 协作消息|查看完整脉络/);
     assertTaskWithoutSummary(renderTask('BOB'));
     client.removeQueries({ queryKey: summaryKey, exact: true });
     const fetch = context.mock.method(globalThis, 'fetch', async () => { throw new TypeError('Network offline'); });

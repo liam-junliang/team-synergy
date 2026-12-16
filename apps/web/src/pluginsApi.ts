@@ -16,7 +16,9 @@ import { t } from './i18n';
 export { pluginHosts };
 export type * from '../../../packages/contracts/src/plugins';
 
-export const pluginHostLabels: Record<PluginHost, string> = { codex: 'Codex', dsh: 'DSH', claudecode: 'Claude Code' };
+export const pluginHostLabels: Record<PluginHost, string> = {
+  codex: 'Codex', dsh: 'DSH', claudecode: 'Claude Code', antigravity: 'Antigravity',
+};
 
 interface CollabPluginBundle {
   manifest: {

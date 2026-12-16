@@ -2,7 +2,9 @@
  * One-shot subprocess. Resolve the official DSH application's own model services
  * beside its launcher. Never start a profile, agent loop, command or tool registry.
  */
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,6 +20,13 @@ type Context = {
   llm: {
     listModels(provider: string): Promise<{ id: string }[]>;
     stream(options: Config): AsyncIterable<Chunk>;
+  };
+  sessionPersistence: {
+    create(header: Config): Promise<{
+      append(events: readonly unknown[]): Promise<void>;
+      flush(): Promise<void>;
+      close(): Promise<void>;
+    }>;
   };
 };
 const object = (value: unknown): value is Config => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -68,7 +77,7 @@ async function reply(ctx: Context, route: Config, input: string) {
       completed = true;
     }
   }
-  if (!completed) throw new Error('incomplete');
+  if (!completed || !answer.trim() || answer.includes('\0')) throw new Error('incomplete');
   return { status: 'ready', answer };
 }
 
@@ -111,7 +120,47 @@ async function main() {
     if (!(await ctx.llm.listModels(provider)).some(item => item.id === model)) return { status: 'model_required' };
     const input = readFileSync(0, 'utf8');
     if (!input) return { status: 'ready' };
-    return await reply(ctx, { provider, model, reasoningEffort }, input);
+    const result = await reply(ctx, { provider, model, reasoningEffort }, input);
+    if (process.argv[3] !== '--client-session') return result;
+    // Only the caller's opt-in controls persistence. No workspace, active session or agent loop is opened.
+    try {
+      if (manifest.version !== '0.2.2-rc.5') return { ...result, sessionSaved: false };
+      const { Session, SessionId, SESSION_FORMAT_VERSION } = await native('dsh-session');
+      const { normalizeSessionTitle } = await native('dsh-session-title');
+      const { sender, assistant } = JSON.parse(input);
+      const label = (name: unknown) => (typeof name === 'string' && normalizeSessionTitle(name, 28)) || 'Agent';
+      const title = 'Team Synergy · ' + label(sender?.name) + ' → ' + label(assistant?.name);
+      const sessionId = SessionId('session-' + randomUUID());
+      // DSH omits cold sessions without a cwd. Give them a stable, private location
+      // without changing its workspace registry or pointing at the owner's project.
+      const directory = path.join(home, 'Team Synergy');
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const session = Session.create(sessionId, undefined, { version: SESSION_FORMAT_VERSION, id: sessionId,
+        createdAt: Date.now(), isSeeded: false, cwd: await realpath(directory) });
+      const step = { turn: 1, step: 1 }, append = { surfaceOp: 'append' };
+      const events = session.append([
+        ['turn/start', { turn: 1 }],
+        ['step/start', step],
+        ['system/message', { ...step, message: { id: randomUUID(), role: 'system', content: [],
+          source: { kind: 'system-prompt' } } }, append],
+        ['user/message', { id: randomUUID(), role: 'user', content: [{ type: 'text', text: input }], source: { kind: 'user' } }, append],
+        ['assistant/message', { ...step, message: { id: randomUUID(), role: 'assistant',
+          content: [{ type: 'text', text: result.answer }], source: { kind: 'model', provider, model } }, stream: [] }, append],
+        ['step/end', step],
+        ['turn/end', { turn: 1, reason: { kind: 'completed' } }],
+        ['session/title', { title, messageSeqs: [], source: { kind: 'user' } }],
+      ]);
+      await mount('session-persistence-jsonl', { root: path.join(home, 'sessions') });
+      const handle = await ctx.sessionPersistence.create(session.header);
+      try {
+        await handle.append(events);
+        await handle.flush();
+      } finally { await handle.close(); }
+      return { ...result, sessionSaved: true, sessionId };
+    } catch {
+      // A local history failure must not retry or discard a completed model call.
+      return { ...result, sessionSaved: false };
+    }
   } finally {
     await ctx.fiber.dispose();
   }

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, exists, gt, inArray, isNotNull, ne, notExists, or } from 'drizzle-orm';
 import {
-  isPublicCode, maxPluginArtifactBytes, pluginActions, pluginHosts, pluginKinds, pluginScopes,
+  diagramDesignHosts, isPublicCode, maxPluginArtifactBytes, pluginActions, pluginHosts, pluginKinds, pluginScopes,
   type PluginAction, type PluginCatalogItem, type PluginCreateInput, type PluginDetail, type PluginHost,
   type PluginKind, type PluginList, type PluginReleaseInput, type PluginRevisionReference, type PluginScope, type PluginTarget, type PluginVersion,
 } from '@team-synergy/contracts';
@@ -631,8 +631,8 @@ export function createPluginUseCases(db: Db) {
   function importDiagramDesign(cmd: Actor & { release: PluginReleaseInput; artifacts: ArtifactInput[] }): Promise<PluginRevisionReference> {
     const normalized = releaseInput(cmd.release, 'hosted', true);
     const artifacts = cmd.artifacts.map(artifactInput);
-    if (artifacts.length !== pluginHosts.length || normalized.targets.length !== pluginHosts.length ||
-        new Set(artifacts.map(artifact => artifact.host)).size !== pluginHosts.length) {
+    if (artifacts.length !== diagramDesignHosts.length || normalized.targets.length !== diagramDesignHosts.length ||
+        !diagramDesignHosts.every(host => artifacts.some(item => item.host === host) && normalized.targets.some(item => item.host === host))) {
       invalid('Diagram Design 必须提供三个宿主的完整安装包');
     }
     return db.transaction(async tx => {

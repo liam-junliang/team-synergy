@@ -83,8 +83,8 @@ test('archives and signed release manifest rebuild byte for byte and pass the up
   assert.equal(verify(null, signedBytes({ ...signed, version: '1.0.1' }), keys.publicKey, signatureBytes), false);
   assert.equal(signed.schema_version, 1);
   assert.equal(signed.plugin, plugin);
-  assert.equal(signed.version, '1.2.0');
-  assert.deepEqual(signed.artifacts.map(({ host }) => host), ['codex', 'claudecode', 'dsh']);
+  assert.equal(signed.version, '1.3.0');
+  assert.deepEqual(signed.artifacts.map(({ host }) => host), ['codex', 'claudecode', 'dsh', 'antigravity']);
   for (const { host, format, filename, sha256, size_bytes: size, installation_instructions: install } of signed.artifacts) {
     const { bytes } = archives.get(host);
     assert.equal(filename, `${plugin}-${host}.${format}`);
@@ -92,12 +92,18 @@ test('archives and signed release manifest rebuild byte for byte and pass the up
     assert.equal(createHash('sha256').update(bytes).digest('hex'), sha256);
     assert.equal(bytes.length, size);
     assert.match(install, /inbox/);
+    assert.doesNotThrow(() => inspectPluginArchive(host, filename, bytes));
+    if (host === 'antigravity') {
+      assert.match(install, /agy plugin validate --strict.*\.zip\nExtract.*\nagy plugin install .+antigravity\n/);
+      assert.match(install, /get_connection_context/);
+      assert.doesNotMatch(install, /TOKEN|Bearer/);
+      continue;
+    }
     assert.match(install, /TSP_REMOTE_MCP_TOKEN.*raw.*Agent/);
     assert.match(install, /Bearer/);
     assert.match(install, /get_connection_context.*agentCode/);
     assert.match(install, /share.*project/i);
     if (host === 'dsh') assert.match(install, /inboxSseUrl.*TSP_COLLAB_INBOX_SSE_URL=off/);
-    assert.doesNotThrow(() => inspectPluginArchive(host, filename, bytes));
   }
 });
 
@@ -129,7 +135,7 @@ test('distribution rejects missing archives, byte-count drift, same-size corrupt
 test('native archives contain compatible manifests, restricted responders, hooks, and the shared skill', () => {
   for (const [host, { entries }] of archives) {
     const root = `${plugin}-${host}/`;
-    const content = host === 'dsh' ? 'package/' : `${root}plugins/${plugin}/`;
+    const content = host === 'dsh' ? 'package/' : host === 'antigravity' ? '' : `${root}plugins/${plugin}/`;
     const skill = body(entries, `${content}skills/${plugin}/SKILL.md`);
     const guide = body(entries, `${content}skills/${plugin}/references/protocol-and-inbox.md`);
     assert.ok(skill.startsWith(`---\nname: team-synergy-collab\nversion: ${manifest.version}\ndescription:`));
@@ -143,6 +149,16 @@ test('native archives contain compatible manifests, restricted responders, hooks
       assert.ok(guide.includes(term), host + ' guide missing ' + term);
     }
     assert.match(body(entries, `${content}LICENSE`), /^MIT License/);
+    if (host === 'antigravity') {
+      const native = json(entries, 'plugin.json');
+      assert.equal(native.name, plugin);
+      assert.equal(native.version, manifest.version);
+      assert.match(skill, /Antigravity.+manual inbox review/);
+      assert.deepEqual([...entries.keys()].filter(name => !name.startsWith('skills/')), ['LICENSE', 'assets/logo.svg', 'plugin.json']);
+      assert.throws(() => inspectPluginArchive('codex', 'other.zip', archives.get(host).bytes));
+      assert.throws(() => inspectPluginArchive('antigravity', 'other.zip', archives.get('claudecode').bytes));
+      continue;
+    }
     if (host === 'dsh') {
       const pkg = json(entries, `${content}package.json`);
       assert.equal(pkg.name, `${plugin}-dsh`);
@@ -176,6 +192,8 @@ test('native archives contain compatible manifests, restricted responders, hooks
     assert.match(body(entries, `${content}commands/inbox.md`), /get_connection_context[\s\S]+agentCode[\s\S]+poll_agent_inbox/);
     assert.match(body(entries, `${content}commands/inbox.md`), /has_more[\s\S]+recover_open/);
     assert.match(body(entries, `${content}commands/inbox.md`), /gate_note/);
+    assert.match(body(entries, `${content}commands/inbox.md`), /agent_message[\s\S]*sender_display_name[\s\S]*sender\.name[\s\S]*content string/);
+    assert.match(body(entries, `${content}commands/inbox.md`), /collaboration_code, question_event_code, lead_agent_code, lead_revision, project_code and task_code/);
     assert.match(body(entries, `${content}commands/inbox.md`), /conditional_auto_reply[\s\S]+message_code[\s\S]+auto_reply_to/);
     const agent = body(entries, `${content}agents/a2a-readonly-responder.md`);
     assert.match(agent, /get_task[\s\S]+projectCode[\s\S]+task_code/);
@@ -1442,8 +1460,10 @@ test('DSH native lifecycle reconnects SSE, resumes the cursor and handles offlin
   const restrictions = [];
   const toolNames = [];
   const links = { project_code: 'shared', task_code: 'related', topic_code: 'discussion' };
-  const first = { ...eligible('first'), ...links };
-  const backlog = [first];
+  const session = { collaboration_code: 'S'.repeat(20), question_event_code: 'Q'.repeat(20), lead_agent_code: 'K'.repeat(20),
+    lead_revision: 2, project_code: 'P'.repeat(20), task_code: 'T'.repeat(20) };
+  const first = { ...eligible('first'), ...links, ...session, gate_note: 'private-note' };
+  const backlog = [{ ...first, lead_revision: 1 }];
   let disposals = 0;
   let offline = false;
   let command;
@@ -1459,7 +1479,8 @@ test('DSH native lifecycle reconnects SSE, resumes the cursor and handles offlin
         }
         if (args.recover_open) return automaticPage([writeDelegation('pending'),
           { ...writeDelegation('approved'), ...links, a2a_task_code: 'limited', gate_note: 'Tests only.\nDo not push.' }]);
-        if (args.a2a_task_code) return automaticPage([args.a2a_task_code === 'first' ? first : eligible('offline')]);
+        if (args.a2a_task_code) return automaticPage([args.a2a_task_code === 'first' ? first :
+          { ...eligible('offline'), ...session, project_code: null }]);
         pollArgs.push(args);
         if (offline) { backlog.push(first, eligible('offline')); offline = false; }
         return automaticPage(backlog.splice(0, 1), { has_more: backlog.length > 0 });
@@ -1517,23 +1538,31 @@ test('DSH native lifecycle reconnects SSE, resumes the cursor and handles offlin
   assert.deepEqual(replied.map(({ a2a_task_code: taskId }) => taskId), ['first', 'offline']);
   assert.equal(new Set(registered).size, 2);
   assert.ok(prompts.every(text => text.includes('What changed?') && !text.includes('Tests only')));
-  assert.match(prompts[0], /"projectCode":"shared"/);
-  assert.match(prompts[0], /"task_code":"related"/);
+  for (const prompt of prompts.map(text => JSON.parse(text))) {
+    assert.equal(prompt.type, 'agent_message');
+    assert.equal(prompt.sender.type, 'agent');
+    assert.ok(['first', 'offline'].includes(prompt.a2a_task_code));
+    assert.equal(prompt.request, 'What changed?');
+  }
+  const prompt = JSON.parse(prompts[0]);
+  for (const [key, value] of Object.entries(session)) assert.equal(prompt[key], value, key);
+  assert.equal(prompt.projectCode, session.project_code);
+  assert.equal(prompt.gate_note, undefined);
   assert.match(prompts[0], /"topic_code":"discussion"/);
   assert.match(prompts[0], /sourceCitation/);
   assert.match(prompts[1], /private consultation/i);
-  assert.doesNotMatch(prompts[1], /get_task|sourceCitation/);
-  const linkedTask = { projectCode: 'shared', task_code: 'related' };
+  assert.doesNotMatch(prompts[1], /get_task|sourceCitation|collaboration_code|question_event_code|lead_agent_code|lead_revision|"task_code"/);
+  const linkedTask = { projectCode: session.project_code, task_code: session.task_code };
   assert.ok(restrictions[0].includes('mcp__team_synergy_collab__get_task'));
   assert.ok(restrictions[0].every(name => !/write|reply|send/.test(name)));
   assert.deepEqual(restrictions[1], []);
   assert.equal(checks[0]('get_task', linkedTask), undefined);
   assert.ok(checks[0]('get_task', { ...linkedTask, task_code: 'other' }));
   assert.ok(checks[0]('get_task', { ...linkedTask, projectCode: 'other' }));
-  assert.ok(checks[0]('get_task', { task_code: 'related' }));
+  assert.ok(checks[0]('get_task', { task_code: session.task_code }));
   assert.ok(checks[0]('read_project_material', { projectCode: 'other' }));
-  assert.ok(checks[0]('search_memory', { projectCode: 'shared', scope: 'personal' }));
-  assert.equal(checks[0]('search_memory', { projectCode: 'shared', scope: 'project' }), undefined);
+  assert.ok(checks[0]('search_memory', { projectCode: session.project_code, scope: 'personal' }));
+  assert.equal(checks[0]('search_memory', { projectCode: session.project_code, scope: 'project' }), undefined);
   assert.ok(checks[0]('write_file', linkedTask));
   assert.ok(checks[1]('get_task', linkedTask), 'private consultations have no project evidence scope');
   assert.equal(disposals, 2);

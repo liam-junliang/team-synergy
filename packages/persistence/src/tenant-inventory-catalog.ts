@@ -6,6 +6,7 @@ export const TENANT_INVENTORY_CATALOG = [
   { category: 'connector_authorization', route: 'agent_manager_must_own_device_and_remain_in_project', tables: 'agent_executors' },
   { category: 'connector_ephemeral', route: 'device_and_agent_owner_must_match_never_backfill_credentials', tables: 'agent_derived_sessions' },
   { category: 'agent_collaboration', route: 'private_thread_owner_or_public_thread_project', tables: 'a2a_threads a2a_tasks a2a_messages' },
+  { category: 'agent_collaboration', route: 'collaboration_project_must_match_tasks_and_deliveries', tables: 'agent_collaborations agent_collaboration_members agent_collaboration_tasks agent_collaboration_events' },
   { category: 'project_descendants', route: 'all_structural_parents_must_agree_before_backfill', tables: 'memory_capture_jobs memory_capture_receipts memory_fragments memory_projection_jobs memory_revocations project_memory_bindings project_memory_digests project_material_index_versions project_material_index_events project_material_wiki_extractions project_wiki_links code_hosted_analysis_jobs' },
   { category: 'global_identity_control', route: 'separate_identity_control_plane', tables: 'system_settings users devices device_sessions device_authorization_requests auth_rate_limits auth_security_events remote_mcp_oauth_clients' },
   { category: 'team_governance', route: 'team_or_project_scope_requires_confirmed_team_mapping', tables: 'teams team_members members ownership_transfers project_orders' },

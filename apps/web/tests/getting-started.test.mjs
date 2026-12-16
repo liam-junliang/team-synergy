@@ -515,6 +515,10 @@ test('a named local collaboration host keeps the selected identity and only uses
   const openCode = open({ agent: { ...live, harness_kind: 'opencode' } });
   assert.match(openCode, /tsp agent connect --harness opencode --project P-01/);
   assert.doesNotMatch(openCode, /name="wake"/);
+  const antigravity = open({ agent: { ...live, harness_kind: 'antigravity', executors: [] } });
+  assert.match(antigravity, /tsp agent connect --harness antigravity --project P-01/);
+  assert.match(antigravity, /tsp agent doctor --harness antigravity/);
+  assert.doesNotMatch(antigravity, /name="wake"|--background|--capture/);
   assert.match(html, /tsp auth whoami/);
   assert.match(html, /tsp mcp --agent "@user\/billing" --project P-01 --lock-project/);
   assert.match(html, /--read-only/);
@@ -625,6 +629,13 @@ test('background setup is project scoped, opt-in and independent of host wake an
   assert.match(switched, /--harness claudecode .*--background<\/code>/);
   assert.match(switched, /请先登录 Claude Code CLI/);
   assert.doesNotMatch(switched, /--private-chat|--switch|--role|--wake/);
+  const mcpOnly = setup(paired, 'background', 'executor_role=backup', 'private_chat', 'local_harness=antigravity');
+  assert.match(mcpOnly, /--harness antigravity/);
+  assert.match(mcpOnly, /<button(?=[^>]*name="background")(?=[^>]* disabled="")[^>]*>/);
+  assert.match(mcpOnly, /Antigravity 通过 agy 接入本地 MCP/);
+  assert.doesNotMatch(mcpOnly, /--background|--private-chat|--switch|--role|--wake|tsp service autostart/);
+  assert.doesNotMatch(setup({ ...agent, harness_kind: 'antigravity' }, 'background'), /--background/);
+  assert.match(setup({ ...agent, harness_kind: 'antigravity' }, 'private_chat'), /--harness antigravity .*--private-chat<\/code>/);
   const local = setup(agent, 'background', 'executor_role=preferred', 'private_chat', 'local_mcp');
   assert.match(local, /name="wake"/);
   assert.doesNotMatch(local, /--background|--role|--private-chat|--wake|tsp service autostart/);
@@ -635,6 +646,7 @@ test('background setup is project scoped, opt-in and independent of host wake an
   assert.match(english, /loopback/);
   assert.match(english, /sign-in is off by default/);
   assert.doesNotMatch(english, /[\u4e00-\u9fff]/);
+  assert.match(setup({ ...agent, harness_kind: 'antigravity' }), /Antigravity uses agy for local MCP/);
 });
 
 test('a private agent can verify its identity without a project or a side effect', async () => {

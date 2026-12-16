@@ -115,7 +115,7 @@ const backgroundRequirements = {
   opencode: '目前仅支持在 opencode.json 中显式配置的免密本机回环 OpenAI 兼容模型。',
 };
 
-function QuickAgentConnection({ agent, projectCode, handle, addresses, background, onBackgroundChange }: {
+function QuickAgentConnection({ agent, projectCode, handle, addresses, background: requestedBackground, onBackgroundChange }: {
   agent: NonNullable<ConnectionTarget['agent']>; projectCode: string; handle: string; addresses: string;
   background: boolean; onBackgroundChange: (enabled: boolean) => void;
 }) {
@@ -123,6 +123,8 @@ function QuickAgentConnection({ agent, projectCode, handle, addresses, backgroun
   const [wake, setWake] = useState(false);
   const [privateChat, setPrivateChat] = useState(false);
   const [role, setRole] = useState<AgentExecutorRole | 'default'>('default');
+  const mcpOnly = harness === 'antigravity';
+  const background = requestedBackground && !mcpOnly;
   const canWake = !background && (harness === 'codex' || harness === 'dsh');
   const primary = background && agent.executors?.find(item => item?.project_code === projectCode && (item.role === 'fixed' || item.role === 'preferred'));
   const hostFlags = '--harness ' + harness + (background ? ` --background --project ${projectCode} --agent-code ${agent.agent_code}` : '');
@@ -139,8 +141,8 @@ function QuickAgentConnection({ agent, projectCode, handle, addresses, backgroun
       <button type="button" name="local_mcp" aria-pressed={!background} onClick={() => {
         if (background) { resetOptions(); onBackgroundChange(false); }
       }}>{t('本地 MCP')}</button>
-      <button type="button" name="background" aria-pressed={background} onClick={() => {
-        if (!background) { resetOptions(); onBackgroundChange(true); }
+      <button type="button" name="background" disabled={mcpOnly} className="disabled:cursor-not-allowed disabled:opacity-50" aria-pressed={background} onClick={() => {
+        if (!mcpOnly && !background) { resetOptions(); onBackgroundChange(true); }
       }}>{t('后台协作')}</button>
     </div> : <p className="ui-help">{t('当前平台暂未提供后台协作。可继续使用本地 MCP。')}</p>}
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -148,13 +150,16 @@ function QuickAgentConnection({ agent, projectCode, handle, addresses, backgroun
       <label className="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-2 text-sm font-medium text-slate-700 sm:w-auto sm:grid-cols-[auto_9rem]">
         {t('Agent 客户端')}
         <select name="local_harness" className="form-control min-w-0" value={harness} onChange={event => {
-          setHarness(event.target.value as typeof harness);
+          const next = event.target.value as typeof harness;
+          if (next === 'antigravity' && background) onBackgroundChange(false);
+          setHarness(next);
           resetOptions();
         }}>
           {localHarnesses.map(item => <option key={item.value} value={item.value}>{!background && item.value === 'dsh' ? 'DSH Web' : item.label}</option>)}
         </select>
       </label>
     </div>
+    {mcpOnly && <p role="status" className="ui-help">{t('Antigravity 通过 agy 接入本地 MCP，暂不支持后台自动唤醒。')}</p>}
     <p className="text-sm leading-6 text-slate-700 [overflow-wrap:anywhere]">{background
       ? <>{t(backgroundRequirements[harness])} {t('在任意目录运行即可启动后台服务，无需 MCP。')}</>
       : t('在项目目录运行。CLI 和本地 MCP 共用设备登录，首次使用会引导你授权。')}</p>
@@ -196,7 +201,8 @@ function QuickAgentConnection({ agent, projectCode, handle, addresses, backgroun
     <CopyCommand command={command} copyLabel={t('复制接入命令')} />
     <p className="ui-help">{t(background
       ? '只自动应答收件规则允许的只读咨询。每个绑定每天默认最多尝试调用模型 50 次，可能产生费用。'
-      : '接入后请启动或重启客户端。在线仅表示最近收到心跳。启用唤醒后，只会自动回复收件规则允许的只读咨询。')}</p>
+      : canWake ? '接入后请启动或重启客户端。在线仅表示最近收到心跳。启用唤醒后，只会自动回复收件规则允许的只读咨询。'
+        : '接入后请启动或重启客户端。在线仅表示最近收到心跳。')}</p>
     <details className="space-y-2">
       <summary className="cursor-pointer text-sm font-semibold text-cyan-800">{t(background ? '检查或断开后台执行器' : '检查或断开本机连接')}</summary>
       <p className="ui-help">{t(background ? '用此命令检查本项目的分身绑定。接入时可加 --daily-limit 指定每天的模型调用上限（1 至 1000）。'
@@ -211,6 +217,7 @@ function QuickAgentConnection({ agent, projectCode, handle, addresses, backgroun
 function BackgroundServiceGuide() {
   return <section className="ui-surface space-y-3 p-4 sm:p-5">
     <h2 className="ui-section-title">{t('检查后台服务')}</h2>
+    <p className="ui-help">{t('tspd 随本机 tsp 一起安装。请在执行设备上更新 tsp，再接入后台协作。')}</p>
     <p className="text-sm leading-6 text-slate-700">{t('在执行设备上核对服务、客户端和模型。设备在线只代表收到心跳，能否自动应答取决于执行器的实际能力。')}</p>
     <CopyCommand command="tsp service status" />
     <CopyCommand command="tsp service doctor" />
@@ -346,6 +353,7 @@ const localHarnesses = [
   { value: 'dsh', label: 'DSH' },
   { value: 'opencode', label: 'OpenCode' },
   { value: 'claudecode', label: 'Claude Code' },
+  { value: 'antigravity', label: 'Antigravity' },
 ] as const;
 
 type CapturePreflight = { serviceEnabled: boolean; allowed: boolean; reason: 'memory_capture_disabled' | 'memory_forbidden' | null };
@@ -353,7 +361,7 @@ type CapturePreflight = { serviceEnabled: boolean; allowed: boolean; reason: 'me
 function LocalAgentSetup({ accountCode, projectCode, teamCode, agentReturnPath, expanded }: AgentWorkspaceContext & { accountCode: string; expanded?: boolean }) {
   const [harness, setHarness] = useState<(typeof localHarnesses)[number]['value']>('codex');
   const [capture, setCapture] = useState(false);
-  const captureAvailable = harness !== 'claudecode';
+  const captureAvailable = harness !== 'claudecode' && harness !== 'antigravity';
   const checkRequested = Boolean(projectCode && capture && captureAvailable);
   const preflight = useQuery({
     queryKey: ['memory-capture-preflight', accountCode, projectCode],
@@ -382,7 +390,8 @@ function LocalAgentSetup({ accountCode, projectCode, teamCode, agentReturnPath, 
     {captureAvailable ? <label className="mt-3 flex items-start gap-2 text-sm text-slate-700">
       <input type="checkbox" className="mt-1 accent-cyan-700" checked={capture} disabled={!projectCode} onChange={event => setCapture(event.target.checked)} />
       <span>{t('检查当前工作区的采集接入条件')}</span>
-    </label> : <p className="mt-3 text-sm text-slate-600">{t('Claude Code 可使用 HTTP Connector；会话采集暂未开放。')}</p>}
+    </label> : <p className="mt-3 text-sm text-slate-600">{t(harness === 'antigravity'
+      ? 'Antigravity 暂不支持会话采集。' : 'Claude Code 可使用 HTTP Connector；会话采集暂未开放。')}</p>}
     {checkRequested && <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
       <p role="status">{checkMessage}</p>
       {!checking && !ready && <button type="button" className="ui-context-action" onClick={() => void preflight.refetch()}>{t('重新检查采集条件')}</button>}

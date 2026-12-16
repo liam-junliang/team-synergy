@@ -9,9 +9,10 @@ import { AgentToolInputError, type AgentToolOptions } from './agent-capabilities
 import { experienceWriteFlags, experienceWriteScopes } from './agent-experience-options.js';
 import { createAgentConnection } from './agent-connection.js';
 import { registerPersonaCommands } from './agent-persona-tools.js';
+import { optionalAgent, selectedAgent } from './agent-persona.js';
 import { deviceLoginExample, deviceLoginStep } from './browser-auth.js';
-import { createAgentToolSession, localAgentCatalog, selectedWorkspaceSession, serveMemoryMcp } from './memory-mcp.js';
-import { hostAgent, instanceOptions } from './agent-instance.js';
+import { createAgentToolSession, localAgentCatalog, selectedWorkspaceSession, selectedWorkspaceTools, serveMemoryMcp } from './memory-mcp.js';
+import { hostAgent } from './agent-instance.js';
 
 type Print = (result: { ok: true; data: unknown }) => void;
 const projectHelp = '请执行 tsp project list 核对 project_code，再用 --project CODE 指定项目，或在 --input 中提供 projectCode。';
@@ -26,9 +27,27 @@ const firstReadHelp = [
   '  项目资料、记忆和代码可用本机 tsp mcp（stdio）。查询交付简报用 CLI 或 HTTP Connector。',
 ].join('\n');
 
-function cliTools(options: AgentToolOptions = {}) {
+type CliToolOptions = AgentToolOptions & { harness?: string; hostHome?: string };
+
+function hostFlags(command: Command) {
+  return command.option('--harness <name>', '沿用该客户端的专属分身、固定项目和已启用的工具')
+    .option('--host-home <directory>', '指定宿主配置目录的绝对路径');
+}
+function cliTools(options: CliToolOptions = {}) {
+  if (options.hostHome && !options.harness) throw new DomainError('agent_options_conflict', '--host-home 需要指定 --harness。');
+  if (options.harness) {
+    if (options.personalManagement || experienceWriteScopes(options).length)
+      throw new DomainError('agent_options_conflict', '不能覆盖该客户端的固定权限。');
+    const selected = hostAgent({ harness: options.harness, hostHome: options.hostHome });
+    const { baseOptions, catalog } = selectedWorkspaceTools(selected, options);
+    return [...localAgentCatalog(baseOptions), ...catalog];
+  }
+  const selected = optionalAgent();
+  const sessions = selected?.choice.project_code
+    ? selectedWorkspaceTools(selected, options).catalog.filter(tool => tool.name === 'agent_collaboration') : [];
   return [
     ...localAgentCatalog(options),
+    ...sessions,
     ...agentWorkspaceActions.map(action => ({
       name: action.name, module: action.module, description: action.description,
       get inputSchema() { return z.toJSONSchema(agentWorkspaceInputSchema(action), { io: 'input' }); },
@@ -36,7 +55,7 @@ function cliTools(options: AgentToolOptions = {}) {
     })),
   ];
 }
-function searchCliTools(args: unknown, options: AgentToolOptions) {
+function searchCliTools(args: unknown, options: CliToolOptions) {
   const input = SearchLocalAgentToolsInput.safeParse(args);
   if (!input.success) throw new DomainError('agent_invalid_input', input.error.issues.map(issue =>
     `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
@@ -92,9 +111,10 @@ export function registerAgentToolCommands(program: Command, print: Print) {
       print({ ok: true, data: await controlService(action) });
     });
   }
+  const clients = 'codex / dsh / opencode / claudecode / antigravity';
   for (const command of ['doctor', 'disconnect']) {
     agent.command(command).description(command === 'doctor' ? '核对分身、宿主配置、心跳和应答状态' : '断开指定客户端，保留设备登录和其他连接')
-      .requiredOption('--harness <name>', 'codex / dsh / opencode / claudecode')
+      .requiredOption('--harness <name>', clients)
       .option('--host-home <directory>', '指定宿主配置目录的绝对路径')
       .option('--background', '仅管理后台协作，保留原生 MCP 配置')
       .option('--agent-code <code>', '选择后台分身')
@@ -104,14 +124,14 @@ export function registerAgentToolCommands(program: Command, print: Print) {
         print({ ok: true, data: await manageInstance(opts, command === 'disconnect') });
       });
   }
-  experienceWriteFlags(agent.command('connect')).requiredOption('--harness <name>', 'codex / dsh / opencode / claudecode')
+  experienceWriteFlags(agent.command('connect')).requiredOption('--harness <name>', clients)
     .option('--agent <handle>', '绑定当前设备下该客户端的专属分身，例如 @mia')
     .option('--agent-code <code>', '核对网页所选分身，避免接入其他账号的同名分身')
     .option('--api <url>', '平台 API 地址，未登录时打开浏览器授权')
     .option('--web <url>', '浏览器授权页面的站点地址')
     .option('--no-browser', '首次接入时仅打印设备授权地址，不自动打开浏览器')
     .option('--wake', '开启 Codex 或 DSH Web 只读咨询自动应答')
-    .option('--background', '由 tspd 后台应答，默认固定执行器，不安装原生 MCP 或插件')
+    .option('--background', '由 tspd 后台应答，默认固定执行器，不安装原生 MCP 或插件。Antigravity 暂仅支持 MCP')
     .option('--role <role>', '后台执行器角色 fixed / preferred / backup')
     .option('--daily-limit <count>', '后台每天每个绑定的模型尝试次数，默认 50', Number)
     .option('--private-chat', '允许该客户端协作工具处理本人分身私聊')
@@ -119,7 +139,7 @@ export function registerAgentToolCommands(program: Command, print: Print) {
     .requiredOption('--project <code>', '固定项目编号').option('--capture', '显式注册已验证的原生会话采集')
     .option('--read-only', '仅开放查询工具，与 --capture 互斥')
     .option('--require-memory-turn', '为该连接安装严格记忆轮次协议')
-    .option('--host-home <directory>', '宿主配置目录绝对路径，Claude Code 仅限后台协作')
+    .option('--host-home <directory>', '宿主配置目录绝对路径，Antigravity 默认为 ~/.gemini/config，Claude Code 仅限后台协作')
     .option('--runtime <file>', '宿主可执行文件绝对路径')
     .action(async opts => {
       const { connectAgent } = await import('./agent-connect.js');
@@ -128,10 +148,10 @@ export function registerAgentToolCommands(program: Command, print: Print) {
 
   const tools = program.command('tools').description('与 HTTP Connector 共用的平台动作目录及本机工具入口')
     .addHelpText('after', '\n' + firstReadHelp + '\n\n查找只读工具或核对参数\n  tsp tools search 待办 --access read\n  tsp tools search get_project_delivery_brief --schema');
-  experienceWriteFlags(tools.command('list')).description('列出本机 CLI 可识别的工具及完整参数定义')
+  hostFlags(experienceWriteFlags(tools.command('list'))).description('列出本机 CLI 可识别的工具及完整参数定义')
     .option('--allow-personal-management', '额外列出本人记忆编辑/撤回工具').action(opts =>
     print({ ok: true, data: cliTools({ ...opts, personalManagement: !!opts.allowPersonalManagement }).map(({ module: _module, ...tool }) => tool) }));
-  experienceWriteFlags(tools.command('search [query]')).description('检索当前 CLI 工具目录，实际调用时验证账号及项目权限')
+  hostFlags(experienceWriteFlags(tools.command('search [query]'))).description('检索当前 CLI 工具目录，实际调用时验证账号及项目权限')
     .option('--module <name>', '模块名称').option('--limit <count>', '每页最多 20 个结果', Number)
     .option('--offset <count>', '从上页 nextOffset 继续', Number)
     .option('--access <mode>', 'read 只读工具，write 可能改变状态的工具')
@@ -142,21 +162,23 @@ export function registerAgentToolCommands(program: Command, print: Print) {
       print({ ok: true, data: searchCliTools({ query, module, access, limit, offset, includeSchema },
         { ...opts, personalManagement: !!opts.allowPersonalManagement }) });
     });
-  experienceWriteFlags(tools.command('call <name>')).description('调用单个工具，项目操作按当前账号权限执行')
-    .addHelpText('after', '\n' + firstReadHelp)
+  hostFlags(experienceWriteFlags(tools.command('call <name>'))).description('调用单个工具，项目操作按当前账号权限执行')
+    .addHelpText('after', '\n' + firstReadHelp + '\n\n查看当前分身参与的项目协作会话，可省略 --harness 沿用已选工作区分身\n' +
+      '  tsp tools call agent_collaboration --harness codex --input \'{"command":{"action":"list"}}\'')
     .option('--input <json>', '参数对象，用 tsp tools search 工具名 --schema 核对字段', '{}')
     .option('--project <code>', '本次调用的项目编号，不要求本机工作区绑定')
     .option('--allow-personal-management', '显式开放本次本人记忆管理调用')
-    .option('--harness <name>', '调用该客户端已启用的工具，沿用专属分身和项目范围')
-    .option('--host-home <directory>', '指定宿主配置目录的绝对路径')
     .action(async (name, opts) => {
       const input = inputJson(opts.input);
       if (opts.hostHome && !opts.harness) throw new DomainError('agent_options_conflict', '--host-home 需要指定 --harness。');
-      if (!opts.harness) return call(name, input, print, { ...opts, personalManagement: !!opts.allowPersonalManagement }, opts.project);
-      const selected = hostAgent(opts);
+      if (!opts.harness && name !== 'agent_collaboration')
+        return call(name, input, print, { ...opts, personalManagement: !!opts.allowPersonalManagement }, opts.project);
+      const selected = opts.harness ? hostAgent(opts) : selectedAgent();
+      if (!selected.choice.project_code)
+        throw new DomainError('agent_project_unbound', '请用 tsp agent use HANDLE --project CODE 选择共享项目中的分身。');
       if (opts.project && opts.project !== selected.choice.project_code || opts.allowPersonalManagement || experienceWriteScopes(opts).length)
         throw new DomainError('agent_options_conflict', '本次调用不能覆盖该客户端的固定项目和权限。');
-      const session = selectedWorkspaceSession(selected, instanceOptions(selected));
+      const session = selectedWorkspaceSession(selected, {});
       try { print({ ok: true, data: await session.call(name, input) }); }
       catch (error) {
         if (error instanceof AgentToolInputError) throw new DomainError('agent_invalid_input', error.message);

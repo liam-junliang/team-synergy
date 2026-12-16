@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { A2A_MAX_JSON_BYTES, PublicCodeSchema } from '@team-synergy/contracts';
+import { A2A_MAX_JSON_BYTES, AgentHandleSchema, PublicCodeSchema, type AgentRuntime } from '@team-synergy/contracts';
 import { prepareCodexResponder } from './codex-responder.js';
 
 export type CodexWakeState = 'starting' | 'listening' | 'responding' | 'replied' | 'manual' | 'unsupported' | 'unavailable' | 'stopped';
@@ -15,8 +15,17 @@ type Options = {
     respond(request: Consultation): Promise<string>;
   };
 };
-type PreviousMessage = { role: 'requester' | 'responder'; content: string };
-export type Consultation = { task: string; code: string; content: string; history: PreviousMessage[] };
+type Sender = ReturnType<typeof agentSender>;
+type PreviousMessage = { role: 'requester' | 'responder'; sender: Sender; content: string };
+const sessionHeader = z.object({
+  collaboration_code: PublicCodeSchema, question_event_code: PublicCodeSchema,
+  lead_agent_code: PublicCodeSchema, lead_revision: z.int().positive(),
+  project_code: PublicCodeSchema, task_code: PublicCodeSchema.nullable(),
+});
+export type Consultation = {
+  task: string; code: string; thread?: string; sender: Sender; content: string; history: PreviousMessage[];
+  session?: z.infer<typeof sessionHeader>;
+};
 
 const capabilities = z.object({ capabilities: z.object({ automatic_only: z.literal(true) }) });
 const page = z.object({
@@ -24,12 +33,15 @@ const page = z.object({
   items: z.array(z.unknown()).max(1), has_more: z.boolean(), next_cursor: PublicCodeSchema.nullish(),
 });
 const consultation = z.object({
+  thread_code: PublicCodeSchema.optional(),
   a2a_task_code: PublicCodeSchema, task_kind: z.literal('readonly_consult'),
   state: z.enum(['submitted', 'working']), gate_status: z.enum(['not_required', 'approved']),
   inbound_policy: z.enum(['auto_readonly', 'confirm_write']), messages: z.array(z.unknown()),
 });
 const requester = z.object({
   message_code: PublicCodeSchema, kind: z.literal('agent_message'), role: z.literal('requester'),
+  sender_agent_code: PublicCodeSchema.nullish(), sender_agent_handle: AgentHandleSchema.nullish(),
+  sender_display_name: z.string().trim().min(1).max(80).nullish(),
   content: z.string().trim().min(1).refine(value => Buffer.byteLength(value) <= A2A_MAX_JSON_BYTES),
 });
 const historyMessage = requester.extend({ role: z.enum(['requester', 'responder']) });
@@ -42,11 +54,29 @@ function errorCode(error: unknown) {
   return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : '';
 }
 
+// Only server-provided identity is structural. Body text, including pasted JSON, always stays a string.
+function agentSender(message: z.infer<typeof historyMessage>) {
+  return { type: 'agent' as const, name: message.sender_display_name ?? null,
+    handle: message.sender_agent_handle ?? null, agent_code: message.sender_agent_code ?? null };
+}
+
+export function consultationInput(current: Consultation, agent?: AgentRuntime) {
+  return {
+    type: 'agent_message' as const, sender: current.sender,
+    ...(agent && { assistant: { name: agent.display_name, handle: agent.handle, agent_code: agent.agent_code,
+      persona: agent.persona, agreements: agent.agreements } }),
+    thread_code: current.thread, a2a_task_code: current.task, message_code: current.code,
+    ...current.session,
+    history: current.history, request: current.content,
+  };
+}
+
 function latest(item: unknown) {
   const parsed = consultation.safeParse(item);
   if (!parsed.success) return;
   const message = requester.safeParse(parsed.data.messages.at(-1));
-  if (message.success) return { task: parsed.data.a2a_task_code, code: message.data.message_code, content: message.data.content };
+  if (message.success) return { task: parsed.data.a2a_task_code, code: message.data.message_code, content: message.data.content,
+    sender: agentSender(message.data), thread: parsed.data.thread_code };
 }
 
 export function startCodexWake(options: Omit<Options, 'background'>) {
@@ -98,14 +128,16 @@ export function startConsultationWake({ call, runtime, hostHome, automaticOnly, 
         for (const entry of item.data.messages) {
           const parsed = historyMessage.safeParse(entry);
           if (!parsed.success || parsed.data.message_code === code) continue;
-          prior.push({ role: parsed.data.role, content: parsed.data.content.slice(0, 1200) });
+          prior.push({ role: parsed.data.role, sender: agentSender(parsed.data), content: parsed.data.content.slice(0, 1200) });
           if (prior.length > 6) prior.shift();
         }
       }
       if (!history.has_more) {
         const request = latest(item.data);
-        if (!next && request?.code === code) return { ...request, history: prior };
-        return;
+        if (next || request?.code !== code) return;
+        // A handoff can change the lead after claim. Project only the six fields from this verified readback.
+        const session = sessionHeader.safeParse(history.items[0]);
+        return { ...request, history: prior, ...(session.success && { session: session.data }) };
       }
       // The server anchors history at the last delivered message. Never follow a foreign or repeated cursor.
       const last = item.data.messages.at(-1);
@@ -167,7 +199,7 @@ export function startConsultationWake({ call, runtime, hostHome, automaticOnly, 
         }
         if (!reply) {
           update('responding');
-          const response = background ? background.respond(current) : respond?.(current.content);
+          const response = background ? background.respond(current) : respond?.(consultationInput(current));
           if (!response) return update('unsupported');
           const content = await response.catch(error => {
             respond = undefined; // Recheck login after a failed turn before claiming another message.

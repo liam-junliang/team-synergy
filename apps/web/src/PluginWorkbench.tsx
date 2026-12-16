@@ -64,7 +64,7 @@ function CollabPluginCard({ accountCode, host, administration }: { accountCode: 
       : bundle.isError ? <div className="mt-3"><SkillError error={bundle.error} />
         <button type="button" className="ui-button ui-button-secondary mt-2" onClick={() => void bundle.refetch()}>{t('重试')}</button>
       </div>
-        : <div className={'mt-5 grid items-start gap-3 ' + (host && !administration ? '' : 'md:grid-cols-3')}>
+        : <div className={'mt-5 grid items-start gap-3 ' + (host && !administration ? '' : 'md:grid-cols-2 xl:grid-cols-4')}>
           {bundle.data.manifest.artifacts.filter(artifact => !host || artifact.host === host).map(artifact => {
             const size = t('{size} 字节', { size: artifact.size_bytes });
             return <div key={artifact.host} className={administration ? 'min-w-0' : 'resource-install'}>
@@ -364,7 +364,8 @@ export function PluginWorkbench({
   const busy = act.isPending || importBundled.isPending || submitSource.isPending;
   const createAllowed = list.data?.pages[0]?.can_create && (scope !== 'platform' || administration);
   const showCollab = scope === 'platform' && !initialCode && !initialSkillCode &&
-    ('team-synergy-collab ' + t('Team Synergy 协作插件')).toLowerCase().includes(search.trim().toLowerCase());
+    ('team-synergy-collab ' + t('Team Synergy 协作插件') + ' ' + Object.values(pluginHostLabels).join(' '))
+      .toLowerCase().includes(search.trim().toLowerCase());
   const filtering = !!search.trim() || !!host;
   const noResults = !administration && list.isSuccess && !items.length && !list.hasNextPage && !selected;
   const filters = <>

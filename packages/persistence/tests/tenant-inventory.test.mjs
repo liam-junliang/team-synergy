@@ -14,7 +14,7 @@ test('customer inventory catalog reviews every schema table exactly once', () =>
   const names = TENANT_INVENTORY_CATALOG.flatMap(group => group.tables.split(' '));
   assert.equal(new Set(names).size, names.length);
   assert.deepEqual(names.sort(), Object.values(schema).map(table => getTableConfig(table).name).sort());
-  assert.equal(names.length, 120);
+  assert.equal(names.length, 124);
   assert.ok(TENANT_INVENTORY_CATALOG.some(group => group.category === 'connector_authorization' && group.tables === 'agent_executors'));
   const privateAgents = TENANT_INVENTORY_CATALOG.filter(group => group.category === 'personal_agents').flatMap(group => group.tables.split(' '));
   for (const table of ['agent_identity_history', 'agent_work_threads', 'agent_work_events', 'agent_work_checkpoints']) assert.ok(privateAgents.includes(table));
@@ -31,7 +31,8 @@ test('A2A inventory follows thread visibility and counts records without exposin
       VALUES (now(),$1,'a2a.note','a2a_thread',$2,0)`, [owner.id, thread.id]);
     const report = await planTenantMapping(db);
     assert.deepEqual(report.inventory.filter(row => row.category === 'agent_collaboration').map(row => [row.table, row.rows]),
-      [['a2a_messages', 1], ['a2a_tasks', 0], ['a2a_threads', 1]]);
+      [['a2a_messages', 1], ['a2a_tasks', 0], ['a2a_threads', 1], ['agent_collaboration_events', 0],
+        ['agent_collaboration_members', 0], ['agent_collaboration_tasks', 0], ['agent_collaborations', 0]]);
     assert.equal(report.audit.find(row => row.family === 'agent_collaboration_review').rows, 1);
     assert.equal(JSON.stringify(report).includes(secret), false);
     assert.equal((await checkDatabaseIntegrity(db)).total_orphans, 0);

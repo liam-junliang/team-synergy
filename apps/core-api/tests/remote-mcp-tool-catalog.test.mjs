@@ -301,9 +301,9 @@ test('tool search keeps Chinese compounds together and finds the corresponding b
 });
 
 test('registered agent discovery understands the workspace vocabulary without matching plugins or neighboring actions', async () => {
-  const catalog = registry({ agentCode: '00000000000000000005', allowWorkspaceWrite: true });
+  const catalog = registry({ agentCode: '00000000000000000005', credentialKind: 'grant', allowWorkspaceWrite: true });
   const search = async (query, filters = {}) => (await catalog[0].execute({ query, ...filters })).tools.map(tool => tool.name);
-  const collaboration = ['list_project_agents', 'send_agent_message', 'poll_agent_inbox', 'reply_agent_task'];
+  const collaboration = ['list_project_agents', 'send_agent_message', 'poll_agent_inbox', 'reply_agent_task', 'agent_collaboration'];
   assert.deepEqual(await search('分身'), collaboration);
   assert.deepEqual(await search('项目分身'), ['list_project_agents']);
   assert.deepEqual(await search('分身', { access: 'read' }), ['list_project_agents']);
@@ -330,6 +330,40 @@ test('registered agent discovery understands the workspace vocabulary without ma
   assert.deepEqual(await search('my tasks', { access: 'write' }), []);
   assert.deepEqual(await search('my tasks analytics'), []);
   assert.deepEqual(await search('my_tasks'), [], 'exact tool names must not fall back to intent matching');
+});
+
+test('project session commands and documentation are scoped to interactive registered Agent credentials', async () => {
+  const name = 'agent_collaboration', projectCode = 'P'.repeat(20), agentCode = 'A'.repeat(20);
+  const agent = { agentCode, credentialKind: 'grant', allowTaskWrite: false };
+  const catalog = registry(agent);
+  const tool = catalog.find(item => item.name === name);
+  assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: true });
+  for (const query of ['分身协作会话', 'session lead', '移交负责人', name]) {
+    const result = await catalog[0].execute({ query, module: 'tasks' });
+    assert.equal(result.tools[0]?.name, name, query);
+  }
+  const guide = tools => tools.find(item => item.name === 'read_connector_skill')?.execute({ module: 'tasks' });
+  assert.match((await guide(catalog)).markdown, /agent_collaboration[\s\S]*lead_revision/);
+  const command = { action: 'start', title: 'Integration', member_agent_codes: ['B'.repeat(20)], idempotency_key: 'start-1' };
+  assert.ok(tool.schema.safeParse({ projectCode, command }).success);
+  for (const read of [{ action: 'options' }, { action: 'list' }, { action: 'get', collaboration_code: agentCode }]) {
+    assert.ok(tool.schema.safeParse({ projectCode, command: { ...read, offset: 3 } }).success);
+    assert.ok(!tool.schema.safeParse({ projectCode, command: { ...read, offset: -1 } }).success);
+  }
+  assert.ok(registry({ ...agent, projectCode, credentialKind: 'derived' }).find(item => item.name === name).schema.safeParse({ command }).success);
+  for (const input of [
+    { command }, { projectCode, command: { ...command, offset: 1 } },
+    { projectCode, command, actor_agent_code: agentCode }, { projectCode, command, visibility: 'private' },
+    { projectCode, command: { ...command, initiator_agent_code: agentCode } },
+    { projectCode, command: { action: 'accept', collaboration_code: agentCode, assignment_code: agentCode,
+      lead_revision: 1, idempotency_key: 'accept-1' } },
+  ]) await assert.rejects(tool.execute(input), { code: 'validation_failed' });
+  for (const scope of [{}, { agentCode }, { ...agent, credentialKind: 'inbound' }, { ...agent, backgroundExecutor: true },
+    { ...agent, credentialKind: 'derived', managedScope: { read_only: true } }]) {
+    const tools = registry(scope);
+    assert.ok(!tools.some(tool => tool.name === name));
+    assert.ok(!(await guide(tools))?.markdown.includes(name));
+  }
 });
 
 test('ordinary account search does not advertise agent collaboration via aliases or count hidden tools', async () => {

@@ -16,6 +16,10 @@ const parents = {
   a2a_threads: 'owner_principal_id:users project_id:projects task_id:tasks topic_id:requirement_topics source_private_thread_id:a2a_threads excerpt_published_thread_id:a2a_threads',
   a2a_tasks: 'thread_id:a2a_threads requester_principal_id:users requester_agent_id:registered_agents target_principal_id:users target_agent_id:registered_agents gate_decided_by:users automatic_session_id:agent_derived_sessions',
   a2a_messages: 'thread_id:a2a_threads a2a_task_id:a2a_tasks sender_principal_id:users sender_agent_id:registered_agents',
+  agent_collaborations: 'project_id:projects creator_principal_id:users initiator_agent_id:registered_agents lead_agent_id:registered_agents pending_lead_agent_id:registered_agents',
+  agent_collaboration_members: 'collaboration_id:agent_collaborations agent_id:registered_agents',
+  agent_collaboration_tasks: 'collaboration_id:agent_collaborations task_id:tasks agent_id:registered_agents',
+  agent_collaboration_events: 'collaboration_id:agent_collaborations actor_principal_id:users actor_agent_id:registered_agents target_agent_id:registered_agents assignment_id:agent_collaboration_tasks parent_event_id:agent_collaboration_events a2a_task_id:a2a_tasks',
   agent_plugin_saves: 'principal_id:users plugin_id:agent_plugins plugin_version_id:agent_plugin_versions',
   agent_plugin_targets: 'plugin_version_id:agent_plugin_versions artifact_id:agent_plugin_artifacts',
   agent_plugin_versions: 'plugin_id:agent_plugins created_by:users reviewed_by:users source_platform_version_id:agent_plugin_versions',
@@ -139,7 +143,7 @@ const auditTypes = {
   requirement_topic_entry: 'requirement_topic_entries', requirement_document_review: 'requirement_document_reviews',
   requirement_baseline: 'requirement_baselines', architecture_document: 'architecture_documents', design_prototype: 'design_prototypes',
   remote_mcp_connection: 'remote_mcp_grants', agent_plugin: 'agent_plugins',
-  a2a_thread: 'a2a_threads',
+  a2a_thread: 'a2a_threads', agent_collaboration: 'agent_collaborations',
   test_case: 'test_cases', test_asset: 'test_assets', test_execution: 'test_executions', skill: 'skills', system_agent_job: 'system_agent_jobs', system_settings: 'system_settings', intake_batch: 'intake_batches',
 } as const;
 const polymorphic = Object.entries(auditTypes).map(([kind, target]) => reference('audit_events', 'entity_id', target, `AND s.entity_type = '${kind}'`, `.${kind}`));
@@ -172,6 +176,19 @@ const scopeRules = [
     AND m.thread_id=t.thread_id AND (m.a2a_task_id IS NULL OR m.a2a_task_id=t.id))`, 'a2a_tasks.inbox_cursor_id'),
   sameScope('a2a_messages', 'sender_agent_id', 'registered_agents', 'sender_principal_id', 'principal_id'),
   sameScope('a2a_messages', 'a2a_task_id', 'a2a_tasks', 'thread_id'),
+  sameScope('agent_collaborations', 'initiator_agent_id', 'registered_agents', 'creator_principal_id', 'principal_id'),
+  sameScope('agent_collaboration_events', 'actor_agent_id', 'registered_agents', 'actor_principal_id', 'principal_id'),
+  sameScope('agent_collaboration_events', 'assignment_id', 'agent_collaboration_tasks', 'collaboration_id'),
+  sameScope('agent_collaboration_events', 'parent_event_id', 'agent_collaboration_events', 'collaboration_id'),
+  rule('agent_collaborations.lead_membership', `SELECT count(*)::text AS count FROM agent_collaborations c
+    WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[c.initiator_agent_id,c.lead_agent_id,c.pending_lead_agent_id]) AS a(agent_id)
+      WHERE a.agent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agent_collaboration_members m
+        WHERE m.collaboration_id=c.id AND m.agent_id=a.agent_id))`,
+    'agent_collaborations.initiator_agent_id', 'agent_collaborations.lead_agent_id', 'agent_collaborations.pending_lead_agent_id'),
+  rule('agent_collaboration_events.affected_assignment_codes.scope', `SELECT count(*)::text AS count FROM agent_collaboration_events e
+    WHERE EXISTS (SELECT 1 FROM unnest(e.affected_assignment_codes) AS a(code) WHERE NOT EXISTS
+      (SELECT 1 FROM agent_collaboration_tasks t WHERE t.collaboration_id=e.collaboration_id AND t.code=a.code))`,
+    'agent_collaboration_events.affected_assignment_codes'),
   rule('a2a_tasks.thread_id.private_owner', `SELECT count(*)::text AS count FROM a2a_tasks t JOIN a2a_threads h ON h.id=t.thread_id
     WHERE h.visibility='private' AND (t.requester_principal_id<>h.owner_principal_id OR t.target_principal_id<>h.owner_principal_id)`, 'a2a_tasks.thread_id'),
   rule('a2a_messages.thread_id.private_owner', `SELECT count(*)::text AS count FROM a2a_messages m JOIN a2a_threads h ON h.id=m.thread_id
@@ -243,6 +260,7 @@ const projectScopes: Record<string,string> = {
   project_agent_bindings: 'SELECT id,project_id FROM project_agent_bindings',
   agent_executors: 'SELECT id,project_id FROM agent_executors',
   a2a_threads: 'SELECT id,project_id FROM a2a_threads',
+  agent_collaborations: 'SELECT id,project_id FROM agent_collaborations',
 };
 for (const table of ['project_repositories','project_workspaces','project_document_folders','project_documents','system_agent_jobs','code_hosted_analysis_jobs',
   'project_modules','project_phases','project_milestones','requirement_documents','requirement_ideas','requirement_topics','design_prototypes',
@@ -250,6 +268,7 @@ for (const table of ['project_repositories','project_workspaces','project_docume
   'test_executions','agent_plugins','intake_batches','intake_bindings','project_skill_installations','memory_capture_jobs','memory_capture_receipts','memory_read_turns','memory_revocations','memory_experiences','memory_experience_events','project_memory_bindings','project_memory_digests','remote_mcp_grants']) projectScopes[table] = `SELECT id,project_id FROM ${table}`;
 for (const [table,column,target] of [
   ['a2a_tasks','thread_id','a2a_threads'],['a2a_messages','thread_id','a2a_threads'],
+  ['agent_collaboration_tasks','collaboration_id','agent_collaborations'],['agent_collaboration_events','collaboration_id','agent_collaborations'],
   ['memory_fragments','receipt_id','memory_capture_receipts'],['memory_projection_jobs','fragment_id','memory_fragments'],
   ['memory_experience_revisions','experience_id','memory_experiences'],['memory_experience_evidence','revision_id','memory_experience_revisions'],
   ['project_document_revisions','document_id','project_documents'],['requirement_document_revisions','document_id','requirement_documents'],

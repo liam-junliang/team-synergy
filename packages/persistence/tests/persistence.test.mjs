@@ -7,7 +7,7 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import { eq, getTableColumns, is, sql, Table } from 'drizzle-orm';
 import { bigint, integer, pgTable, text } from 'drizzle-orm/pg-core';
-import { openDb, closeDb, traverseSubgraph, schema } from '../dist/index.js';
+import { openDb, closeDb, traverseSubgraph, schema, checkDatabaseIntegrity } from '../dist/index.js';
 import { assertDisposableTestDatabase, assertOwnedTestDatabase, requireTestContext } from '../../../scripts/test-database-guard.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -480,6 +480,120 @@ test('0087 and 0088 preserve old listeners, enforce a single primary and disting
       { code: '23514', constraint: 'ck_derived_executor_scope' });
     await assert.rejects(q("UPDATE agent_derived_sessions SET executor_id=$1,managed_scope='{}',harness_kind='dsh'", [primary.id]),
       { code: '23503', constraint: 'fk_derived_executor_identity' });
+  });
+});
+
+test('0089 and 0090 keep existing clients and portraits and require opt-in to local wake history', async () => {
+  const previous = await freshDbThrough(88);
+  let old;
+  try {
+    const { user } = await seedIdentityBase(previous);
+    [old] = (await previous.$client.query(`INSERT INTO registered_agents(principal_id,handle,handle_key,display_name,harness_kind,portrait)
+      VALUES ($1,'@host','host','Host','codex',3) RETURNING code, harness_kind, portrait`, [user.id])).rows;
+    await assert.rejects(previous.$client.query("UPDATE registered_agents SET harness_kind='antigravity'"),
+      { code: '23514', constraint: 'ck_registered_agents_harness' });
+    await assert.rejects(previous.$client.query('UPDATE registered_agents SET portrait=7'),
+      { code: '23514', constraint: 'ck_registered_agents_portrait' });
+  } finally { await closeDb(previous); }
+  await withDb(async db => {
+    const q = sql => db.$client.query(sql).then(result => result.rows[0]);
+    assert.deepEqual(await q('SELECT code, harness_kind, portrait, wake_session_mode FROM registered_agents'),
+      { ...old, wake_session_mode: 'ephemeral' });
+    await q("UPDATE registered_agents SET harness_kind='antigravity', portrait=7, wake_session_mode='client'");
+    await assert.rejects(q('UPDATE registered_agents SET portrait=8'), { code: '23514', constraint: 'ck_registered_agents_portrait' });
+    await assert.rejects(q("UPDATE registered_agents SET wake_session_mode='unknown'"),
+      { code: '23514', constraint: 'ck_registered_agents_wake_session' });
+    await assert.rejects(q('UPDATE registered_agents SET wake_session_mode=NULL'), { code: '23502' });
+  });
+});
+
+test('0091 keeps leadership, assignments, replies and retries scoped to a collaboration', async () => {
+  const previous = await freshDbThrough(90);
+  let seed;
+  try { seed = await seedTaskBase(previous); } finally { await closeDb(previous); }
+  await withDb(async db => {
+    const { user, project, task } = seed;
+    const { agentCollaborations: sessions, agentCollaborationMembers: members,
+      agentCollaborationTasks: assignments, agentCollaborationEvents: events } = schema;
+    const insert = (table, values) => db.insert(table).values(values).returning().then(([row]) => row);
+    const rejects = (promise, constraint) => assert.rejects(promise, err => err.cause?.constraint === constraint);
+    const other = await insert(schema.users, { account: 'other', display_name: 'Other', created_at: '2026-01-01T00:00:00.000Z' });
+    const agent = (owner, name) => insert(schema.registeredAgents, {
+      principal_id: owner.id, handle: name, handle_key: name.toLowerCase(), display_name: name,
+    });
+    const luke = await agent(user, 'Luke');
+    const mia = await agent(user, 'Mia');
+    const nova = await agent(other, 'Nova');
+    const create = (lead, extra = {}) => insert(sessions, { project_id: project.id, creator_principal_id: user.id,
+      initiator_agent_id: lead.id, lead_agent_id: lead.id, title: '会'.repeat(200), ...extra });
+    const a = await create(luke);
+    const b = await create(mia);
+    assertPublicCode(a.code);
+    assert.equal(a.status, 'active');
+    assert.equal(a.lead_revision, 1);
+    assert.ok(a.created_at instanceof Date);
+    await rejects(create(nova), 'fk_agent_collaborations_initiator_owner');
+    await rejects(create(luke, { title: '会'.repeat(201) }), 'ck_agent_collaborations_title');
+    await rejects(create(luke, { lead_revision: 0 }), 'ck_agent_collaborations_revision');
+    await rejects(create(luke, { pending_lead_agent_id: luke.id }), 'ck_agent_collaborations_pending');
+    await db.insert(members).values([a, b].flatMap(session => [luke, mia].map(member => ({
+      collaboration_id: session.id, agent_id: member.id,
+    }))));
+    await db.insert(members).values({ collaboration_id: a.id, agent_id: nova.id });
+    await db.update(sessions).set({ lead_agent_id: nova.id, lead_revision: 2 }).where(eq(sessions.id, a.id));
+    assert.deepEqual(await db.select({ initiator: sessions.initiator_agent_id, lead: sessions.lead_agent_id, revision: sessions.lead_revision })
+      .from(sessions).orderBy(sessions.id), [{ initiator: luke.id, lead: nova.id, revision: 2 }, { initiator: mia.id, lead: mia.id, revision: 1 }]);
+
+    const offer = (session, member, extra = {}) => insert(assignments, { collaboration_id: session.id,
+      agent_id: member.id, task_id: task.id, brief: '事'.repeat(2000), ...extra });
+    await rejects(offer(b, nova), 'fk_agent_collaboration_tasks_member');
+    await rejects(offer(a, mia, { brief: '事'.repeat(2001) }), 'ck_agent_collaboration_tasks_brief');
+    const first = await offer(a, mia);
+    assertPublicCode(first.code);
+    assert.equal(first.state, 'offered');
+    await rejects(offer(b, luke), 'uq_agent_collaboration_tasks_open');
+    await db.update(assignments).set({ state: 'declined' }).where(eq(assignments.id, first.id));
+    const second = await offer(a, luke, { state: 'accepted' });
+    assert.notEqual(second.code, first.code);
+    await rejects(offer(b, mia), 'uq_agent_collaboration_tasks_open');
+    await db.update(assignments).set({ state: 'reported', result: '成'.repeat(6000) }).where(eq(assignments.id, second.id));
+    const third = await offer(b, mia);
+    assert.equal((await db.select().from(assignments)).length, 3);
+
+    const thread = await insert(schema.a2aThreads, { a2a_context_id: 'question', visibility: 'public',
+      owner_principal_id: user.id, project_id: project.id, title: 'question' });
+    const delivery = await insert(schema.a2aTasks, { thread_id: thread.id, a2a_task_id: 'ask-once',
+      requester_principal_id: user.id, requester_agent_id: mia.id, target_principal_id: other.id,
+      target_agent_id: nova.id, task_kind: 'readonly_consult' });
+    const post = (session, key, extra = {}) => insert(events, { collaboration_id: session.id, actor_principal_id: user.id,
+      kind: 'note', content: '同步', idempotency_key: key, request_hash: 'hash', ...extra });
+    const question = await post(a, 'ask', { actor_agent_id: mia.id, kind: 'question', assignment_id: second.id,
+      target_agent_id: nova.id, a2a_task_id: delivery.id, content: '问'.repeat(6000) });
+    assertPublicCode(question.code);
+    assert.deepEqual(question.affected_assignment_codes, []);
+    await rejects(post(b, 'ask'), 'uq_agent_collaboration_events_command');
+    await rejects(post(a, 'again', { a2a_task_id: delivery.id }), 'uq_agent_collaboration_events_a2a');
+    await rejects(post(a, 'spoof', { actor_agent_id: nova.id }), 'fk_agent_collaboration_events_actor_owner');
+    await rejects(post(b, 'outside', { target_agent_id: nova.id }), 'fk_agent_collaboration_events_target');
+    await rejects(post(b, 'reply', { parent_event_id: question.id }), 'fk_agent_collaboration_events_parent');
+    await rejects(post(a, 'task', { assignment_id: third.id }), 'fk_agent_collaboration_events_assignment');
+    await rejects(post(a, 'length', { content: '问'.repeat(6001) }), 'ck_agent_collaboration_events_content');
+    await rejects(post(a, 'k'.repeat(201)), 'ck_agent_collaboration_events_command');
+    await rejects(post(a, 'many', { affected_assignment_codes: Array(51).fill(second.code) }), 'ck_agent_collaboration_events_affected');
+    const answer = await post(a, 'ask', { actor_principal_id: other.id, actor_agent_id: nova.id, kind: 'answer', parent_event_id: question.id });
+    assert.equal(answer.parent_event_id, question.id);
+    const decision = await post(a, 'k'.repeat(200), { kind: 'decision', affected_assignment_codes: [second.code] });
+    assert.equal(decision.actor_agent_id, null);
+    assert.deepEqual(decision.affected_assignment_codes, [second.code]);
+
+    // These indirect relationships are verified by the same read-only integrity check used for imports.
+    assert.equal((await checkDatabaseIntegrity(db)).total_orphans, 0);
+    const elsewhere = await seedLegacyProject(db, seed.team.id, 'Other project');
+    await db.update(sessions).set({ project_id: elsewhere.id, pending_lead_agent_id: nova.id }).where(eq(sessions.id, b.id));
+    await db.update(events).set({ affected_assignment_codes: [third.code] }).where(eq(events.id, decision.id));
+    const mismatches = (await checkDatabaseIntegrity(db)).relations.filter(row => row.count);
+    assert.deepEqual(mismatches.map(row => row.name).sort(), ['agent_collaboration_events.affected_assignment_codes.scope',
+      'agent_collaboration_tasks.task_id.project_scope', 'agent_collaborations.lead_membership']);
   });
 });
 

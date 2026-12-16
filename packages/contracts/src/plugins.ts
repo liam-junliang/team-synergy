@@ -1,4 +1,6 @@
-export const pluginHosts = ['codex', 'dsh', 'claudecode'] as const;
+/** Diagram Design ships its own, independently verified set of targets. */
+export const diagramDesignHosts = ['codex', 'dsh', 'claudecode'] as const;
+export const pluginHosts = [...diagramDesignHosts, 'antigravity'] as const;
 export const pluginScopes = ['platform', 'personal', 'project'] as const;
 export const pluginKinds = ['hosted', 'virtual'] as const;
 export const pluginActions = ['submit', 'publish', 'reject', 'withdraw'] as const;

@@ -23,7 +23,7 @@ function entryPath(raw: string, seen: Set<string>): string {
   return name;
 }
 
-function zipManifest(bytes: Buffer, host: 'codex' | 'claudecode'): unknown {
+function zipManifest(bytes: Buffer, host: Exclude<PluginHost, 'dsh'>): unknown {
   const signature = 0x06054b50;
   let end = bytes.length - 22;
   const start = Math.max(0, end - 0xffff);
@@ -36,7 +36,8 @@ function zipManifest(bytes: Buffer, host: 'codex' | 'claudecode'): unknown {
   if (!count || count > maxEntries || bytes.readUInt16LE(end + 8) !== count ||
       directory + bytes.readUInt32LE(end + 12) !== end) invalidArchive();
 
-  const expected = host === 'codex' ? '.codex-plugin/plugin.json' : '.claude-plugin/plugin.json';
+  const expected = { codex: '.codex-plugin/plugin.json', claudecode: '.claude-plugin/plugin.json',
+    antigravity: '.antigravity-plugin/plugin.json' }[host];
   const ranges: Array<{ start: number; end: number }> = [];
   const seen = new Set<string>();
   let offset = directory;
@@ -71,7 +72,7 @@ function zipManifest(bytes: Buffer, host: 'codex' | 'claudecode'): unknown {
     const content = bytes.subarray(contentStart, contentEnd);
     const data = method === 0 ? content : inflateRawSync(content, { maxOutputLength: Math.max(1, size) });
     if (data.length !== size || crc32(data) !== checksum) invalidArchive();
-    if (name === expected || name.endsWith('/' + expected)) {
+    if (name === expected || name.endsWith('/' + expected) || (host === 'antigravity' && name === 'plugin.json')) {
       if (data.length > maxManifestBytes) invalidArchive();
       const candidate: unknown = JSON.parse(utf8.decode(data));
       if (manifest === undefined) manifest = candidate;

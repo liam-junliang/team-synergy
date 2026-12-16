@@ -16,7 +16,7 @@ import { ProjectSyncBoundary, TaskRefreshWarning, TaskSyncBoundary, transientTas
 import { ApiError } from './apiError';
 import { DialogLayer } from './DialogLayer';
 import { STATUS_META, BOARD_COLUMNS, PROFILE_META, SOURCE_META, isStale, taskProgress, taskStatusLabel } from './status';
-import { AGENT_WORKSPACE_TABS, LIBRARY_WORKSPACE_TABS, agentCollabWorkspacePath, agentWorkspacePath, defectWorkspacePath, safeAgentReturnPath, projectWorkspacePath, taskBoardPath, taskWorkspacePath, workspacePathAfterLogin, type BoardFocus, type ProjectSection, type WorkspaceRoute } from './workspaceRouting';
+import { AGENT_WORKSPACE_TABS, LIBRARY_WORKSPACE_TABS, agentCollabWorkspacePath, agentSessionWorkspacePath, agentWorkspacePath, defectWorkspacePath, safeAgentReturnPath, projectWorkspacePath, taskBoardPath, taskWorkspacePath, workspacePathAfterLogin, type BoardFocus, type ProjectSection, type WorkspaceRoute } from './workspaceRouting';
 import { listenWorkspaceNavigation, navigateWorkspace, prepareWorkspaceNavigation, readWorkspaceRoute } from './workspaceNavigation';
 import { LoginPage, SessionUnavailable } from './LoginPage';
 import { SignInPanel, WorkspaceMark } from './SignInPanel';
@@ -412,9 +412,14 @@ export function AuthenticatedWorkspace({ route, session, onLogout, onSwitchAccou
   });
   const inLibrary = view === 'agent' && LIBRARY_WORKSPACE_TABS.some(item => item === route.agentTab);
   const agentPages = inLibrary ? LIBRARY_WORKSPACE_TABS : AGENT_WORKSPACE_TABS;
-  const count = pending.isEnabled && pending.isSuccess ? pending.data.thread_count : 0;
+  const inbox = pending.isEnabled && pending.isSuccess ? pending.data : undefined;
+  const threadCount = inbox?.thread_count ?? 0;
+  const sessionCount = projectCode ? inbox?.session_count ?? 0 : 0;
+  const count = threadCount + sessionCount;
   const agentContext = { projectCode, teamCode: route.teamCode,
     agentReturnPath: view === 'agent' || typeof window === 'undefined' ? route.agentReturnPath : window.location.pathname + window.location.search };
+  const agentCenterPath = threadCount > 0 ? agentCollabWorkspacePath(agentContext, { scope: 'pending' })
+    : sessionCount > 0 ? agentSessionWorkspacePath(agentContext, { filter: 'pending' }) : agentWorkspacePath('fleet', agentContext);
   const code = projectQuery.error instanceof ApiError ? projectQuery.error.code : undefined;
   const archived = code === 'project_archived' || (projectQuery.isSuccess && projectQuery.data.status === 'archived');
   const repositoryOpen = view === 'overview' && route.repositories;
@@ -484,7 +489,7 @@ export function AuthenticatedWorkspace({ route, session, onLogout, onSwitchAccou
               </svg>
               <span className="hidden sm:inline">{t('资源库')}</span>
             </a>}
-          {!inAdminConsole && <a href={count > 0 ? agentCollabWorkspacePath(agentContext, { scope: 'pending' }) : agentWorkspacePath('fleet', agentContext)} aria-label={t('Agent 中心')} title={t('Agent 中心')} aria-current={view === 'agent' && !inLibrary ? 'page' : undefined} className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${view === 'agent' && !inLibrary ? 'border-cyan-500 bg-cyan-500/15 text-cyan-300' : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-300'}`}><svg aria-hidden="true" viewBox="0 0 24 24" className="h-4.5 w-4.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="5" y="7" width="14" height="13" rx="3" /><path d="M12 3v4M9 12v1m6-1v1m-6 4h6M2 11v5m20-5v5" /><circle cx="12" cy="2.5" r=".5" /></svg><span className="hidden min-[360px]:inline sm:hidden">Agent</span><span className="hidden sm:inline">{t('Agent 中心')}</span>
+          {!inAdminConsole && <a href={agentCenterPath} aria-label={t('Agent 中心')} title={t('Agent 中心')} aria-current={view === 'agent' && !inLibrary ? 'page' : undefined} className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${view === 'agent' && !inLibrary ? 'border-cyan-500 bg-cyan-500/15 text-cyan-300' : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-300'}`}><svg aria-hidden="true" viewBox="0 0 24 24" className="h-4.5 w-4.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="5" y="7" width="14" height="13" rx="3" /><path d="M12 3v4M9 12v1m6-1v1m-6 4h6M2 11v5m20-5v5" /><circle cx="12" cy="2.5" r=".5" /></svg><span className="hidden min-[360px]:inline sm:hidden">Agent</span><span className="hidden sm:inline">{t('Agent 中心')}</span>
             {count > 0 && <span className="rounded-full bg-amber-300 px-1.5 text-[11px] font-bold tabular-nums text-slate-950" title={t('{count} 条待处理协作', { count })}>{count > 99 ? '99+' : count}</span>}
           </a>}
           {!inAdminConsole && (projectCode || (view === 'agent' && route.agentTab !== 'mcp-consent')) && <ProjectSwitcher route={route} currentProjectName={projectQuery.data?.name} />}

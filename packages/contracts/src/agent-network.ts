@@ -11,9 +11,12 @@ export const AGENT_INBOUND_POLICIES = ['auto_readonly', 'confirm_write', 'inbox_
 export type AgentInboundPolicy = (typeof AGENT_INBOUND_POLICIES)[number];
 export const AgentInboundPolicySchema = z.enum(AGENT_INBOUND_POLICIES);
 
-export const AGENT_HARNESS_KINDS = ['claudecode', 'codex', 'dsh', 'opencode', 'remote_a2a', 'custom'] as const;
+export const AGENT_HARNESS_KINDS = ['claudecode', 'codex', 'dsh', 'opencode', 'antigravity', 'remote_a2a', 'custom'] as const;
 export type AgentHarnessKind = (typeof AGENT_HARNESS_KINDS)[number];
 export const AgentHarnessKindSchema = z.enum(AGENT_HARNESS_KINDS);
+
+export const AgentWakeSessionModeSchema = z.enum(['ephemeral', 'client']);
+export type AgentWakeSessionMode = z.infer<typeof AgentWakeSessionModeSchema>;
 
 export const AgentWakeStatusSchema = z.enum(['disabled', 'starting', 'listening', 'responding', 'manual',
   'unsupported', 'unavailable', 'model_required', 'limit_reached', 'stopped']);
@@ -28,7 +31,7 @@ export interface AgentWakeClient {
 export const AgentExecutorRoleSchema = z.enum(['fixed', 'preferred', 'backup']);
 export type AgentExecutorRole = z.infer<typeof AgentExecutorRoleSchema>;
 export type AgentExecutorState = 'ready' | 'standby' | 'paused';
-export const AgentExecutorHarnessSchema = z.enum(['codex', 'claudecode', 'opencode', 'dsh']);
+export const AgentExecutorHarnessSchema = z.enum(['codex', 'claudecode', 'opencode', 'dsh', 'antigravity']);
 const backgroundInstance = z.string().regex(/^[a-f0-9]{64}$/);
 export const DisconnectAgentExecutorInputSchema = z.strictObject({
   project_code: PublicCodeSchema,
@@ -103,7 +106,7 @@ export const A2AAdoptTargetSchema = z.enum(A2A_ADOPT_TARGETS);
 export const A2A_MAX_JSON_BYTES = 65_536;
 /** Real heartbeat window: without an active heartbeat within 90s, presence reports offline. */
 export const AGENT_ONLINE_HEARTBEAT_TTL_MS = 90_000;
-/** Built-in 3-host collaboration plugin identifier. */
+/** Built-in collaboration plugin identifier. */
 export const COLLAB_BUILTIN_PLUGIN_SLUG = 'team-synergy-collab';
 
 export const AgentHandleSchema = z
@@ -120,7 +123,8 @@ export const AgentSkillTagSchema = z
 
 const privatePersona = z.string().trim().max(1800).refine(value => !value.includes('\0'));
 const privateAgreements = z.array(z.string().trim().min(1).max(240).refine(value => !value.includes('\0'))).max(12);
-const portrait = z.number().int().min(0).max(3).nullable().optional();
+export const AGENT_PORTRAIT_COUNT = 8;
+const portrait = z.number().int().min(0).max(AGENT_PORTRAIT_COUNT - 1).nullable().optional();
 
 export const CreateRegisteredAgentInputSchema = z.strictObject({
   handle: AgentHandleSchema.optional(),
@@ -134,6 +138,7 @@ export const CreateRegisteredAgentInputSchema = z.strictObject({
   inbound_policy: AgentInboundPolicySchema.default('confirm_write'),
   same_account_inbound_policy: AgentInboundPolicySchema.optional(),
   other_account_inbound_policy: AgentInboundPolicySchema.optional(),
+  wake_session_mode: AgentWakeSessionModeSchema.optional(),
   skills: z.array(AgentSkillTagSchema).max(20).default([]),
   endpoint_url: z.string().url().max(1024).nullable().optional(),
 });
@@ -152,6 +157,7 @@ export const UpdateRegisteredAgentInputSchema = z.strictObject({
   inbound_policy: AgentInboundPolicySchema.optional(),
   same_account_inbound_policy: AgentInboundPolicySchema.optional(),
   other_account_inbound_policy: AgentInboundPolicySchema.optional(),
+  wake_session_mode: AgentWakeSessionModeSchema.optional(),
   skills: z.array(AgentSkillTagSchema).max(20).optional(),
   endpoint_url: z.string().url().max(1024).nullable().optional(),
   revoked: z.boolean().optional(),
@@ -175,6 +181,7 @@ export interface AgentRuntime {
   handle: string;
   display_name: string;
   portrait?: number | null;
+  wake_session_mode?: AgentWakeSessionMode;
   revision: number;
   persona: string;
   agreements: string[];
@@ -194,6 +201,7 @@ export interface RegisteredAgentSummary {
   handle: string;
   display_name: string;
   portrait?: number | null;
+  wake_session_mode?: AgentWakeSessionMode;
   description: string;
   harness_kind: AgentHarnessKind;
   default_profile: AgentProfile;
@@ -317,6 +325,8 @@ export interface CollabThreadSummary {
 }
 
 export interface CollabThreadDetail extends CollabThreadSummary {
+  /** Only for a consultation issued from a public work session in this project. */
+  collaboration_code?: string;
   messages: CollabMessageItem[];
   topology: {
     nodes: CollabTopologyNode[];

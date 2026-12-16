@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -70,7 +70,7 @@ async function fixture(t) {
     if (route === '/projects/' + project) return ok({ project_code: project, status: state.project });
     if (route === '/agents') return ok(agents);
     const runtime = agents.find(row => route === '/agents/' + row.agent_code + '/runtime');
-    if (runtime) return ok(runtime);
+    if (runtime) return ok({ ...runtime, ...state.runtime });
     if (route === '/agents/sessions/derive') {
       const agent = agents.find(row => row.handle === body.handle);
       return agent ? ok({ session_token: 'fixture-derived-' + agent.handle, agent,
@@ -121,6 +121,7 @@ async function fixture(t) {
   const connect = (host, flags = [], success = true) => cmd(['agent', 'connect', '--agent', hosts[host],
     '--harness', host, '--runtime', runtime, '--project', project, '--api', api, ...flags], success);
   const source = host => host === 'codex' ? JSON.parse(readFileSync(file))[0].transport
+    : host === 'antigravity' ? JSON.parse(readFileSync(path.join(root, '.gemini', 'config', 'mcp_config.json'))).mcpServers.team_synergy_local
     : JSON.parse(readFileSync(patch)).flatMap(x => x.insert ?? []).find(x => x.config?.serverName === 'team_synergy_local').config;
   async function start(host, expectedError) {
     const { command, args } = source(host);
@@ -245,6 +246,10 @@ test('connect refuses unknown profiles, mismatched accounts and implicit permiss
 test('one host can switch its managed binding and invoke the same scoped tools from the CLI', async t => {
   const f = await fixture(t);
   await f.connect('codex', ['--host-home', f.env.CODEX_HOME]);
+  const discover = ['tools', 'search', 'agent_collaboration', '--schema', '--harness', 'codex', '--host-home', f.env.CODEX_HOME];
+  assert.deepEqual((await f.cmd(discover)).tools[0].inputSchema.required, ['command']);
+  assert.equal((await f.cmd([...discover, '--allow-personal-management'], false)).code, 'agent_options_conflict');
+  assert.ok(!f.requests.some(row => row.route.endsWith('/derive')));
   const prior = await f.start('codex');
   const switched = await f.connect('codex', ['--switch', '--agent', '@mia', '--read-only', '--host-home', f.env.CODEX_HOME]);
   assert.ok(switched.doctor.includes(f.env.CODEX_HOME));
@@ -252,11 +257,14 @@ test('one host can switch its managed binding and invoke the same scoped tools f
   const current = await f.cmd(['agent', 'current', '--harness', 'codex']);
   assert.equal(current.handle, '@mia');
   assert.equal(current.harness, 'codex');
+  assert.deepEqual((await f.cmd(discover)).tools, []);
+  assert.ok(!(await f.cmd(['tools', 'list', '--harness', 'codex'])).some(tool => tool.name === 'agent_collaboration'));
+  await f.cmd(['tools', 'call', 'agent_collaboration', '--harness', 'codex', '--input', '{"command":{"action":"list"}}'], false);
   const call = ['tools', 'call', 'list_project_agents', '--harness', 'codex'];
   assert.equal((await f.cmd(call)).structuredContent.handle, '@mia');
   assert.equal((await f.cmd([...call, '--project', 'A'.repeat(20)], false)).code, 'agent_options_conflict');
   await f.cmd(['tools', 'call', 'poll_agent_inbox', '--harness', 'codex'], false);
-  for (const command of [['agent', 'current'], ['tools', 'call', 'get_connection_context']]) {
+  for (const command of [['agent', 'current'], ['tools', 'call', 'get_connection_context'], ['tools', 'search'], ['tools', 'list']]) {
     assert.equal((await f.cmd([...command, '--host-home', f.env.CODEX_HOME], false)).code, 'agent_options_conflict');
   }
 });
@@ -347,6 +355,87 @@ test('a plain Codex project connection needs explicit migration and preserves cu
   assert.equal((await f.connect('codex', ['--switch'])).status, 'configured');
   assert.ok(f.source('codex').args.includes('--instance'));
   assert.equal((await f.connect('codex')).status, 'unchanged');
+});
+
+test('Antigravity shares a scoped MCP connection between CLI and IDE, with no automatic wake or capture', async t => {
+  const f = await fixture(t);
+  const config = path.join(f.env.HOME, '.gemini', 'config'), file = path.join(config, 'mcp_config.json');
+  const options = ['--harness', 'antigravity'];
+  const args = ['agent', 'connect', ...options, '--agent', '@luke', '--project', project, '--api', f.api];
+  for (const flag of ['--wake', '--background', '--capture']) {
+    const error = await f.cmd([...args, flag], false);
+    assert.equal(error.code, flag === '--capture' ? 'agent_capture_unsupported' : 'agent_executor_unsupported');
+    assert.match(error.message, /Antigravity.*MCP/);
+  }
+  assert.equal(f.requests.length, 0);
+  assert.equal(existsSync(config), false);
+  f.state.runtime = { portrait: 7, wake_session_mode: 'client' };
+  const original = { mcpServers: { other: { command: 'keep', disabled: true } }, extra: { keep: true } };
+  mkdirSync(config, { recursive: true });
+  writeFileSync(file, JSON.stringify(original));
+  assert.equal((await f.cmd(args)).status, 'configured');
+  assert.equal((await f.cmd(args)).status, 'unchanged');
+  const source = f.source('antigravity');
+  assert.equal(source.command, process.execPath);
+  assert.deepEqual(source.args.slice(0, 3), [cli, 'mcp', '--instance']);
+  assert.match(source.args[3], /^[a-f0-9]{64}$/);
+  assert.deepEqual(source.env, { TSP_HOME: f.home });
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /fixture-derived|fixture-device/);
+  assert.equal(existsSync(path.join(f.cwd, '.agents')), false);
+  const current = await f.cmd(['agent', 'current', ...options]);
+  assert.equal(current.harness, 'antigravity');
+  assert.equal(current.portrait, 7);
+  assert.equal(current.wake_session_mode, 'client');
+  const client = await f.start('antigravity');
+  assert.equal(result(await client('get_agent_runtime')).handle, '@luke');
+  const derived = f.requests.find(row => row.route.endsWith('/derive')).body;
+  assert.equal(derived.harness_kind, 'antigravity');
+  assert.equal(derived.scope.agent_code, agents[0].agent_code);
+  const health = await f.cmd(['agent', 'doctor', ...options]);
+  assert.equal(health.configured, true);
+  assert.equal(health.wake, 'disabled');
+  assert.equal(health.online, true);
+  await client.close();
+  assert.equal((await f.cmd(['agent', 'disconnect', ...options])).cleanupRequired, false);
+  assert.deepEqual(JSON.parse(readFileSync(file)), original);
+  assert.equal((await f.cmd(['agent', 'current', ...options], false)).code, 'agent_instance_missing');
+});
+
+test('Antigravity rejects shadowing and user edits, and requires an explicit switch for a managed project', async t => {
+  const f = await fixture(t);
+  const host = path.join(f.env.HOME, 'alternative client'), file = path.join(host, 'mcp_config.json');
+  const workspace = path.join(f.cwd, '.agents', 'mcp_config.json');
+  const options = ['--harness', 'antigravity', '--host-home', host];
+  const args = ['agent', 'connect', ...options, '--project', project, '--api', f.api];
+  const bind = [...args, '--agent', '@mia'];
+  mkdirSync(path.dirname(workspace));
+  const override = JSON.stringify({ mcpServers: { team_synergy_local: { command: 'manual' } } });
+  writeFileSync(workspace, override);
+  assert.equal((await f.cmd(args, false)).code, 'agent_mcp_conflict');
+  assert.equal(existsSync(file), false);
+  assert.equal(readFileSync(workspace, 'utf8'), override);
+  writeFileSync(workspace, '{"mcpServers":{}}');
+  mkdirSync(host);
+  for (const invalid of ['{"partial":', '{"mcpServers":[]}']) {
+    writeFileSync(file, invalid);
+    assert.equal((await f.cmd(args, false)).code, 'agent_config_invalid');
+    assert.equal(readFileSync(file, 'utf8'), invalid);
+  }
+  writeFileSync(file, '{}');
+  assert.equal((await f.cmd(args)).status, 'configured');
+  const projectConfig = readFileSync(file, 'utf8');
+  assert.deepEqual(JSON.parse(projectConfig).mcpServers.team_synergy_local.args.slice(1), ['mcp', '--project', project, '--lock-project']);
+  assert.equal((await f.cmd(bind, false)).code, 'agent_mcp_conflict');
+  assert.equal(readFileSync(file, 'utf8'), projectConfig);
+  assert.equal((await f.cmd([...bind, '--switch'])).status, 'configured');
+  const config = JSON.parse(readFileSync(file));
+  config.mcpServers.team_synergy_local.disabled = true;
+  const edited = JSON.stringify(config);
+  writeFileSync(file, edited);
+  assert.equal((await f.cmd([...bind, '--switch'], false)).code, 'agent_mcp_conflict');
+  assert.equal((await f.cmd(['agent', 'doctor', ...options])).configIssue, 'agent_mcp_conflict');
+  assert.equal((await f.cmd(['agent', 'disconnect', ...options])).cleanupRequired, true);
+  assert.equal(readFileSync(file, 'utf8'), edited);
 });
 
 test('DSH Web keeps custom YAML and changes only its exact managed insert, with a preflight for stale clients', async t => {
@@ -441,6 +530,25 @@ if (process.env.TSP_TEST_AGENT_PREVIOUS_SLOT) {
 }
 
 if (process.env.TSP_TEST_AGENT_HOSTS === '1') {
+  test('native Antigravity CLI reports the isolated global server as enabled before disconnect', async t => {
+    const f = await fixture(t);
+    const { harnessRuntimePath } = await import('../dist/memory-harness-install.js');
+    let agy;
+    try { agy = harnessRuntimePath('antigravity'); }
+    catch (error) {
+      if (error.code === 'memory_harness_runtime_missing') return t.skip('Antigravity CLI is not installed');
+      throw error;
+    }
+    const options = ['--harness', 'antigravity'];
+    const env = { HOME: f.env.HOME, USERPROFILE: f.env.HOME, APPDATA: f.env.HOME, LOCALAPPDATA: f.env.HOME,
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TMP: f.env.HOME, TEMP: f.env.HOME };
+    const list = () => execFileSync(agy, ['mcp', 'list'], { env, cwd: f.cwd, encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+    await f.cmd(['agent', 'connect', ...options, '--project', project, '--api', f.api, '--agent', '@luke']);
+    assert.match(list(), /team_synergy_local\s+stdio\s+enabled/);
+    await f.cmd(['agent', 'disconnect', ...options]);
+    assert.doesNotMatch(list(), /team_synergy_local/);
+  });
+
   test('native Codex and DSH Web replace only recognized settings and disconnect cleanly', { timeout: 240_000 }, async t => {
     const f = await fixture(t);
     for (const host of ['codex', 'dsh']) {

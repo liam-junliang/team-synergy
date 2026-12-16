@@ -1,11 +1,14 @@
 import {
   AGENT_HARNESS_KINDS, AGENT_INBOUND_POLICIES, AGENT_PROFILES, CreateRegisteredAgentInputSchema,
-  type AgentHarnessKind, type AgentInboundPolicy, type AgentProfile, type CreateRegisteredAgentInput, type RegisteredAgentSummary,
+  type AgentHarnessKind, type AgentInboundPolicy, type AgentProfile, type AgentWakeSessionMode, type CreateRegisteredAgentInput,
+  type RegisteredAgentSummary, type UpdateRegisteredAgentInput,
 } from '../../../packages/contracts/src/agent-network';
 import { useId, useRef, useState } from 'react';
+import { portraitLabels } from './agentPortrait';
 import { t } from './i18n';
 
 export const agentHarnessLabels: Record<AgentHarnessKind, string> = {
+  antigravity: 'Antigravity',
   claudecode: 'Claude Code',
   codex: 'Codex',
   dsh: 'DSH',
@@ -43,6 +46,7 @@ export function readAgentRegistration(form: HTMLFormElement): CreateRegisteredAg
     persona: String(fields.get('agent_persona') ?? '').trim() || undefined,
     portrait: fields.get('agent_portrait') ? Number(fields.get('agent_portrait')) : undefined,
     harness_kind: fields.get('agent_harness_kind') ?? undefined,
+    wake_session_mode: fields.get('agent_wake_session_mode') ?? undefined,
     default_profile: fields.get('agent_default_profile') ?? undefined,
     same_account_inbound_policy: fields.get('agent_same_account_inbound_policy') ?? undefined,
     other_account_inbound_policy: fields.get('agent_other_account_inbound_policy') ?? undefined,
@@ -51,8 +55,64 @@ export function readAgentRegistration(form: HTMLFormElement): CreateRegisteredAg
   return parsed.success ? parsed.data : null;
 }
 
-export function AgentHarnessOptions() {
+function AgentHarnessOptions() {
   return AGENT_HARNESS_KINDS.map(kind => <option key={kind} value={kind}>{t(agentHarnessLabels[kind])}</option>);
+}
+
+export function AgentClientFields({ agent, disabled, onChange }: {
+  agent?: RegisteredAgentSummary;
+  disabled?: boolean;
+  onChange?: (patch: Pick<UpdateRegisteredAgentInput, 'harness_kind' | 'wake_session_mode'>) => void;
+}) {
+  const hostHint = useId();
+  const wakeHint = useId();
+  const [draftMode, setDraftMode] = useState<AgentWakeSessionMode>('ephemeral');
+  const mode = agent ? agent.wake_session_mode ?? 'ephemeral' : draftMode;
+  return <fieldset disabled={disabled} className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,15rem),1fr))] gap-3">
+    <legend className="sr-only">{t('客户端设置')}</legend>
+    <label className="min-w-0 text-sm font-medium text-slate-700">
+      {t('默认客户端')}
+      <select className={agentFieldClass} name="agent_harness_kind" aria-describedby={hostHint}
+        value={agent?.harness_kind} defaultValue={agent ? undefined : 'custom'}
+        onChange={event => onChange?.({ harness_kind: event.target.value as AgentHarnessKind })}>
+        <AgentHarnessOptions />
+      </select>
+      <span id={hostHint} aria-hidden="true" className="ui-help mt-1 block font-normal">
+        {t(agent ? '本机接入时会优先选择此客户端。已绑定的执行器和已记录的消息来源保持不变。'
+          : '本机接入时会优先选择此客户端，可随时更改。')}
+      </span>
+    </label>
+    <div className="min-w-0">
+      <label className="block text-sm font-medium text-slate-700">
+        {t('自动唤醒会话')}
+        <select className={agentFieldClass} name="agent_wake_session_mode" aria-describedby={wakeHint} value={mode}
+          onChange={event => {
+            const next = event.target.value as AgentWakeSessionMode;
+            if (agent) onChange?.({ wake_session_mode: next });
+            else setDraftMode(next);
+          }}>
+          <option value="ephemeral">{t('临时会话（默认）')}</option>
+          <option value="client">{t('在客户端保留独立会话')}</option>
+        </select>
+      </label>
+      <p id={wakeHint} className="ui-help mt-1">
+        {t('需 tspd 0.4.0 或更高版本。保留后，执行设备会逐次保存咨询、回复和必要上下文，可能包含私聊和分身设定。')}
+      </p>
+      {mode === 'client' && <details className="ui-help mt-1">
+        <summary className="cursor-pointer font-semibold text-cyan-800">{t('哪些客户端支持？在哪里查看？')}</summary>
+        <ul className="mt-1 space-y-1">
+          <li>{t('DSH 与 npm 版共用配置目录时，可在「未分组」或「Team Synergy」中查找。')}</li>
+          <li>{t('Codex、Claude Code 和 OpenCode 可在各自的 CLI 历史中查找。OpenCode 目前支持 1.14.21 版指定的本地模型。')}</li>
+          <li>{t('Antigravity 通过 agy 接入本地 MCP，暂不支持后台自动唤醒。')}</li>
+          <li>{t('Codex 默认隐藏后台会话。查看全部会话可运行')}
+            <code className="block break-words font-mono text-slate-700">codex resume --all --include-non-interactive</code></li>
+          <li>{t('服务运行时，在执行设备上查看最近保留的会话编号和可用的恢复命令')}
+            <code className="block font-mono text-slate-700">tsp service doctor</code></li>
+          <li>{t('桌面端是否同步会话取决于客户端版本。')}</li>
+        </ul>
+      </details>}
+    </div>
+  </fieldset>;
 }
 
 export function AgentRequestPolicies({ agent, disabled, onChange }: {
@@ -77,13 +137,12 @@ export function AgentRequestPolicies({ agent, disabled, onChange }: {
 }
 
 export function AgentPortraitPicker({ value }: { value?: number | null }) {
-  const looks = ['蓝色云团', '橙色火苗', '绿色山丘', '紫色长耳'];
   return <fieldset className="min-w-0">
     <legend className="mb-2 text-sm font-medium text-slate-700">{t('形象')}</legend>
-    <div className="flex items-center gap-2">
-      {[...looks, '自动选择'].map((label, i) => {
-        const auto = i === looks.length;
-        return <label key={label} className="min-w-0 cursor-pointer" title={t(label)}>
+    <div className="flex flex-wrap items-center gap-2">
+      {[...portraitLabels, '自动选择'].map((label, i) => {
+        const auto = i === portraitLabels.length;
+        return <label key={label} className="cursor-pointer" title={t(label)}>
           <input className="peer sr-only" type="radio" name="agent_portrait" aria-label={t(label)}
             defaultChecked={auto ? value == null : value === i} value={auto ? '' : String(i)} />
           <span className="grid aspect-square w-14 max-w-full place-items-center rounded-xl border border-slate-200 bg-slate-50 p-1 text-center text-xs text-slate-600 peer-checked:border-indigo-400 peer-checked:bg-indigo-50 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-600">
@@ -176,6 +235,7 @@ export function AgentRegistrationFields({ disabled, onUseExample }: { disabled: 
       {t('分身显示名称')}
       <input className={agentFieldClass} name="agent_display_name" required maxLength={80} />
     </label>
+    <AgentClientFields />
     <AgentPersonaField name="agent_persona" onUseExample={onUseExample} />
     <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
       <summary className="cursor-pointer text-sm font-medium text-slate-700">{t('标识、专长标签和接入偏好（选填）')}</summary>
@@ -184,12 +244,6 @@ export function AgentRegistrationFields({ disabled, onUseExample }: { disabled: 
           {t('分身标识')}
           <input className={agentFieldClass} name="agent_handle" aria-describedby={handleHint} maxLength={65} placeholder="@workspace/ui-agent" autoCapitalize="none" spellCheck={false} />
           <span id={handleHint} aria-hidden="true" className="ui-help mt-1 block">{t('可省略开头的 @。其余 2 至 64 个字符，以英文字母或数字开头，可含 . _ / -')}</span>
-        </label>
-        <label className="text-sm font-medium text-slate-700">
-          {t('Agent 客户端')}
-          <select className={agentFieldClass} name="agent_harness_kind" defaultValue="custom">
-            <AgentHarnessOptions />
-          </select>
         </label>
         <label className="text-sm font-medium text-slate-700">
           {t('协作偏好')}

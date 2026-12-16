@@ -58,15 +58,20 @@ function packageRoot(runtime: string, name: string) {
     const parent = path.dirname(directory); if (parent === directory) return; directory = parent;
   }
 }
-export function harnessRuntimePath(name: CaptureHarness | 'claudecode', explicit?: string) {
+export function harnessRuntimePath(name: CaptureHarness | 'claudecode' | 'antigravity', explicit?: string) {
   if (explicit) { if (!absolute(explicit) || !existsSync(explicit)) fail('memory_harness_runtime_missing', '宿主运行文件必须为现有绝对路径。'); return realpathSync.native(explicit); }
   const packages = { codex: ['@openai/codex', 'bin/codex.js'], dsh: ['@deepseek-ai/dsh', 'lib/bin.js'],
     opencode: ['opencode-ai', 'bin/opencode'], claudecode: ['@anthropic-ai/claude-code', 'cli.js'] };
-  const executableName = name === 'claudecode' ? 'claude' : name;
+  const executableName = name === 'claudecode' ? 'claude' : name === 'antigravity' ? 'agy' : name;
   const directories = [path.join(homedir(), '.local', 'bin'), ...(process.env.PATH ?? '').split(path.delimiter).filter(Boolean)];
+  if (name === 'antigravity' && process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    directories.push(path.join(process.env.LOCALAPPDATA, 'agy', 'bin'));
+  }
   for (const directory of directories) {
-    const candidate = path.join(directory, 'node_modules', ...packages[name]);
-    if (existsSync(candidate)) return realpathSync.native(candidate);
+    if (name !== 'antigravity') {
+      const candidate = path.join(directory, 'node_modules', ...packages[name]);
+      if (existsSync(candidate)) return realpathSync.native(candidate);
+    }
     if (name === 'claudecode') {
       const native = path.join(directory, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
       if (existsSync(native)) return realpathSync.native(native);

@@ -383,7 +383,7 @@ test('Agent connection defaults to HTTP Connector and offers local setup when th
   assert.match(remote, /Configuration templates for popular agent hosts/);
   assert.match(remote, /claude mcp add --transport http teamsynergy https:\/\/workspace\.example\/agent\/mcp/);
   assert.match(remote, /codex mcp add teamsynergy --url https:\/\/workspace\.example\/agent\/mcp/);
-  assert.match(remote, /Antigravity/);
+  assert.match(remote, /Antigravity[\s\S]*serverUrl[\s\S]*X-TSP-Harness-Kind[\s\S]*antigravity/);
   assert.match(remote, /Generic remote HTTP MCP/);
   assert.ok(remote.includes('Connector service version 0.2.0'));
   assert.ok(remote.includes('Deployed commit 121212121212'));

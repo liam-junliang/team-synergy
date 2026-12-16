@@ -19,6 +19,7 @@ import {
 } from '@team-synergy/contracts';
 import { collaborationTools, DomainError } from '@team-synergy/domain';
 import { agentProjectAccess, canAccessPrivateChat, listProjectAgents } from './agent-identity.js';
+import { runAgentCollaboration } from './agent-collaboration.js';
 import { activeAgent, agentProjectIds, sendAgentMessage, replyAgentTask, pollAgentInbox, unreadAgentInboxCount } from './a2a-messaging.js';
 import { schema, type Db } from '@team-synergy/persistence';
 import type { CheckExperienceWrite, CheckTaskWrite, RemoteMcpGrant } from './remote-mcp-authorization.js';
@@ -161,7 +162,7 @@ function workspaceWriteReceipt(result: unknown) {
   // A completed mutation must remain a success even when its response includes long revision history.
   const identifiers = result && typeof result === 'object' ? Object.fromEntries(Object.entries(result).filter(([key, value]) =>
     ((key === 'code' || /_code$/.test(key)) && PublicCodeSchema.safeParse(value).success) ||
-    (['revision', 'current_revision', 'base_snapshot'].includes(key) && Number.isSafeInteger(value)))) : {};
+    (['revision', 'current_revision', 'lead_revision', 'base_snapshot'].includes(key) && Number.isSafeInteger(value)))) : {};
   return { applied: true, resultOmitted: true, ...identifiers, nextStep: '已保存。请读取目标对象或查看最新修订，无需重复提交。' };
 }
 
@@ -172,6 +173,7 @@ function capability<S extends z.ZodType>(
   schema: S,
   action: (args: z.output<S>) => Promise<unknown>,
   write?: { idempotentHint: boolean; destructiveHint?: boolean },
+  writesInput?: (args: z.output<S>) => boolean,
 ) {
   return {
     module, name, description, schema,
@@ -184,7 +186,7 @@ function capability<S extends z.ZodType>(
       // The inbox bounds its page while locking and acknowledging the returned messages.
       // A single valid message can exceed 128 KB across its independently budgeted fields.
       if (name !== 'poll_agent_inbox' && Buffer.byteLength(JSON.stringify(result) ?? '', 'utf8') > agentOutputBytes) {
-        if (write) return workspaceWriteReceipt(result);
+        if (write && (!writesInput || writesInput(parsed.data))) return workspaceWriteReceipt(result);
         // A read can be requested again with a smaller page.
         throw new DomainError('agent_output_too_large', '结果超过 128 KB，请缩小查询范围或分页读取');
       }
@@ -192,6 +194,9 @@ function capability<S extends z.ZodType>(
     },
   };
 }
+
+const projectCollaboration = collaborationTools.agent_collaboration;
+const explicitCollaborationProject = projectCollaboration.schema.required({ projectCode: true });
 
 export function collaborationCapabilities(db: Db, grant: RemoteMcpGrant) {
   const { list_project_agents: list, send_agent_message: send, poll_agent_inbox: poll, reply_agent_task: reply } = collaborationTools;
@@ -204,6 +209,11 @@ export function collaborationCapabilities(db: Db, grant: RemoteMcpGrant) {
     capability('tasks', 'send_agent_message', send.description, send.schema, args => sendAgentMessage(db, grant, args), { idempotentHint: false }),
     capability('tasks', 'poll_agent_inbox', poll.description, poll.schema, args => pollAgentInbox(db, grant, args), { idempotentHint: false }),
     capability('tasks', 'reply_agent_task', reply.description, reply.schema, args => replyAgentTask(db, grant, args), { idempotentHint: false }),
+    ...(grant.agentCode && (grant.credentialKind === 'derived' || grant.credentialKind === 'grant') ? [
+      capability('tasks', 'agent_collaboration', projectCollaboration.description,
+        grant.projectCode ? projectCollaboration.schema : explicitCollaborationProject,
+        args => runAgentCollaboration(db, grant, args), { idempotentHint: true }, ({ command }) => 'idempotency_key' in command),
+    ] : []),
   ].filter(tool => grant.backgroundExecutor ? ['poll_agent_inbox', 'reply_agent_task'].includes(tool.name) :
     !grant.managedScope?.read_only || tool.name === 'list_project_agents');
 }
@@ -360,8 +370,9 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
       return { action, tool };
     });
 
+  const collaboration = grant.agentCode ? collaborationCapabilities(db, grant) : [];
   const read = [
-    ...(grant.agentCode ? collaborationCapabilities(db, grant) : []),
+    ...collaboration,
     capability('projects', 'read_connector_skill', '读取内置 Connector 技能。空参数返回入门流程，传 module 查看模块用法。提供 projectCode 可按当前项目角色筛选工具章节。',
       connectorSkill,
       async ({ module, projectCode }): ReturnType<typeof readConnectorSkill> => readConnectorSkill(await visibleTools(projectCode), module)),
@@ -379,6 +390,9 @@ export function remoteMcpTools(db: Db, grant: RemoteMcpGrant, request: RemoteMcp
             automaticOnly: !grant.managedScope?.read_only,
             includePrivate: grant.credentialKind === 'derived' && canAccessPrivateChat(grant),
             ...(target && !grant.backgroundExecutor ? { directory: { name: 'list_project_agents', arguments: { projectCode: target } } } : {}),
+            ...(target && collaboration.some(tool => tool.name === 'agent_collaboration') ? {
+              sessions: { name: 'agent_collaboration', arguments: { projectCode: target, command: { action: 'list' } } },
+            } : {}),
           },
           ...(!grant.managedScope?.read_only && {
             unreadInboxCount: await unreadAgentInboxCount(db, grant),

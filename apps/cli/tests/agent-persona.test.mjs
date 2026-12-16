@@ -32,7 +32,8 @@ async function fixture(t, bound = true) {
     for await (const chunk of req) raw += chunk;
     const url = new URL(req.url, 'http://fixture.invalid'), route = url.pathname, auth = req.headers.authorization;
     const body = raw ? JSON.parse(raw) : undefined;
-    requests.push({ route, method: req.method, auth, body, params: Object.fromEntries(url.searchParams) });
+    requests.push({ route, method: req.method, auth, body, params: Object.fromEntries(url.searchParams),
+      portraitCount: req.headers['x-tsp-portrait-count'] });
     const ok = data => res.end(JSON.stringify({ ok: true, data }));
     const failure = () => res.writeHead(403).end(JSON.stringify({ ok: false, error: { code: 'access_denied', message: 'unavailable' } }));
     if (revoked) return failure();
@@ -117,7 +118,11 @@ test('a selection is pinned to account, API, device and workspace and never cach
   assert.equal((await f.command(['current'])).persona, '先说依据');
   f.runtime.persona = '先说反例';
   assert.equal((await f.command(['current'])).persona, '先说反例');
-  assert.equal(f.requests.find(r => r.route.endsWith('/runtime')).params.project, project);
+  const runtime = f.requests.find(r => r.route.endsWith('/runtime'));
+  assert.equal(runtime.params.project, project);
+  assert.equal(runtime.portraitCount, '8');
+  f.runtime.portrait = 7;
+  assert.equal((await f.command(['current'])).portrait, 7);
   for (const file of readdirSync(f.home, { recursive: true }).filter(name => name.endsWith('.json') && name !== 'auth.json')) {
     assert.doesNotMatch(readFileSync(path.join(f.home, file), 'utf8'), /先说依据|不要自动发布|member-test/);
   }
@@ -446,6 +451,34 @@ test('workspace MCP combines discovery and persona, with isolated owner and coll
   assert.equal(f.requests.find(r => r.route.endsWith('/events')).body.host, 'mcp');
 });
 
+test('CLI and MCP use the selected workspace Agent for project sessions, rejecting identity overrides', async t => {
+  const f = await fixture(t);
+  const name = 'agent_collaboration';
+  const command = { action: 'start', title: 'Cross-client work', member_agent_codes: [member], idempotency_key: 'launch' };
+  const cli = ['tools', 'call', name, '--input', JSON.stringify({ command })];
+  const find = async () => JSON.parse((await f.execute(['tools', 'search', name, '--schema'])).out).data.tools;
+  assert.deepEqual(await find(), []);
+  assert.equal(JSON.parse((await f.execute(cli)).out).error.code, 'agent_not_selected');
+  await f.command(['use', 'echo']);
+  assert.deepEqual((await find())[0].inputSchema.required, ['command']);
+  assert.ok(!f.requests.some(row => row.route.endsWith('/derive')));
+  assert.equal(JSON.parse((await f.execute(cli)).out).data.structuredContent.delivered, true);
+  const [, search, read, spoof, foreign, privateCall] = await f.mcp([
+    call('search_tools', { query: name, module: 'tasks', includeSchema: true }),
+    call(name, { command: { action: 'list', offset: 5 } }),
+    call(name, { command: { ...command, initiator_agent_code: member } }),
+    call(name, { projectCode: 'Q'.repeat(20), command }),
+    call(name, { command, visibility: 'private' }),
+  ]);
+  assert.deepEqual(payload(search).tools[0].inputSchema.required, ['command']);
+  assert.equal(payload(read).delivered, true);
+  for (const result of [spoof, foreign, privateCall]) assert.equal(result.error.code, -32602);
+  assert.deepEqual(f.requests.filter(row => row.route === '/agents/tools/' + name).map(row => [row.auth, row.body]), [
+    ['Bearer derived-test', { projectCode: project, command }],
+    ['Bearer derived-test', { projectCode: project, command: { action: 'list', offset: 5 } }],
+  ]);
+});
+
 test('MCP never upgrades scoped credentials, configured read-only access, or disabled work writes', async t => {
   const f = await fixture(t);
   await f.command(['use', 'echo']);
@@ -454,7 +487,8 @@ test('MCP never upgrades scoped credentials, configured read-only access, or dis
   await f.command(['use', 'echo', '--record-work']);
   const [, readOnly] = await f.mcp([list], ['--read-only']);
   assert.ok(names(readOnly).includes('list_agent_work'));
-  for (const tool of ['send_agent_message', 'poll_agent_inbox', 'record_agent_checkpoint']) assert.ok(!names(readOnly).includes(tool));
+  for (const tool of ['send_agent_message', 'poll_agent_inbox', 'agent_collaboration', 'record_agent_checkpoint'])
+    assert.ok(!names(readOnly).includes(tool));
   assert.ok(!f.requests.some(r => r.route.endsWith('/derive')));
   const scoped = { TSP_AGENT_SESSION_TOKEN: 'derived-test', TSP_AGENT_CODE: agent, TSP_AGENT_HANDLE: 'echo' };
   const [, exclusive] = await f.mcp([list], [], scoped);

@@ -54,10 +54,15 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, resourceUrl?: 
     const principal = human(request);
     const { project } = z.strictObject({ project: PublicCodeSchema.optional() }).parse(request.query);
     const code = PublicCodeSchema.parse(request.params.agent_code);
-    return db.transaction(async tx => ({
-      ...await readAgentRuntime(tx, principal, code, project),
-      equipped_skills: await resolveEquippedSkills(tx, principal, code, project),
-    }), { isolationLevel: 'repeatable read', accessMode: 'read only' });
+    return db.transaction(async tx => {
+      const runtime = await readAgentRuntime(tx, principal, code, project);
+      // CLI through 0.3.0 rejects the entire runtime for portraits outside 0–3.
+      // Project the automatic choice for that client only, leaving the saved identity intact.
+      const count = Number(request.headers['x-tsp-portrait-count']);
+      const supported = Number.isSafeInteger(count) && count > 0 ? count : 4;
+      if (request.authKind === 'bearer' && runtime.portrait != null && runtime.portrait >= supported) runtime.portrait = null;
+      return { ...runtime, equipped_skills: await resolveEquippedSkills(tx, principal, code, project) };
+    }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
   }));
   app.get<{ Params: AgentParams }>('/agents/:agent_code/history', { logLevel: 'silent' }, (request, reply) => response(reply, async () => {
     return readIdentityHistory(db, human(request), PublicCodeSchema.parse(request.params.agent_code));

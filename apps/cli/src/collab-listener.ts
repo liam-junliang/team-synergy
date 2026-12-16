@@ -5,13 +5,17 @@ import { instanceOptions } from './agent-instance.js';
 import { recordUsage, usageToday, type BackgroundBinding } from './collab-bindings.js';
 import { openExecutor } from './collab-executors.js';
 import { createCollaborationSession } from './collaboration-session.js';
-import { startConsultationWake, type Consultation } from './codex-wake.js';
+import { consultationInput, startConsultationWake, type Consultation } from './codex-wake.js';
 
-// The supervisor's status file is a diagnostic snapshot. Keep sessions, text, model output and errors out of it.
+// Only the host's local history locator can be shown by doctor. No credentials,
+// platform session identifiers, prompts, answers, or raw errors enter the snapshot.
+const conversationId = z.union([z.uuid(), z.string().regex(/^session-[0-9a-f-]{36}$/u), z.string().regex(/^ses_[a-zA-Z0-9]{8,60}$/u)]);
 export const listenerHealth = z.strictObject({
   generation: z.uuid(), online: z.boolean(), role: AgentExecutorRoleSchema.optional(),
   state: z.enum(['ready', 'standby', 'paused']).optional(),
   wake: AgentWakeStatusSchema,
+  sessionHistory: z.enum(['ephemeral', 'requested', 'saved', 'not_saved', 'unconfirmed']).optional(),
+  clientConversation: conversationId.optional(),
   protocol: z.string().regex(/^[a-z-]{1,40}$/u).optional(),
   issue: z.string().regex(/^[a-z_]{1,64}$/u).optional(), heartbeat: z.iso.datetime().optional(),
 });
@@ -78,7 +82,7 @@ export function startBinding(selected: BackgroundBinding, changed: () => void) {
     const runtime = await selected.runtime();
     if (!runtime.project_bound) throw new DomainError('agent_project_unbound', '请核对项目共享。');
     signal.throwIfAborted();
-    const executor = await openExecutor(host.harness, signal, host.runtime, host.home);
+    const executor = await openExecutor(host.harness, signal, host.runtime, host.home, host.background?.openCodeDb);
     signal.throwIfAborted();
     lastProbe = Date.now();
     health.protocol = executor.protocol;
@@ -121,10 +125,18 @@ export function startBinding(selected: BackgroundBinding, changed: () => void) {
         signal.throwIfAborted();
         if (!agent.project_bound || !canFinish() || !responder) throw new DomainError('auto_reply_stale', '当前执行器无权继续应答。');
         // Limit context to the validated history of this task. Do not hydrate memory or run skills from a consultation.
-        const content = JSON.stringify({ assistant: { name: agent.display_name, persona: agent.persona, agreements: agent.agreements },
-          history: request.history, request: request.content });
+        const mode = agent.wake_session_mode ?? 'ephemeral';
         recordUsage(selected, request);
-        return responder(content);
+        health.sessionHistory = mode === 'client' ? 'requested' : 'ephemeral';
+        health.clientConversation = undefined;
+        try {
+          return await responder(consultationInput(request, agent), mode, (saved, id) => {
+            health.clientConversation = saved ? conversationId.safeParse(id).data : undefined;
+            health.sessionHistory = !saved ? 'not_saved' : health.clientConversation ? 'saved' : 'unconfirmed';
+          });
+        } finally {
+          if (health.sessionHistory === 'requested') health.sessionHistory = 'unconfirmed';
+        }
       },
     };
     listener = startConsultationWake({

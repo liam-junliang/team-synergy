@@ -5,12 +5,12 @@ import { A2A_MAX_JSON_BYTES } from '@team-synergy/contracts';
 import { prepareCodexResponder } from './codex-responder.js';
 import { harnessRuntimePath } from './memory-harness-install.js';
 import { openOpenCode } from './opencode-responder.js';
-import { hostEnvironment, instructions, run } from './responder-process.js';
+import { hostEnvironment, instructions, modelInput, run, type ConsultationInput, type Responder } from './responder-process.js';
 
-export type ExecutorKind = 'codex' | 'dsh' | 'opencode' | 'claudecode';
-type Responder = (content: string) => Promise<string>;
+export type ExecutorKind = 'codex' | 'dsh' | 'opencode' | 'claudecode' | 'antigravity';
 type Probe = { status: 'ready' | 'unsupported' | 'unavailable' | 'model_required'; protocol: string; detail?: string };
-const protocols = { codex: 'codex-exec', dsh: 'dsh-llm', opencode: 'opencode-run', claudecode: 'claude-print' };
+const protocols = { codex: 'codex-exec', dsh: 'dsh-llm', opencode: 'opencode-run', claudecode: 'claude-print',
+  antigravity: 'antigravity-mcp' };
 const claudeFlags = ['--print', '--safe-mode', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   '--tools', '', '--disallowedTools', 'mcp__*', '--permission-mode', 'dontAsk', '--no-session-persistence',
   '--max-turns', '1', '--output-format', 'json', '--system-prompt', instructions];
@@ -22,12 +22,15 @@ function validAnswer(value: unknown) {
   return value.trim();
 }
 
-export async function openExecutor(kind: ExecutorKind, signal: AbortSignal, runtime?: string, hostHome?: string):
+export async function openExecutor(kind: ExecutorKind, signal: AbortSignal, runtime?: string, hostHome?: string, openCodeDb?: string):
     Promise<Probe & { respond?: Responder }> {
   signal.throwIfAborted();
   const protocol = protocols[kind];
   const rejected = (status: Exclude<Probe['status'], 'ready'>, detail: string) => ({ status, protocol, detail });
   const ready = (respond: Responder) => ({ status: 'ready' as const, protocol, respond });
+  if (kind === 'antigravity') {
+    return rejected('unsupported', 'Antigravity 可通过本地 MCP 协作。当前 agy 尚未验证无工具、无插件的临时只读执行。');
+  }
   // Each OpenCode check boots an empty home to verify the CLI and model separately.
   const check = AbortSignal.any([signal, AbortSignal.timeout(kind === 'opencode' ? 35_000 : 15_000)]);
   const turn = () => AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
@@ -42,12 +45,18 @@ export async function openExecutor(kind: ExecutorKind, signal: AbortSignal, runt
     if (kind === 'dsh') {
       env.DSH_HOME = hostHome ?? process.env.DSH_HOME ?? path.join(homedir(), '.dsh');
       const child = fileURLToPath(new URL('./dsh-llm.js', import.meta.url));
-      const invoke = async (content?: string) => JSON.parse(await run(child, env, [executable],
-        content === undefined ? check : turn(), content === undefined ? '' : JSON.stringify({ consultation: content }), kind));
+      const invoke = async (content?: ConsultationInput, save = false) => JSON.parse(await run(child, env,
+        save ? [executable, '--client-session'] : [executable],
+        content === undefined ? check : turn(), content === undefined ? '' : modelInput(content), kind));
       const result = await invoke();
       if (result.status === 'model_required') return rejected('model_required', '请在 DSH 中选择默认模型并完成授权。');
       if (result.status !== 'ready') return rejected('unsupported', '需要支持独立模型服务的 DSH npm 安装和可解析的模型配置。');
-      return ready(async content => validAnswer((await invoke(content)).answer));
+      return ready(async (content, mode, saved) => {
+        const reply = await invoke(content, mode === 'client');
+        const answer = validAnswer(reply.answer);
+        if (mode === 'client') saved?.(reply.sessionSaved === true, reply.sessionId);
+        return answer;
+      });
     }
     if (kind === 'claudecode') {
       if (hostHome || process.env.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = hostHome || process.env.CLAUDE_CONFIG_DIR;
@@ -62,16 +71,20 @@ export async function openExecutor(kind: ExecutorKind, signal: AbortSignal, runt
         return '{}';
       });
       if (JSON.parse(auth).loggedIn !== true) return rejected('model_required', '请先登录 Claude Code。');
-      return ready(async content => {
-        const result = JSON.parse(await run(executable, env, claudeFlags, turn(), JSON.stringify({ consultation: content }), kind));
+      return ready(async (content, mode, saved) => {
+        const args = mode === 'client' ? claudeFlags.filter(arg => arg !== '--no-session-persistence') : claudeFlags;
+        const result = JSON.parse(await run(executable, env, args, turn(), modelInput(content), kind));
         if (result.type !== 'result' || result.subtype !== 'success' || result.is_error !== false) {
           throw new Error('claude_incomplete');
         }
-        return validAnswer(result.result);
+        const answer = validAnswer(result.result);
+        if (mode === 'client' && result.session_id) saved?.(true, result.session_id);
+        return answer;
       });
     }
-    const result = await openOpenCode(executable, signal, check, hostHome);
-    return result.status === 'ready' ? ready(async content => validAnswer(await result.respond(content))) : { protocol, ...result };
+    const result = await openOpenCode(executable, signal, check, hostHome, openCodeDb);
+    return result.status === 'ready' ? ready(async (content, mode, saved) =>
+      validAnswer(await result.respond(content, mode, saved))) : { protocol, ...result };
   } catch {
     signal.throwIfAborted();
     return rejected('unavailable', check.aborted ? '执行器检查超时，请稍后重试。' : '无法启动执行器，请检查安装路径、登录状态和版本。');

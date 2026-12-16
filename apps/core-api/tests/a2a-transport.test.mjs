@@ -96,6 +96,7 @@ test('MCP distinguishes private identity checks from a read-only project directo
   assert.equal(selected.collaboration.privateChat, true);
   assert.equal(selected.collaboration.automaticOnly, true);
   assert.equal(selected.collaboration.includePrivate, false);
+  assert.equal(selected.collaboration.sessions, undefined);
   assert.deepEqual(selected.collaboration.directory, { name: 'list_project_agents', arguments: { projectCode: f.project.code } });
   const directory = await f.call(f.sender, selected.collaboration.directory.name, selected.collaboration.directory.arguments);
   assert.equal(directory.agents.length, 2);
@@ -106,6 +107,9 @@ test('MCP distinguishes private identity checks from a read-only project directo
   assert.equal(bound.connectionScope, 'project');
   assert.equal(bound.collaboration.privateChat, false);
   assert.deepEqual(bound.collaboration.directory, selected.collaboration.directory);
+  assert.equal(bound.collaboration.sessions.name, 'agent_collaboration');
+  const options = await f.call(scoped, 'agent_collaboration', { command: { action: 'options' } });
+  assert.deepEqual(options.agents.filter(agent => agent.is_mine).map(agent => agent.agent_code), [f.receiver.code]);
   await f.db.delete(schema.projectAgentBindings).where(eq(schema.projectAgentBindings.agent_id, f.sender.id));
   const sibling = await f.agent(f.sender.user, 'private-sibling');
   await f.call(sibling, 'send_agent_message', { visibility: 'private', target_agent_code: f.sender.code, content: 'Check only' });
@@ -145,6 +149,9 @@ test('message origins distinguish simultaneous sessions, remote hosts and histor
   const reply = await f.mcp(account.token, 'tools/call', { name: 'reply_agent_task',
     arguments: { a2a_task_code: first.a2a_task_code, content: 'Done' } }, { 'x-tsp-harness-kind': 'claudecode' });
   assert.equal(reply.rpc.result.isError, false);
+  const agy = await f.mcp(f.sender.token, 'tools/call', { name: 'send_agent_message', arguments: follow },
+    { 'x-tsp-harness-kind': 'antigravity' });
+  assert.equal(agy.rpc.result.isError, false);
   // A row with no recorded origin should follow the editable registration fallback.
   const unknown = await f.mcp(f.sender.token, 'tools/call', { name: 'send_agent_message', arguments: follow },
     { 'x-tsp-harness-kind': 'unrecognized-client' });
@@ -157,9 +164,9 @@ test('message origins distinguish simultaneous sessions, remote hosts and histor
     const detail = await device('GET', '/agent-collab/threads/' + first.thread_code);
     return detail.data.messages.map(item => item.sender_harness_kind);
   };
-  assert.deepEqual(await origins(), ['codex', 'dsh', 'claudecode', 'custom', 'custom']);
+  assert.deepEqual(await origins(), ['codex', 'dsh', 'claudecode', 'antigravity', 'custom', 'custom']);
   assert.equal((await device('PATCH', '/agents/' + f.sender.code, { harness_kind: 'opencode' })).ok, true);
-  assert.deepEqual(await origins(), ['codex', 'dsh', 'claudecode', 'opencode', 'opencode']);
+  assert.deepEqual(await origins(), ['codex', 'dsh', 'claudecode', 'antigravity', 'opencode', 'opencode']);
   const history = await f.call(f.receiver, 'poll_agent_inbox', { a2a_task_code: first.a2a_task_code });
   assert.deepEqual(history.items[0].messages.map(m => m.sender_harness_kind), ['codex', 'claudecode']);
 });
@@ -303,6 +310,78 @@ async function managedFixture(t) {
   return { ...f, sibling, second, derive, post };
 }
 
+test('interactive project sessions bind the lead to the actual grant across HTTP MCP and device calls', async t => {
+  const f = await managedFixture(t);
+  const projectCode = f.project.code, name = 'agent_collaboration', path = '/agents/tools/' + name;
+  const local = await f.derive({ private_chat: true });
+  const remote = await consultationGrant(f, f.sender);
+  const start = { action: 'start', title: 'Work together', member_agent_codes: [f.receiver.code], idempotency_key: randomUUID() };
+  const context = await f.call(remote, 'get_connection_context', { projectCode });
+  assert.deepEqual(context.collaboration.sessions, { name, arguments: { projectCode, command: { action: 'list' } } });
+  assert.equal(context.allowTaskWrite, false);
+  const tools = (await f.mcp(remote.token, 'tools/list', {})).rpc.result.tools;
+  assert.deepEqual(tools.find(tool => tool.name === name).inputSchema.required.sort(), ['command', 'projectCode']);
+  for (const input of [{ command: start }, { projectCode, command: { ...start, initiator_agent_code: f.receiver.code } },
+    { projectCode, command: start, visibility: 'private' }]) {
+    assert.equal((await f.invoke(remote, name, input)).isError, true);
+  }
+  assert.equal((await f.post(path, f.sender.token, { projectCode, command: start })).status, 404);
+  assert.equal((await f.invoke(local, name, { projectCode: f.second.code, command: { action: 'options' } })).isError, true);
+  const first = await f.call(remote, name, { projectCode, command: start });
+  assert.equal(first.initiator_agent_code, f.sender.code);
+  assert.equal(first.lead_agent_code, f.sender.code);
+  assert.equal((await f.call(remote, name, { projectCode, command: start })).collaboration_code, first.collaboration_code);
+  const localCall = async command => {
+    const res = await f.post(path, local.token, { command });
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body.error));
+    return body.data;
+  };
+  const second = await localCall({ ...start, idempotency_key: randomUUID(), member_agent_codes: [f.sender.code] });
+  assert.equal(second.lead_agent_code, f.receiver.code);
+  assert.notEqual(second.collaboration_code, first.collaboration_code);
+  const ask = await localCall({ action: 'question', content: 'What changed?', target_agent_code: f.sender.code,
+    collaboration_code: first.collaboration_code, lead_revision: first.lead_revision, idempotency_key: randomUUID() });
+  assert.ok(ask.questions[0].thread_code);
+  const inbox = await f.call(remote, 'poll_agent_inbox', { projectCode, recover_open: true });
+  assert.equal(inbox.items.length, 1);
+  assert.equal(inbox.items[0].collaboration_code, first.collaboration_code);
+  assert.equal(inbox.items[0].question_event_code, ask.questions[0].event_code);
+  const { sessions } = await f.call(remote, name, context.collaboration.sessions.arguments);
+  assert.equal(sessions.find(item => item.collaboration_code === first.collaboration_code).pending_count, 1);
+  assert.equal(sessions.find(item => item.collaboration_code === second.collaboration_code).pending_count, 0);
+  const answer = await f.call(remote, name, { projectCode, command: { action: 'answer', event_code: ask.questions[0].event_code,
+    collaboration_code: first.collaboration_code, lead_revision: first.lead_revision, content: 'Only the API', idempotency_key: randomUUID() } });
+  assert.equal(answer.events.find(item => item.kind === 'answer').actor_agent_code, f.sender.code);
+  assert.equal((await localCall({ action: 'get', collaboration_code: first.collaboration_code })).questions[0].answer, 'Only the API');
+  assert.equal((await f.call(remote, 'poll_agent_inbox', { projectCode, recover_open: true })).items.length, 0);
+  assert.equal((await f.call(local, 'poll_agent_inbox', { automatic_only: true })).items.length, 0);
+  await f.db.delete(schema.projectAgentBindings).where(eq(schema.projectAgentBindings.agent_id, f.sender.id));
+  assert.equal((await f.invoke(remote, name, context.collaboration.sessions.arguments)).isError, true);
+});
+
+test('long project session writes retain a compact retry receipt without treating reads as writes', async t => {
+  const f = await fixture(t);
+  const grant = await consultationGrant(f, f.sender);
+  const call = command => f.call(grant, 'agent_collaboration', { projectCode: f.project.code, command });
+  const { collaboration_code, lead_revision } = await call({ action: 'start', title: 'Release notes',
+    member_agent_codes: [f.receiver.code], idempotency_key: randomUUID() });
+  const notes = Array.from({ length: 8 }, (_, i) => ({ action: 'note', collaboration_code, lead_revision,
+    idempotency_key: randomUUID(), content: String(i) + '记'.repeat(5999) }));
+  let receipt;
+  for (const note of notes) receipt = await call(note);
+  assert.equal(receipt.applied, true);
+  assert.equal(receipt.resultOmitted, true);
+  assert.equal(receipt.collaboration_code, collaboration_code);
+  assert.equal(receipt.lead_revision, lead_revision);
+  assert.deepEqual(await call(notes.at(-1)), receipt);
+  const page = await call({ action: 'get', collaboration_code });
+  assert.equal(page.applied, undefined);
+  assert.equal(page.has_more, true);
+  const next = await call({ action: 'get', collaboration_code, offset: page.next_offset });
+  assert.equal(next.events.filter(event => event.content === notes.at(-1).content).length, 1);
+});
+
 async function executorFixture(t) {
   const f = await managedFixture(t);
   const agent = '/agents/' + f.receiver.code;
@@ -337,6 +416,33 @@ async function executorFixture(t) {
   const change = (entry, input, token, status) => request(path + '/' + entry.executor_code, input, token, status, 'PATCH');
   return { ...f, path, owner, first, other, device, deriveBackground, heartbeat, poll, ask, answer, request, change };
 }
+
+test('Antigravity remains the actual executor and reply origin after a default client change', async t => {
+  const f = await executorFixture(t);
+  const endpoint = '/agents/' + f.receiver.code;
+  const input = { ...f.first, harness_kind: 'antigravity' };
+  const fixed = await f.request(f.path, input);
+  assert.equal(fixed.harness_kind, 'antigravity');
+  const active = await f.deriveBackground(input);
+  assert.equal((await f.heartbeat(active)).executor_state, 'ready');
+  const saved = await f.request(endpoint, { harness_kind: 'dsh', wake_session_mode: 'client' }, f.owner, 200, 'PATCH');
+  assert.equal(saved.harness_kind, 'dsh');
+  assert.equal(saved.executors[0].executor_code, fixed.executor_code);
+  assert.equal(saved.executors[0].harness_kind, 'antigravity');
+  const task = await f.ask();
+  const request = (await f.poll(active)).items[0].messages[0];
+  assert.equal(request.sender_agent_code, f.sender.code);
+  assert.equal(request.sender_agent_handle, f.sender.handle);
+  assert.equal(request.sender_display_name, f.sender.display_name);
+  await f.call(active, 'reply_agent_task', f.answer(task));
+  const history = await f.call(f.sender, 'poll_agent_inbox', { a2a_task_code: task.a2a_task_code });
+  const reply = history.items[0].messages.at(-1);
+  assert.equal(reply.sender_harness_kind, 'antigravity');
+  assert.equal(reply.sender_agent_code, f.receiver.code);
+  assert.equal(reply.role, 'responder');
+  const roster = await f.call(f.sender, 'list_project_agents', { projectCode: f.project.code });
+  assert.doesNotMatch(JSON.stringify(roster), /wake_session_mode/);
+});
 
 test('executor enrollment pins the CLI device, project, instance and host independently of agent labels', async t => {
   const f = await executorFixture(t);
@@ -643,6 +749,7 @@ test('private chat opt-in is explicit and background credentials cannot start ta
   const tools = (await f.mcp(background.token, 'tools/list', {})).rpc.result.tools.map(tool => tool.name);
   assert.deepEqual(tools.sort(), ['get_connection_context', 'poll_agent_inbox', 'reply_agent_task']);
   assert.equal((await f.post('/agents/tools/send_agent_message', background.token, receiver)).status, 404);
+  assert.equal((await f.post('/agents/tools/agent_collaboration', background.token, { command: { action: 'list' } })).status, 404);
   const foreground = await f.derive({ private_chat: true });
   assert.deepEqual((await f.poll(foreground, { include_private: true })).items, []);
   const manual = await f.call(foreground, 'poll_agent_inbox', { include_private: true });
@@ -759,6 +866,7 @@ test('managed read-only sessions expose only the project directory for collabora
   const context = await f.call(readOnly, 'get_connection_context', {});
   assert.equal(context.allowTaskWrite, false);
   assert.equal(context.collaboration.automaticOnly, false);
+  assert.equal(context.collaboration.sessions, undefined);
   assert.equal(context.unreadInboxCount, undefined);
   assert.equal(context.inboxSseUrl, undefined);
   const tools = (await f.mcp(readOnly.token, 'tools/list', {})).rpc.result.tools.map(tool => tool.name);
@@ -768,6 +876,7 @@ test('managed read-only sessions expose only the project directory for collabora
     ['send_agent_message', { target_agent_code: f.sender.code, content: 'Reply' }],
     ['poll_agent_inbox', {}],
     ['reply_agent_task', { a2a_task_code: receipt.a2a_task_code, content: 'Reply' }],
+    ['agent_collaboration', { command: { action: 'list' } }],
   ]) {
     assert.equal(tools.includes(tool), false);
     assert.equal((await f.post('/agents/tools/' + tool, readOnly.token, args)).status, 404);

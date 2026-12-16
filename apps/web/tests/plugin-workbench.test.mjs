@@ -31,7 +31,7 @@ const published = {
 };
 
 const collabPath = '/plugins/platform/team-synergy-collab';
-const collabArtifacts = ['codex', 'claudecode', 'dsh'].map(host => ({
+const collabArtifacts = ['codex', 'claudecode', 'dsh', 'antigravity'].map(host => ({
   host, filename: `team-synergy-collab-${host}.${host === 'dsh' ? 'tgz' : 'zip'}`,
   installation_instructions: 'Use /inbox', sha256: 'a'.repeat(64), size_bytes: 512,
 }));

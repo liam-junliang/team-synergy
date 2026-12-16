@@ -27,6 +27,7 @@ async function setup(t, mode) {
     "if (process.argv.includes('--help')) { console.log('--ignore-user-config --ephemeral --sandbox --json --strict-config'); process.exit(0); }",
     "if (process.argv[2] === 'login') process.exit(0);",
     "await new Promise(r => setTimeout(r, 150));",
+    mode === 'invalid' ? "console.log(JSON.stringify({type:'thread.started',thread_id:'bad id'}));" : '',
     "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'binding answer'}}));",
     "console.log(JSON.stringify({type:'turn.completed'}));",
     "writeFileSync(" + JSON.stringify(path.join(directory, 'responded')) + ", '1');",
@@ -73,7 +74,8 @@ async function setup(t, mode) {
     return { ok: true, data: { agent, session_token: 'fixture-only', scope: data.scope, background_instance: data.background_instance, capabilities } };
   } };
   const selected = { choice: { id: randomUUID(), ...agent, instance: host }, host, dailyLimit: 1, check() {},
-    runtime: async () => ({ ...agent, project_bound: true }), scope: { directory, instanceId: 'f'.repeat(64), client,
+    runtime: async () => ({ ...agent, project_bound: true, wake_session_mode: ['invalid', 'missing'].includes(mode) ? 'client' : 'ephemeral' }),
+    scope: { directory, instanceId: 'f'.repeat(64), client,
       auth: { api_url: 'http://127.0.0.1:' + server.address().port } } };
   const binding = startBinding(selected, () => {});
   t.after(async () => {
@@ -86,6 +88,15 @@ async function setup(t, mode) {
   await until(() => state.claims === 1);
   return { binding, state, selected, heartbeat: () => timers.get(30_000)(), poll: () => timers.get(15_000)(),
     advance: () => t.mock.method(Date, 'now', () => now + 16 * 60_000) };
+}
+
+for (const mode of ['invalid', 'missing']) {
+  test('a successful reply with a ' + mode + ' history identifier does not claim a saved conversation', async t => {
+    const f = await setup(t, mode);
+    await until(() => f.state.replies === 1);
+    assert.equal(f.binding.health.sessionHistory, 'unconfirmed');
+    assert.equal(f.binding.health.clientConversation, undefined);
+  });
 }
 
 test('refresh probes reuse the preferred session and an authorization rejection stays stopped', async t => {
