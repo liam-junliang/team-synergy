@@ -21,6 +21,9 @@ export function hostLocation({ harness: requested, hostHome, background }: HostS
     throw new DomainError('agent_config_invalid', '宿主配置目录必须是有效绝对路径');
   }
   if (harness === 'claudecode' && hostHome && !background) throw new DomainError('agent_config_invalid', 'Claude Code 本地项目连接由宿主 CLI 管理');
+  if (harness === 'antigravity' && hostHome && background) {
+    throw new DomainError('agent_config_invalid', 'Antigravity 后台使用独立 ACP 配置。--host-home 仅用于本地 MCP。');
+  }
   const location = path.resolve(hostHome ?? (harness === 'codex' ? process.env.CODEX_HOME ?? path.join(homedir(), '.codex')
     : harness === 'dsh' ? process.env.DSH_HOME ?? path.join(homedir(), '.dsh')
     : harness === 'antigravity' ? path.join(homedir(), '.gemini', 'config')

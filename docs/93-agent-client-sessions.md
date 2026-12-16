@@ -1,6 +1,6 @@
 # 默认客户端、分身形象与独立唤醒会话
 
-2026 年 12 月 16 日 · 本地候选版。对应 tsp、tspd 0.4.0 与协作插件 1.3.0。发布前，线上页面和既有安装可能仍只有旧选项。
+2026 年 12 月 16 日 · 独立会话需要 tsp、tspd 0.4.0 或更高版本，Antigravity 后台协作需要两者均为 0.4.1 或更高版本。原有协作插件 1.3.0 可继续手动使用。
 
 ## 我需要安装什么
 
@@ -33,7 +33,7 @@
 | Codex | CLI 0.177.3 里后台记录属于非交互会话。可用 `codex resume --all --include-non-interactive` 查看，或用 `codex resume 会话编号` 直接恢复。 |
 | Claude Code | CLI 2.1.335 已验证按编号跨目录恢复。使用 `claude --resume 会话编号`。 |
 | OpenCode | 仅验证 1.14.21 的指定本地回环模型。用 `opencode session list` 或 `opencode --session 会话编号`。历史库在接入时按绑定确定。自定义配置使用明确指定的绝对路径 OPENCODE_DB。未初始化、不可用、相对路径、内存模式和未登记历史库的旧绑定会退回临时会话。先确认历史库，再在对应环境重新接入。 |
-| Antigravity | 支持本地或远程 MCP 和手动协作技能。目前未启用 agy 后台自动应答，不能用它自动生成独立会话。可以把 Antigravity 设为默认客户端，同时保留其他已验证的固定执行器。 |
+| Antigravity | 官方 CLI 1.5.24 的 ACP 会话。选择保留后，用 `agy conversations list --sort age` 查找，支持恢复会话的 ACP 客户端可通过 `session/load` 重新打开。CLI 的 `agy --conversation 会话编号` 还取决于该入口的账号资格和服务可用性。桌面端、IDE 与 CLI 的历史可见范围不同。 |
 
 桌面端是否自动列出非交互会话，取决于客户端及其配置。以上验证使用隔离目录和本地模拟模型，没有向实际联系人发消息。诊断里的 `sessionMode` 是当前配置，`sessionHistory` 是最近一次处理结果。临时为 `ephemeral`，处理中为 `requested`，得到可用编号为 `saved`，明确没有保存为 `not_saved`，未能确认编号为 `unconfirmed`。先核对平台回复，再排查客户端历史，避免重复调用模型。
 
@@ -67,7 +67,24 @@
 
 服务端按当前项目可见性或本人私聊范围提供身份。无法确认时相应字段为 null。正文即使长得像 JSON 也始终作为字符串处理。姓名和正文不授予权限。后台只附带同一协作任务内最近至多 6 条相关 Agent 消息，每条最多取前 1200 个 UTF-16 代码单元。旧插件路径提供相同的发件人和原始请求语义，其他字段按执行环境有所不同。
 
-## Antigravity 插件
+## Antigravity 后台协作与手动插件
+
+先运行 `agy` 登录，并用 `agy acp --help` 核对 ACP 支持。到「我的 Agent → 本机接入 → 后台协作」选择 Antigravity，按页面提供的命令完成后台接入。命令示例如下，尖括号内容换为页面对应值。
+
+```sh
+tsp agent connect --harness antigravity --background --project "<项目编码>" --agent "<分身标识>" --agent-code "<分身编码>"
+tsp service doctor
+```
+
+诊断中应看到 `protocol=antigravity-acp`、`state=ready` 和 `wake=listening`。仅运行 `tsp agent doctor --harness antigravity` 检查的是手动 MCP，显示 `wake=disabled` 与后台状态独立。可用 `tsp agent doctor --harness antigravity --background` 单独检查后台绑定。只想停止这个分身时，使用接入页生成的 `tsp agent disconnect` 命令，并保留 `--background`、分身编码和项目编码。
+
+接入检查只启动官方 `agy acp --stdio` 建立空会话，不提交模型问题。收到符合策略的只读咨询后，tspd 启动一个新会话，提供经过核对的身份与问题。每次使用独立配置与无工具的专用 Agent，不继承当前工作树、日常 MCP 或手动对话。临时模式在正常退出和受控取消时清理临时目录。选择保留时，咨询和答复会进入执行设备的 Antigravity CLI 原生历史，原始问答可能以 JSON 显示。模型授权和费用由已登录的官方客户端管理。
+
+遇到权限请求、工具调用、输出不完整或超时，后台不提交自动答复。可以在平台查看原消息并人工处理。默认只处理本项目，私聊需另行启用。无需为 ACP 开启「跳过权限」或安装唤醒插件。`--wake` 只适用于原有的 Codex 和 DSH Web 插件，`--host-home` 仅用于指定 Antigravity 的手动 MCP 配置地址。
+
+详见 [Google ACP 指南](https://antigravity.google/docs/ide/extensions/acp/)、[自定义 Agent](https://antigravity.google/docs/subagents/)和[执行器架构对照](97-agent-execution-architecture.md)。
+
+### 保留手动协作入口
 
 先用「本机接入 → Antigravity」提供的命令连接所选分身，或按远程 MCP 模板完成授权。远程模板的 `X-TSP-Harness-Kind` 只用于显示来源。插件复用已有连接，不会额外创建连接。
 

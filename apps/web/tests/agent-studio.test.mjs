@@ -322,7 +322,7 @@ test('gallery offers the client settings of the active agent and older records k
   assert.match(gallery, /tspd/);
   assert.match(gallery, /已绑定的执行器[\s\S]*未分组[\s\S]*CLI 历史[\s\S]*1\.14\.21[\s\S]*桌面端是否同步/);
   assert.match(gallery, /codex resume --all --include-non-interactive[\s\S]*tsp service doctor/);
-  assert.match(gallery, /Antigravity 通过 agy 接入本地 MCP，暂不支持后台自动唤醒/);
+  assert.match(gallery, /Antigravity.*agy conversations list/);
   function OpenClientSettings() {
     const [opened, setOpened] = useState(false);
     const workbench = fleet.AgentFleetWorkbench({ user, project, route, connection: noop });

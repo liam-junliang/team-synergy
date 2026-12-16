@@ -111,11 +111,12 @@ export function AgentConnectionWorkspace({ user, project, projects, discovery, r
 const backgroundRequirements = {
   codex: '请先登录 Codex CLI。',
   claudecode: '请先登录 Claude Code CLI。',
+  antigravity: '请先登录 Antigravity CLI，确认支持 agy acp，并使用 0.4.1 或更高版本的 tsp 和 tspd。',
   dsh: '请使用 npm 安装的 DSH，选好默认模型并完成授权。无需打开网页。',
   opencode: '目前仅支持在 opencode.json 中显式配置的免密本机回环 OpenAI 兼容模型。',
 };
 
-function QuickAgentConnection({ agent, projectCode, handle, addresses, background: requestedBackground, onBackgroundChange }: {
+function QuickAgentConnection({ agent, projectCode, handle, addresses, background, onBackgroundChange }: {
   agent: NonNullable<ConnectionTarget['agent']>; projectCode: string; handle: string; addresses: string;
   background: boolean; onBackgroundChange: (enabled: boolean) => void;
 }) {
@@ -123,8 +124,6 @@ function QuickAgentConnection({ agent, projectCode, handle, addresses, backgroun
   const [wake, setWake] = useState(false);
   const [privateChat, setPrivateChat] = useState(false);
   const [role, setRole] = useState<AgentExecutorRole | 'default'>('default');
-  const mcpOnly = harness === 'antigravity';
-  const background = requestedBackground && !mcpOnly;
   const canWake = !background && (harness === 'codex' || harness === 'dsh');
   const primary = background && agent.executors?.find(item => item?.project_code === projectCode && (item.role === 'fixed' || item.role === 'preferred'));
   const hostFlags = '--harness ' + harness + (background ? ` --background --project ${projectCode} --agent-code ${agent.agent_code}` : '');
@@ -141,8 +140,8 @@ function QuickAgentConnection({ agent, projectCode, handle, addresses, backgroun
       <button type="button" name="local_mcp" aria-pressed={!background} onClick={() => {
         if (background) { resetOptions(); onBackgroundChange(false); }
       }}>{t('本地 MCP')}</button>
-      <button type="button" name="background" disabled={mcpOnly} className="disabled:cursor-not-allowed disabled:opacity-50" aria-pressed={background} onClick={() => {
-        if (!mcpOnly && !background) { resetOptions(); onBackgroundChange(true); }
+      <button type="button" name="background" aria-pressed={background} onClick={() => {
+        if (!background) { resetOptions(); onBackgroundChange(true); }
       }}>{t('后台协作')}</button>
     </div> : <p className="ui-help">{t('当前平台暂未提供后台协作。可继续使用本地 MCP。')}</p>}
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -150,16 +149,16 @@ function QuickAgentConnection({ agent, projectCode, handle, addresses, backgroun
       <label className="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-2 text-sm font-medium text-slate-700 sm:w-auto sm:grid-cols-[auto_9rem]">
         {t('Agent 客户端')}
         <select name="local_harness" className="form-control min-w-0" value={harness} onChange={event => {
-          const next = event.target.value as typeof harness;
-          if (next === 'antigravity' && background) onBackgroundChange(false);
-          setHarness(next);
+          setHarness(event.target.value as typeof harness);
           resetOptions();
         }}>
           {localHarnesses.map(item => <option key={item.value} value={item.value}>{!background && item.value === 'dsh' ? 'DSH Web' : item.label}</option>)}
         </select>
       </label>
     </div>
-    {mcpOnly && <p role="status" className="ui-help">{t('Antigravity 通过 agy 接入本地 MCP，暂不支持后台自动唤醒。')}</p>}
+    {harness === 'antigravity' && Array.isArray(agent.executors) && !background && <p role="status" className="ui-help">
+      {t('Antigravity 的本地 MCP 用于手动协作。要自动应答只读咨询，请选择「后台协作」。')}
+    </p>}
     <p className="text-sm leading-6 text-slate-700 [overflow-wrap:anywhere]">{background
       ? <>{t(backgroundRequirements[harness])} {t('在任意目录运行即可启动后台服务，无需 MCP。')}</>
       : t('在项目目录运行。CLI 和本地 MCP 共用设备登录，首次使用会引导你授权。')}</p>

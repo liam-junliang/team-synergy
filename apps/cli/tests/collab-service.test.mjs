@@ -122,6 +122,31 @@ async function fixture(t) {
   return { home, host, cwd, connect, invoke, run, events, state, answers, calls, login, env, runtime };
 }
 
+test('Antigravity background replies through ACP while the managed MCP and local workspace remain untouched', async t => {
+  const f = await fixture(t);
+  f.state.preserve = true;
+  writeFileSync(f.runtime, readFileSync(new URL('./fixtures/antigravity-acp.mjs', import.meta.url)));
+  const flags = ['--harness', 'antigravity', '--background', '--agent-code', luke.agent_code, '--project', project];
+  const connected = await f.invoke('agent', 'connect', ...flags, '--agent', luke.handle, '--runtime', f.runtime);
+  assert.equal(connected.protocol, 'antigravity-acp');
+  assert.equal(connected.role, 'fixed');
+  await until(() => f.answers.length === 1);
+  assert.equal(f.answers[0].content, 'Nova 收到');
+  assert.equal(f.answers[0].auto_reply_to, 'Q'.repeat(20));
+  assert.equal(f.events.find(x => x.route.endsWith('/executors')).body.harness_kind, 'antigravity');
+  assert.equal(f.events.find(x => x.route.endsWith('/derive')).body.harness_kind, 'antigravity');
+  const doctor = await f.invoke('agent', 'doctor', ...flags);
+  assert.equal(doctor.sessionHistory, 'saved');
+  assert.equal(doctor.usedToday, 1);
+  assert.equal(doctor.wake, 'listening');
+  assert.equal(doctor.lastClientSession.resume, 'agy --conversation ec19545b-0b2e-4fb7-bea3-73dabc8bc421');
+  assert.doesNotMatch(JSON.stringify(doctor), /DSH_HOME|private-question|device-fixture|scoped-@/);
+  assert.deepEqual(readdirSync(f.cwd), []);
+  assert.equal(existsSync(path.join(f.home, 'agent-instances')), false);
+  assert.equal(existsSync(path.join(f.env.USERPROFILE, '.gemini', 'config', 'mcp_config.json')), false);
+  assert.equal((await f.invoke('agent', 'disconnect', ...flags)).disconnected, true);
+});
+
 test('a missing or mismatched tspd fails preflight before registering a route or stopping the old service', async t => {
   const { installedServiceEntry } = await import('../dist/collab-service.js');
   const root = mkdtempSync(path.join(tmpdir(), 'tsp-service-package-'));
