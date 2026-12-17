@@ -234,6 +234,60 @@ test('task ownership filters eligible agents without preventing the lead from ha
   assert.deepEqual(actions.eligibleAgents(session, { ...task, assignee_user_code: 'OTHER' }), members.slice(2));
 });
 
+test('a roundtable uses only selected recipients, an explicit own relay and a single retry key', () => {
+  const request = actions.sessionAttempt();
+  const fields = new FormData();
+  fields.set('content', '  @Luke is quoted. What do you think?  ');
+  fields.append('recipients', partner);
+  fields.append('recipients', thirdAgent);
+  fields.append('recipients', partner);
+  const input = () => request(actions.sessionAction(session, { action: 'roundtable' }, fields));
+  const human = input();
+  assert.deepEqual(human.target_agent_codes, [partner, thirdAgent]);
+  assert.equal(human.content, '@Luke is quoted. What do you think?');
+  assert.ok(!('via_agent_code' in human) && !('actor_agent_code' in human) && !('assignment_code' in human));
+  assert.deepEqual(contracts.AgentCollaborationActionSchema.parse(human), human);
+  fields.set('via', lead);
+  fields.set('assignment', assignment.assignment_code);
+  const forwarded = input();
+  assert.equal(forwarded.via_agent_code, lead);
+  assert.equal(forwarded.assignment_code, assignment.assignment_code);
+  assert.deepEqual(contracts.AgentCollaborationActionSchema.parse(forwarded), forwarded);
+  assert.notEqual(forwarded.idempotency_key, human.idempotency_key);
+  assert.equal(input().idempotency_key, forwarded.idempotency_key);
+  fields.delete('recipients');
+  assert.equal(contracts.AgentCollaborationActionSchema.safeParse(input()).success, false);
+  assert.equal(actions.roundtableSelectionAvailable(session, user.code, [partner, thirdAgent], lead), true);
+  assert.equal(actions.roundtableSelectionAvailable(session, user.code, [partner], ''), true);
+  assert.equal(actions.roundtableSelectionAvailable(session, user.code, [partner], partner), false);
+  assert.equal(actions.roundtableSelectionAvailable(session, user.code, [partner], thirdAgent), false);
+  assert.equal(actions.roundtableSelectionAvailable(session, 'OTHER', [partner], lead), false);
+  assert.equal(actions.roundtableSelectionAvailable({ ...session, members: members.slice(0, 2) }, user.code, [partner, thirdAgent], lead), false);
+});
+
+test('roundtable recipients remain distinct from the human author and the explicitly chosen relay', () => {
+  const renderFields = (via, recipients) => renderToStaticMarkup(createElement(forms.RoundtableFields, {
+    session, user, via, recipients, setVia() {}, setRecipients() {},
+  }));
+  const pending = renderFields('', [thirdAgent, partner]);
+  assert.match(pending, /已选 2 位/);
+  assert.match(pending, /仅记录待办，等待人工答复/);
+  assert.match(pending, /通过 Luke 转交只读咨询/);
+  assert.doesNotMatch(pending, /通过 Nova 转交|可能消耗一次模型额度/);
+  const relayed = renderFields(lead, [thirdAgent, partner]);
+  assert.match(relayed, /负责转交/);
+  assert.match(relayed, /每位被点名的分身可能消耗一次模型额度/);
+  assert.equal(relayed.match(/type="checkbox"/g)?.length, 3);
+  assert.equal(relayed.match(/checked=""/g)?.length, 2);
+  try {
+    i18n.setLocale('en-US', false);
+    assert.doesNotMatch(renderFields(lead, [partner]), /[\u4e00-\u9fff]/);
+    assert.doesNotMatch(renderFields('', [partner]), /[\u4e00-\u9fff]/);
+  } finally {
+    i18n.setLocale('zh-CN', false);
+  }
+});
+
 test('session requests use the same-origin project-scoped contract and only post explicit commands', async context => {
   const root = '/api/agent-collab/sessions';
   const path = root + '/' + sessionCode;
@@ -270,6 +324,35 @@ const event = { event_code: '8123456789ABCDEFGHJK', kind: 'question', actor_user
   assignment_code: assignment.assignment_code, affected_assignment_codes: [], created_at: timestamp };
 const question = { ...event, state: 'pending', can_answer: true, can_resolve: true, can_reopen: false, can_escalate: true,
   escalated: false, thread_code: null, answer: null };
+
+test('the shared discussion interleaves public voices, shows one question, and keeps each individual reply actionable', () => {
+  const messages = { ...detail, agentSessionPanel: 'messages' };
+  const post = { ...event, event_code: 'RT', kind: 'roundtable', content: 'Where should we run this?', target_agent_code: null,
+    target_agent_codes: [partner, thirdAgent], via_agent_code: lead };
+  const target = { ...question, content: post.content, event_code: 'QM', roundtable_event_code: 'RT', target_agent_code: partner, thread_code: 'FOR_MIA' };
+  const other = { ...target, event_code: 'QN', target_agent_code: thirdAgent, state: 'answered', answer: 'Run in the client',
+    can_answer: false, thread_code: 'FOR_NOVA' };
+  const events = [
+    { ...event, kind: 'note', event_code: 'N1', target_agent_code: null, content: 'A public note' },
+    post,
+    { ...event, kind: 'note', event_code: 'N2', actor_agent_code: lead, target_agent_code: null, content: 'Add Windows' },
+    { ...event, kind: 'answer', event_code: 'A', actor_agent_code: thirdAgent, parent_event_code: 'QN', content: other.answer },
+    { ...event, kind: 'decision', event_code: 'D', content: 'Try a pilot' },
+  ];
+  const selected = { ...session, questions: [target, other], events };
+  const html = render(messages, { selected });
+  assert.equal(html.match(/Where should we run this\?/g)?.length, 1);
+  assert.equal(html.match(/Run in the client/g)?.length, 1);
+  assert.match(html, /A public note[\s\S]*Liam[\s\S]*Luke[\s\S]*@Mia[\s\S]*@Nova[\s\S]*Where should we run this\?[\s\S]*Add Windows[\s\S]*Nova[\s\S]*Run in the client[\s\S]*Try a pilot/);
+  assert.match(html, /待答复[\s\S]*thread=FOR_MIA[\s\S]*答复<\/button>[\s\S]*已答复[\s\S]*thread=FOR_NOVA/);
+  assert.equal(html.match(/>答复<\/button>/g)?.length, 1);
+  assert.equal(html.match(/>标为已解决<\/button>/g)?.length, 2);
+  assert.match(html, /圆桌提问/);
+  assert.doesNotMatch(render(messages, { selected, locale: 'en-US' }), /[\u4e00-\u9fff]/);
+  const closed = render(messages, { selected: { ...selected, status: 'closed', can_write: false } });
+  assert.match(closed, /Add Windows[\s\S]*Run in the client/);
+  assert.doesNotMatch(closed, /答复<\/button>|标为已解决<\/button>|交给本场负责人<\/button>|圆桌提问<\/button>/);
+});
 
 test('directed questions show the real human author and target without claiming a client was woken', () => {
   const messages = { ...detail, agentSessionPanel: 'messages' };

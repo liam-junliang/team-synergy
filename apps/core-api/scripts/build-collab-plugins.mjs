@@ -6,7 +6,7 @@ import { hostFiles } from './collab-plugin/host-files.js';
 import { writeNpmTarball, writeZip } from './diagram-design/archives.mjs';
 
 const plugin = 'team-synergy-collab';
-const version = '1.3.0';
+const version = '1.4.0';
 const defaultOutput = fileURLToPath(new URL('../dist/collab-plugins/', import.meta.url));
 const skillDirectory = new URL(`../../../skills/${plugin}/`, import.meta.url);
 const license = 'LICENSE';

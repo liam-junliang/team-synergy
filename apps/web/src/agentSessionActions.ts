@@ -6,7 +6,7 @@ import { agentSessionKey, getAgentSessionOptions } from './agentNetworkApi';
 import { t } from './i18n';
 
 export type SessionOperation =
-  | { action: 'invite' | 'transfer' | 'accept_transfer' | 'decline_transfer' | 'cancel_transfer' | 'decision' | 'close' }
+  | { action: 'invite' | 'transfer' | 'accept_transfer' | 'decline_transfer' | 'cancel_transfer' | 'decision' | 'close' | 'roundtable' }
   | { action: 'offer'; taskCode?: string; previous?: AgentCollaborationAssignment }
   | { action: 'accept' | 'decline' | 'cancel_assignment' | 'report'; assignment: AgentCollaborationAssignment }
   | { action: 'note'; assignment?: AgentCollaborationAssignment }
@@ -23,6 +23,12 @@ export function optionsQuery(userCode: string, project: string) {
 
 export function availableMember(session: AgentCollaborationSummary, code: string) {
   return session.members.find(item => item.agent_code === code && item.available);
+}
+
+export function roundtableSelectionAvailable(session: AgentCollaborationSummary, userCode: string, recipients: string[], via: string) {
+  const relay = via && availableMember(session, via);
+  return (!via || (!!relay && relay.is_mine && relay.owner_user_code === userCode))
+    && recipients.every(code => code !== via && !!availableMember(session, code));
 }
 
 export function agentName(session: AgentCollaborationSummary, code: string) {
@@ -93,6 +99,12 @@ export function sessionAction(session: AgentCollaborationDetail, op: SessionOper
       return target_agent_code
         ? { ...command, ...assignment, action: 'question', target_agent_code, content }
         : { ...command, ...assignment, action, content };
+    }
+    case 'roundtable': {
+      const via = value('via');
+      const assignment = value('assignment');
+      return { ...command, action, content, target_agent_codes: [...new Set(fields.getAll('recipients').map(String))],
+        ...(via && { via_agent_code: via }), ...(assignment && { assignment_code: assignment }) };
     }
     case 'answer': return { ...command, action, event_code: op.question.event_code, content };
     case 'resolve': case 'reopen': case 'escalate':

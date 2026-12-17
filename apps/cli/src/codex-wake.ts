@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { A2A_MAX_JSON_BYTES, AgentHandleSchema, PublicCodeSchema, type AgentRuntime } from '@team-synergy/contracts';
+import { A2A_MAX_JSON_BYTES, AgentHandleSchema, PublicCodeSchema, RoundtableContextSchema, type AgentRuntime } from '@team-synergy/contracts';
 import { prepareCodexResponder } from './codex-responder.js';
 
 export type CodexWakeState = 'starting' | 'listening' | 'responding' | 'replied' | 'manual' | 'unsupported' | 'unavailable' | 'stopped';
@@ -20,8 +20,9 @@ type PreviousMessage = { role: 'requester' | 'responder'; sender: Sender; conten
 const sessionHeader = z.object({
   collaboration_code: PublicCodeSchema, question_event_code: PublicCodeSchema,
   lead_agent_code: PublicCodeSchema, lead_revision: z.int().positive(),
-  project_code: PublicCodeSchema, task_code: PublicCodeSchema.nullable(),
-});
+  project_code: PublicCodeSchema, task_code: PublicCodeSchema.nullable(), roundtable: RoundtableContextSchema.optional(),
+}).refine(header => !header.roundtable || (header.roundtable.collaboration_code === header.collaboration_code &&
+  header.roundtable.question_event_code === header.question_event_code));
 export type Consultation = {
   task: string; code: string; thread?: string; sender: Sender; content: string; history: PreviousMessage[];
   session?: z.infer<typeof sessionHeader>;
@@ -34,6 +35,7 @@ const page = z.object({
 });
 const consultation = z.object({
   thread_code: PublicCodeSchema.optional(),
+  roundtable: z.unknown().optional(),
   a2a_task_code: PublicCodeSchema, task_kind: z.literal('readonly_consult'),
   state: z.enum(['submitted', 'working']), gate_status: z.enum(['not_required', 'approved']),
   inbound_policy: z.enum(['auto_readonly', 'confirm_write']), messages: z.array(z.unknown()),
@@ -135,8 +137,9 @@ export function startConsultationWake({ call, runtime, hostHome, automaticOnly, 
       if (!history.has_more) {
         const request = latest(item.data);
         if (next || request?.code !== code) return;
-        // A handoff can change the lead after claim. Project only the six fields from this verified readback.
+        // The claim can predate a handoff or other participants' replies. Only trust the verified final readback.
         const session = sessionHeader.safeParse(history.items[0]);
+        if (!session.success && item.data.roundtable !== undefined) return;
         return { ...request, history: prior, ...(session.success && { session: session.data }) };
       }
       // The server anchors history at the last delivered message. Never follow a foreign or repeated cursor.

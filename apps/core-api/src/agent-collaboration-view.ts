@@ -46,6 +46,9 @@ async function scopedSessionContext(tx: AgentTx, actor: Actor, project: CollabPr
   if (write?.action === 'start') {
     explicit.add(write.initiator_agent_code);
     for (const code of write.member_agent_codes) explicit.add(code);
+  } else if (write?.action === 'roundtable') {
+    for (const code of write.target_agent_codes) explicit.add(code);
+    if (write.via_agent_code) explicit.add(write.via_agent_code);
   } else if (write && 'target_agent_code' in write) explicit.add(write.target_agent_code);
   const requested = explicit.size ? sql`a.code in (${sql.join([...explicit].map(code => sql`${code}`), sql`,`)})` : sql`false`;
   const joined = write && write.action !== 'start' ? sql`exists(select 1 from agent_collaborations s
@@ -105,6 +108,7 @@ function questionsFor(events: Event[], threads: Map<string, string>, lead: strin
       origins.set(e.event_code, e);
       questions.set(e.event_code, {
         event_code: e.event_code, assignment_code: e.assignment_code, target_agent_code: e.target_agent_code,
+        ...(e.parent_event_code && { roundtable_event_code: e.parent_event_code }),
         content: e.content, state: 'pending', escalated: false, thread_code: threads.get(e.event_code) ?? null,
         answer: null, can_answer: false, can_resolve: false, can_reopen: false, can_escalate: false,
       });
@@ -167,8 +171,21 @@ function sessionView(ctx: SessionContext, row: SessionRow, memberCodes: string[]
   const checked = new Map<string, Set<string>>();
   const threads = new Map<string, string>();
   const events: Event[] = [];
+  const posts = new Map<string, Event>();
   for (const { id: _id, session_id: _session, thread_code, reply, ...event } of history) {
     if (thread_code) threads.set(event.event_code, thread_code);
+    if (event.kind === 'roundtable') {
+      event.via_agent_code = event.target_agent_code;
+      event.target_agent_code = null;
+      event.target_agent_codes = [];
+      posts.set(event.event_code, event);
+    }
+    if (event.kind === 'question' && event.parent_event_code && event.target_agent_code) {
+      const post = posts.get(event.parent_event_code);
+      if (!post) throw new Error('Roundtable post missing');
+      post.target_agent_codes?.push(event.target_agent_code);
+      event.content = post.content;
+    }
     events.push(event);
     if (reply) events.push(reply);
     if (event.kind === 'decision') for (const code of event.affected_assignment_codes) {
@@ -214,7 +231,9 @@ function sessionView(ctx: SessionContext, row: SessionRow, memberCodes: string[]
   if (can_close && assignments.some(a => a.state === 'reported')) pending_count++;
   if (history.some(e => e.reply)) events.sort((a,b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
   const summary: Summary = { ...session, members, task_count: new Set(jobs.map(j => j.task_code)).size, pending_count };
-  const detail: Detail = { ...summary, assignments, events, questions, can_write, can_manage, can_transfer,
+  // Per-person receipts stay addressable in questions, but never repeat the public post in the chat.
+  const timeline = posts.size ? events.filter(e => e.kind !== 'question' || !e.parent_event_code) : events;
+  const detail: Detail = { ...summary, assignments, events: timeline, questions, can_write, can_manage, can_transfer,
     can_accept_transfer, can_cancel_transfer, can_close };
   return { id: BigInt(id), summary, detail, jobs, history };
 }
@@ -284,7 +303,7 @@ async function readSessions(ctx: SessionContext, filter: { code?: string; task?:
       case when m.id is not null then jsonb_build_object(
         'event_code',m.code,'kind','answer','content',${filter.code ? sql`m.content` : sql`''::text`},
         'actor_user_code',ru.code,'actor_display_name',ru.display_name,'actor_agent_code',r.code,
-        'target_agent_code',a.code,'assignment_code',j.code,'parent_event_code',coalesce(p.code,e.code),
+        'target_agent_code',a.code,'assignment_code',j.code,'parent_event_code',case when e.kind='question' then e.code else coalesce(p.code,e.code) end,
         'affected_assignment_codes','[]'::jsonb,'created_at',m.created_at) end reply
     from agent_collaboration_events e join users u on u.id=e.actor_principal_id
     left join registered_agents a on a.id=e.actor_agent_id left join registered_agents r on r.id=e.target_agent_id
@@ -299,7 +318,7 @@ async function readSessions(ctx: SessionContext, filter: { code?: string; task?:
       order by msg.id desc limit 1
     ) m on true
     where e.collaboration_id in (${ids})
-    ${filter.code ? sql`` : sql`and e.kind in ('question','answer','resolve','reopen','escalate','decision','acknowledge','accept_transfer')`}
+    ${filter.code ? sql`` : sql`and e.kind in ('roundtable','question','answer','resolve','reopen','escalate','decision','acknowledge','accept_transfer')`}
     order by e.id`));
   return sessions.map(s => sessionView(ctx, s, (members.get(s.id) ?? []).map(m => m.agent_code),
     jobs.get(s.id) ?? [], history.get(s.id) ?? []));

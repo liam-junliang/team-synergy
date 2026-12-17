@@ -9,6 +9,8 @@ const start = { title: z.string().trim().min(1).max(200), member_agent_codes: co
 const command = { collaboration_code: code, lead_revision: z.number().int().positive(), idempotency_key };
 const assignment = { ...command, assignment_code: code };
 const followUp = { ...command, event_code: code };
+const roundtable = z.strictObject({ ...command, action: z.literal('roundtable'), assignment_code: code.optional(),
+  target_agent_codes: codes.min(1), content });
 
 export const CreateAgentCollaborationSchema = z.strictObject({ project_code: code, initiator_agent_code: code, ...start });
 export type CreateAgentCollaboration = z.infer<typeof CreateAgentCollaborationSchema>;
@@ -37,7 +39,8 @@ const accept = z.strictObject({ ...assignment, action: z.literal('accept') });
 
 // A human can select one of their own agents or consent to a proposed assignment.
 // A bound client always acts as itself and cannot supply a different sender.
-export const AgentCollaborationActionSchema = z.discriminatedUnion('action', [...actions, accept]);
+export const AgentCollaborationActionSchema = z.discriminatedUnion('action', [...actions, accept,
+  roundtable.extend({ via_agent_code: code.optional() })]);
 export type AgentCollaborationAction = z.infer<typeof AgentCollaborationActionSchema>;
 export const AgentCollaborationToolInputSchema = z.strictObject({
   projectCode: code.optional(),
@@ -46,6 +49,7 @@ export const AgentCollaborationToolInputSchema = z.strictObject({
     z.strictObject({ action: z.literal('list'), task_code: code.optional(), offset }),
     z.strictObject({ action: z.literal('get'), collaboration_code: code, offset }),
     z.strictObject({ action: z.literal('start'), ...start }),
+    roundtable,
     ...actions,
   ]),
 });
@@ -118,6 +122,9 @@ export interface AgentCollaborationEvent {
   actor_display_name: string;
   actor_agent_code: string | null;
   target_agent_code: string | null;
+  /** A single public post, with a separate question/receipt for each mentioned member. */
+  target_agent_codes?: string[];
+  via_agent_code?: string | null;
   assignment_code: string | null;
   parent_event_code: string | null;
   affected_assignment_codes: string[];
@@ -125,6 +132,7 @@ export interface AgentCollaborationEvent {
 }
 export interface AgentCollaborationQuestion {
   event_code: string;
+  roundtable_event_code?: string | null;
   assignment_code: string | null;
   target_agent_code: string;
   content: string;

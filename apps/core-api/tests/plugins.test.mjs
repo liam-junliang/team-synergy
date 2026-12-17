@@ -154,7 +154,7 @@ test('a project can publish and retrieve the Antigravity collaboration skill for
   const bytes = readFileSync(new URL(file.filename, directory));
   const candidate = data(await request(c, member, 'POST', '/plugins', {
     scope_type: 'project', project_code: c.project.code, kind: 'hosted',
-    release: { name: 'Agent collaboration', version: '1.3.0', targets: [{ host }] },
+    release: { name: 'Agent collaboration', version: '1.4.0', targets: [{ host }] },
   }));
   const target = `/plugins/${candidate.code}/versions/${candidate.revision}/targets/${host}`;
   data(await request(c, member, 'PUT', target + '/upload', bytes, {

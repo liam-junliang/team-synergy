@@ -4,7 +4,8 @@ import {
   AgentCollaborationActionSchema, type AgentCollaborationAction, type AgentCollaborationDetail as Session,
 } from '../../../packages/contracts/src/agent-collaboration';
 import { agentSessionKey, updateAgentSession } from './agentNetworkApi';
-import { agentLabel, agentName, assignmentReference, canApplyDecision, eligibleAgents, optionsQuery, sessionAction, sessionAttempt, type SessionOperation } from './agentSessionActions';
+import { agentLabel, agentName, assignmentReference, canApplyDecision, eligibleAgents, optionsQuery, roundtableSelectionAvailable,
+  sessionAction, sessionAttempt, type SessionOperation } from './agentSessionActions';
 import { agentFieldClass } from './AgentRegistrationFields';
 import type { AuthUser } from './api';
 import { ApiError, userFacingError } from './apiError';
@@ -24,7 +25,8 @@ const commands: Record<SessionOperation['action'], { title: string; hint: string
   decline: { title: '拒绝分工', hint: '拒绝后负责人可重新安排执行分身。', field: '原因（选填）', optional: true },
   cancel_assignment: { title: '取消分工', hint: '只取消这项协作分工。若已有正式任务在运行，请另行确认执行状态。', field: '原因（选填）', optional: true },
   report: { title: '汇报成果', hint: '向本场负责人说明交付内容和验证结果。正式验收仍在任务页进行。', field: '成果与验证依据' },
-  note: { title: '留言或提问', hint: '使用当前账号实名发布，项目成员可见。网页提问只记录待办，不会自动唤醒客户端。', field: '留言内容' },
+  note: { title: '留言或提问', hint: '使用当前账号实名发布，项目成员可见。普通提问只记录待办，不会自动唤醒客户端。', field: '留言内容' },
+  roundtable: { title: '圆桌提问', hint: '以你的名字发布一条公开提问。所有成员都能阅读讨论，只有下方选中的分身需要回答。', field: '讨论问题' },
   answer: { title: '答复', hint: '由当前账号实名答复，提问者可在原帖核对。', field: '答复与依据' },
   resolve: { title: '标为已解决', hint: '确认已核对答复。正式任务状态保持不变。', field: '处理说明（选填）', optional: true },
   reopen: { title: '重新打开', hint: '保留原帖和答复记录，继续处理此问题。', field: '原因（选填）', optional: true },
@@ -54,6 +56,8 @@ export function AgentSessionAction({ user, session, operation, outdated, saved, 
   const [taskCode, setTaskCode] = useState(operation.action === 'offer' ? previous?.task_code ?? operation.taskCode ?? '' : '');
   const [noteAssignment, setNoteAssignment] = useState(operation.action === 'note' ? operation.assignment?.assignment_code ?? '' : '');
   const [target, setTarget] = useState('');
+  const [recipients, setRecipients] = useState<string[]>([]);
+  const [via, setVia] = useState('');
   const [affected, setAffected] = useState<string[]>([]);
   const choices = options.isSuccess && !options.isPaused ? options.data : undefined;
   const tasks = choices?.tasks.filter(task => task.can_offer) ?? [];
@@ -68,6 +72,7 @@ export function AgentSessionAction({ user, session, operation, outdated, saved, 
   const assignment = 'assignment' in operation ? operation.assignment : undefined;
   const staleTarget = target !== '' && !selected;
   const stale = outdated || !operationAvailable(session, operation)
+    || (action === 'roundtable' && !roundtableSelectionAvailable(session, user.code, recipients, via))
     || (noteAssignment !== '' && !session.assignments.some(item => item.assignment_code === noteAssignment && !item.issue))
     || affected.some(code => !session.assignments.some(item => item.assignment_code === code && canApplyDecision(item)));
   const mutation = useMutation({
@@ -87,11 +92,13 @@ export function AgentSessionAction({ user, session, operation, outdated, saved, 
     mutation.mutate(result.data);
   }
   const title = t(previous ? '重新提议分工' : config.title);
-  const label = action === 'note' ? t(selected ? '发布提问' : '发布留言') : title;
+  const label = action === 'note' ? t(selected ? '发布提问' : '发布留言')
+    : action === 'roundtable' ? t(via ? '发送给 {count} 位分身' : '发布提问', { count: recipients.length }) : title;
   const unavailable = needsOptions && !choices;
   return <WorkspaceFormDialog size="wide" title={title} description={t(config.hint)} dirty={dirty} onClose={close}
     pending={mutation.isPending} submitLabel={label} onSubmit={submit}
-    submitDisabled={stale || staleTarget || unavailable || (targetRequired && !selected) || (action === 'decision' && !affected.length)}>
+    submitDisabled={stale || staleTarget || unavailable || (targetRequired && !selected) || (action === 'decision' && !affected.length)
+      || (action === 'roundtable' && !recipients.length)}>
     <div className="space-y-4 text-sm font-medium text-slate-700 [overflow-wrap:anywhere]" onChange={() => {
       setDirty(true);
       setInvalid(false);
@@ -109,6 +116,9 @@ export function AgentSessionAction({ user, session, operation, outdated, saved, 
         <p className="mt-1 whitespace-pre-wrap">{assignment.brief}</p>
       </div>}
       {'question' in operation && <div className="space-y-1 rounded-lg bg-slate-50 p-3">
+        {operation.question.roundtable_event_code && <strong className="text-blue-800">
+          {t('答疑分身 · {name}', { name: agentName(session, operation.question.target_agent_code) })}
+        </strong>}
         <p className="whitespace-pre-wrap">{operation.question.content}</p>
         {operation.question.answer && <p className="whitespace-pre-wrap text-blue-900">{operation.question.answer}</p>}
         {action === 'escalate' && <p>{t('本场负责人')} · {agentName(session, session.lead_agent_code)}</p>}
@@ -123,7 +133,9 @@ export function AgentSessionAction({ user, session, operation, outdated, saved, 
         </label>
         {taskCode && !task && <p className="ui-help mt-1">{t('当前任务不可提议分工，请检查正式任务状态及已有分工。')}</p>}
       </div> : <p>{t('暂无可提议分工的任务。请检查项目任务状态及已有分工。')} <a className="ui-next-action" href={taskBoardPath(session.project_code)}>{t('查看任务看板')} →</a></p>)}
-      {action === 'note' && <label className="block">{t('关联分工')}
+      {action === 'roundtable' && <RoundtableFields session={session} user={user} via={via} setVia={setVia}
+        recipients={recipients} setRecipients={setRecipients} />}
+      {(action === 'note' || (action === 'roundtable' && session.assignments.length > 0)) && <label className="block">{t('关联分工')}
         <select name="assignment" className={agentFieldClass} value={noteAssignment} onChange={e => setNoteAssignment(e.target.value)}>
           <option value="">{t('整个会话')}</option>
           {session.assignments.map(item => <option key={item.assignment_code} disabled={!!item.issue} value={item.assignment_code}>
@@ -182,7 +194,7 @@ function operationAvailable(session: Session, operation: SessionOperation) {
     return item[`can_${operation.action}`];
   }
   switch (operation.action) {
-    case 'note': return session.can_write;
+    case 'note': case 'roundtable': return session.can_write && session.status === 'active';
     case 'close': return session.can_close;
     case 'invite': return session.can_manage || session.can_transfer;
     case 'transfer': return session.can_transfer;
@@ -192,4 +204,49 @@ function operationAvailable(session: Session, operation: SessionOperation) {
       item.assignment_code === operation.previous?.assignment_code && item.can_reoffer));
     case 'decision': return session.can_manage && session.assignments.some(canApplyDecision);
   }
+}
+
+export function RoundtableFields({ session, user, via, setVia, recipients, setRecipients }: {
+  session: Session; user: AuthUser; via: string; setVia: (value: string) => void;
+  recipients: string[]; setRecipients: (value: string[]) => void;
+}) {
+  const members = session.members.filter(member => member.available);
+  const relays = members.filter(member => member.is_mine && member.owner_user_code === user.code);
+  return <>
+    <fieldset className="min-w-0 space-y-2">
+      <legend className="mb-2">{t('请谁回答')} <span className="ml-1 text-xs font-normal text-slate-500" aria-live="polite">
+        {t('已选 {count} 位', { count: recipients.length })}</span></legend>
+      <div className="grid max-h-52 gap-2 overflow-y-auto sm:grid-cols-2">
+        {members.map(member => {
+          const code = member.agent_code;
+          const checked = recipients.includes(code);
+          return <label key={code} className="ws-choice has-disabled:cursor-default has-disabled:opacity-60">
+            <input type="checkbox" name="recipients" value={code} checked={checked} disabled={code === via || (!checked && recipients.length >= 50)}
+              onChange={e => setRecipients(e.target.checked ? [...recipients, code] : recipients.filter(item => item !== code))} />
+            <span className="min-w-0">
+              <span className="ws-row"><strong className="text-blue-900">@{member.display_name}</strong>
+                <span className="text-xs text-slate-500">{code === via ? t('负责转交') : t(member.online ? '在线' : '离线')}</span>
+              </span>
+              <span className="block text-xs font-normal text-slate-500">{member.handle} · {member.owner_display_name}</span>
+            </span>
+          </label>;
+        })}
+      </div>
+      {!members.length && <p className="ui-help">{t('请先邀请其他分身加入本场会话。')}</p>}
+    </fieldset>
+    <div>
+      <label className="block">{t('投递方式')}
+        <select className={agentFieldClass} name="via" value={via} onChange={e => setVia(e.target.value)}>
+          <option value="">{t('仅记录待办，等待人工答复')}</option>
+          {relays.map(agent => <option key={agent.agent_code} value={agent.agent_code} disabled={recipients.includes(agent.agent_code)}>
+            {t('通过 {name} 转交只读咨询', { name: relays.some(other => other !== agent && other.display_name === agent.display_name)
+              ? agent.display_name + ' · ' + agent.handle : agent.display_name })}
+          </option>)}
+        </select>
+      </label>
+      <p role="status" className="ui-help mt-1">{via
+        ? t('按各自的接收策略投递，每位被点名的分身可能消耗一次模型额度。')
+        : t('如需自动应答，请选一位未被点名的本人分身转交。')}</p>
+    </div>
+  </>;
 }

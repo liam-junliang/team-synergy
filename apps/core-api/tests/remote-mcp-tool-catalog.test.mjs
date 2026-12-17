@@ -338,7 +338,7 @@ test('project session commands and documentation are scoped to interactive regis
   const catalog = registry(agent);
   const tool = catalog.find(item => item.name === name);
   assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: true });
-  for (const query of ['分身协作会话', 'session lead', '移交负责人', name]) {
+  for (const query of ['分身协作会话', 'session lead', '移交负责人', '圆桌会议', '多人提问', 'roundtable', 'roundtable session', name]) {
     const result = await catalog[0].execute({ query, module: 'tasks' });
     assert.equal(result.tools[0]?.name, name, query);
   }

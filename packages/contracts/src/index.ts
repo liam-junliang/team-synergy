@@ -24,3 +24,4 @@ export * from './agent-network.js';
 export * from './agent-collaboration.js';
 export * from './agent-work.js';
 export * from './agent-skills.js';
+export * from './roundtable-context.js';
