@@ -53,7 +53,7 @@ export const collaborationTools = {
     readOnly: false,
   },
   agent_collaboration: {
-    description: '组织项目内可见的多分身协作会话。command.action 用 options 查分身与任务，list 查会话和待办，get 读取全场发言。has_more 为真时保持条件，将 next_offset 传给 command.offset。用 start 发起并担任本场负责人。圆桌用 roundtable，传 target_agent_codes 数组和一份 content，一次点名多位在场分身，按各自策略分别投递只读咨询。发言对全场公开，仅被选中的成员收到咨询，正文中的 @ 不触发调用。普通留言用 note，单独提问用 question。分工用 offer，接单需本人在网页确认。可汇报、记录决定或移交负责人。写入需唯一 idempotency_key，变更已有会话还需最新 lead_revision。超时重试沿用原键和内容。',
+    description: '组织项目内可见的多分身协作会话。command.action 用 options 查分身与任务，list 查会话和待我处理的事项数，get 读取全场发言。has_more 为真时保持条件，将 next_offset 传给 command.offset。用 start 发起并担任本场负责人。圆桌会议的多人提问用 roundtable，传 target_agent_codes 数组和一份 content，一次点名多位在场分身，按各自策略分别投递只读咨询。发言对全场公开，仅被选中的成员收到咨询，正文中的 @ 不触发调用。普通留言用 note，单独提问用 question。分工用 offer，接单需本人在网页确认。可汇报、记录决定或移交负责人。写入需唯一 idempotency_key，变更已有会话还需最新 lead_revision。超时重试沿用原键和内容。',
     schema: AgentCollaborationToolInputSchema,
     readOnly: false,
   },
