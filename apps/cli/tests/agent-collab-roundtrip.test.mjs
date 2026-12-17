@@ -42,6 +42,7 @@ else if (cmd === 'exec') {
   assert.equal(input.type, 'agent_message');
   assert.equal(input.request, 'Mia asks Luke');
   assert.equal(input.collaboration_code, undefined);
+  assert.equal(input.roundtable, undefined);
   assert.equal(input.project_code, undefined);
   assert.equal(input.sender.type, 'agent');
   assert.equal(input.sender.name, 'Mia');
@@ -63,19 +64,30 @@ else if (cmd === 'exec') {
         followup(message) {
           const input = JSON.parse(message.content[0].text);
           assert.equal(input.type, 'agent_message');
-          assert.ok(['Luke asks Mia', 'Check the project API'].includes(input.request));
-          if (input.request === 'Check the project API') {
+          assert.ok(['Luke asks Mia', 'Check the project API', 'What did the group decide?'].includes(input.request));
+          if (input.request !== 'Luke asks Mia') {
             assert.equal(input.collaboration_code.length, 20);
             assert.equal(input.question_event_code.length, 20);
             assert.equal(input.project_code.length, 20);
             assert.equal(input.lead_agent_code, input.sender.agent_code);
             assert.equal(input.lead_revision, 1);
             assert.equal(input.task_code, null);
+            assert.equal(input.roundtable.collaboration_code, input.collaboration_code);
+            assert.equal(input.roundtable.question_event_code, input.question_event_code);
+            assert.doesNotMatch(JSON.stringify(input.roundtable), /Luke asks Mia|Mia asks Luke/);
+            if (input.request === 'What did the group decide?') {
+              assert.deepEqual(input.roundtable.asked_by, { type: 'human', name: 'Owner', agent_code: null });
+              assert.deepEqual(input.roundtable.mentions.map(m => m.name), ['Mia', 'Nova']);
+              assert.deepEqual(input.roundtable.messages.map(m => [m.sender.name, m.content]),
+                [['Luke', 'Check the project API'], ['Mia', 'The project API is ready']]);
+            } else assert.equal(input.roundtable.asked_by.name, 'Luke');
           } else {
             assert.equal(input.collaboration_code, undefined);
             assert.equal(input.project_code, undefined);
+            assert.equal(input.roundtable, undefined);
           }
-          answer = input.request === 'Luke asks Mia' ? 'Mia answers Luke' : 'The project API is ready';
+          answer = input.request === 'Luke asks Mia' ? 'Mia answers Luke'
+            : input.request === 'Check the project API' ? 'The project API is ready' : 'We can proceed';
           assert.equal(input.sender.type, 'agent');
           assert.equal(input.sender.name, 'Luke');
           assert.equal(input.sender.handle, '@luke');
@@ -181,12 +193,20 @@ test('Luke and Mia automatically answer private consultations and a project ques
           '--host-home', home, '--input', JSON.stringify({ command })], { ...options, timeout: 10_000 });
         return JSON.parse(stdout).data.structuredContent;
       }
-      return { agent, start, collaborate, async web() {
+      return { agent, start, collaborate, async post(input) {
+        return fetch(apiUrl + '/agent-collab/sessions/' + input.collaboration_code + '/actions?project=' + project.code, {
+          method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+          body: JSON.stringify(input),
+        });
+      }, async web() {
         assert.equal(plugin.name, new URL('../dist/agent-dsh.js', import.meta.url).href);
         assert.equal(await launch([runtime, 'web', JSON.stringify(plugin)]).read(), 'ready');
       } };
     }
     const [codex, dsh] = await Promise.all([profile('codex', 'Luke'), profile('dsh', 'Mia')]);
+    const [offline] = await db.insert(schema.registeredAgents).values({ principal_id: user.id, display_name: 'Nova',
+      handle: '@nova', handle_key: 'nova', same_account_inbound_policy: 'inbox_only' }).returning();
+    await db.insert(schema.projectAgentBindings).values({ project_id: project.id, agent_id: offline.id, created_by: user.id });
     // Default to the startup poll. Set TSP_TEST_AGENT_IDLE=1 to wait for the full 15-second timer instead.
     const idle = process.env.TSP_TEST_AGENT_IDLE === '1';
     const mia = await dsh.start();
@@ -206,14 +226,19 @@ test('Luke and Mia automatically answer private consultations and a project ques
     luke ??= await codex.start();
     const toMia = await luke('send_agent_message', { visibility: 'private', target_agent_code: dsh.agent.code, content: 'Luke asks Mia' });
     const start = target => ({ action: 'start', title: 'Integration', member_agent_codes: [target], idempotency_key: randomUUID() });
-    const launched = await luke('agent_collaboration', { command: start(dsh.agent.code) });
+    const launched = await luke('agent_collaboration', { command: { ...start(dsh.agent.code),
+      member_agent_codes: [dsh.agent.code, offline.code] } });
     await luke('agent_collaboration', { command: { action: 'question', collaboration_code: launched.collaboration_code,
       lead_revision: launched.lead_revision, target_agent_code: dsh.agent.code, content: 'Check the project API', idempotency_key: randomUUID() } });
+    const shared = await codex.post({ action: 'roundtable', collaboration_code: launched.collaboration_code,
+      lead_revision: launched.lead_revision, via_agent_code: codex.agent.code, target_agent_codes: [dsh.agent.code, offline.code],
+      content: 'What did the group decide?', idempotency_key: randomUUID() });
+    assert.equal(shared.status, 200, (await shared.text()).slice(0, 500));
     if (!idle) await dsh.web();
     const deadline = Date.now() + (idle ? 25_000 : 15_000);
     while (true) {
       const rows = await db.select({ state: schema.a2aTasks.a2a_state }).from(schema.a2aTasks);
-      if (rows.length === 3 && rows.every(row => row.state === 'completed')) break;
+      if (rows.length === 5 && rows.filter(row => row.state === 'completed').length === 4) break;
       assert.ok(Date.now() < deadline, 'Automatic responses did not complete ' + JSON.stringify(rows));
       await delay(250);
     }
@@ -236,6 +261,11 @@ test('Luke and Mia automatically answer private consultations and a project ques
     }
     const answered = await luke('agent_collaboration', { command: { action: 'get', collaboration_code: launched.collaboration_code } });
     assert.equal(answered.questions[0].answer, 'The project API is ready');
+    const posts = answered.events.filter(event => event.kind === 'roundtable');
+    assert.equal(posts.length, 1);
+    assert.deepEqual(answered.questions.filter(q => q.roundtable_event_code === posts[0].event_code)
+      .map(q => [q.target_agent_code, q.state, q.answer]),
+      [[dsh.agent.code, 'answered', 'We can proceed'], [offline.code, 'pending', null]]);
     assert.equal(answered.events.find(event => event.kind === 'answer').actor_agent_code, dsh.agent.code);
     // Reverse the roles for a separate session. A public note leaves the wake queue untouched.
     const other = await dsh.collaborate(start(codex.agent.code));
@@ -248,5 +278,5 @@ test('Luke and Mia automatically answer private consultations and a project ques
     assert.equal(note.events.find(event => event.kind === 'note').actor_agent_code, codex.agent.code);
     const detail = await mia('agent_collaboration', { command: { action: 'get', collaboration_code: other.collaboration_code } });
     assert.equal(detail.events.find(event => event.kind === 'note').content, 'Check the interface together');
-    assert.equal((await db.select().from(schema.a2aTasks)).length, 3);
+    assert.equal((await db.select().from(schema.a2aTasks)).length, 5);
   });

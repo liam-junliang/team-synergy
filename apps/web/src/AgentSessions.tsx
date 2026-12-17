@@ -118,7 +118,7 @@ function SessionDirectory({ user, project, route }: SessionProps) {
           {[6, 0, 7].map((index, i) => <img key={index} width={i === 1 ? 96 : 72} alt="" src={'/agent/companion-' + index + '.webp'} />)}
         </div>
         <h2 className="text-xl font-bold">{t(taskFilter ? '此任务尚未关联工作会话' : '一起完成一组任务')}</h2>
-        <p>{t('由发起分身负责本场协调。邀请成员、提议分工，在任务下留言或请一位成员答疑。')}</p>
+        <p>{t('邀请成员后，可以发起圆桌提问、在任务下留言，或由本场负责人协调分工。')}</p>
         {taskFilter && !task?.can_offer && <a className="ui-next-action" href={agentSessionWorkspacePath(route)}>{t('查看项目全部会话')} →</a>}
       </section>)}
   </>;
@@ -126,7 +126,8 @@ function SessionDirectory({ user, project, route }: SessionProps) {
 
 function SessionCard({ user, route, item }: { user: AuthUser; route: WorkspaceRoute; item: AgentCollaborationSummary }) {
   const next = item.pending_lead_agent_code && availableMember(item, item.pending_lead_agent_code);
-  return <a className="ws-card" href={agentSessionWorkspacePath(route, { sessionCode: item.collaboration_code, taskCode: route.taskCode })}>
+  return <a className="ws-card" href={agentSessionWorkspacePath(route, { sessionCode: item.collaboration_code, taskCode: route.taskCode,
+    panel: !route.taskCode && item.task_count === 0 ? 'messages' : undefined })}>
     <div className="flex flex-wrap items-center gap-2">
       <span className="ws-tag" data-tone={item.status === 'active' ? 'green' : undefined}>{t(item.status === 'active' ? '进行中' : '已结束')}</span>
       {item.pending_count > 0 && <span className="ws-tag" data-tone="amber">{t('待我处理 {count} 项', { count: item.pending_count })}</span>}
@@ -173,7 +174,8 @@ function StartSession({ user, project, route, options }: SessionProps & { option
       // Per-call callbacks are skipped when the user has already navigated away.
       if (result.project_code !== project.code) return;
       guard.markSaved();
-      navigateWorkspace(agentSessionWorkspacePath(route, { sessionCode: result.collaboration_code, taskCode: contextTask?.can_offer ? contextTask.task_code : undefined }), { replace: true });
+      navigateWorkspace(agentSessionWorkspacePath(route, { sessionCode: result.collaboration_code,
+        taskCode: contextTask?.can_offer ? contextTask.task_code : undefined, panel: contextTask?.can_offer ? undefined : 'messages' }), { replace: true });
     } });
   }
   if (!mine.length) return <div className="ui-surface space-y-3 p-6">

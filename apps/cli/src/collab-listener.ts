@@ -124,7 +124,7 @@ export function startBinding(selected: BackgroundBinding, changed: () => void) {
         const agent = await selected.runtime();
         signal.throwIfAborted();
         if (!agent.project_bound || !canFinish() || !responder) throw new DomainError('auto_reply_stale', '当前执行器无权继续应答。');
-        // Limit context to the validated history of this task. Do not hydrate memory or run skills from a consultation.
+        // Only the verified readback can supply task and roundtable history. Do not hydrate memory or run skills.
         const mode = agent.wake_session_mode ?? 'ephemeral';
         recordUsage(selected, request);
         health.sessionHistory = mode === 'client' ? 'requested' : 'ephemeral';

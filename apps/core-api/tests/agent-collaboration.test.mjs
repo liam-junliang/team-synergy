@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { and, eq } from 'drizzle-orm';
+import { ROUNDTABLE_CONTEXT_MAX_BYTES, RoundtableContextSchema } from '@team-synergy/contracts';
 import { schema } from '@team-synergy/persistence';
 import { runAgentCollaboration } from '../dist/agent-collaboration.js';
 import { collaborationCapabilities } from '../dist/remote-mcp-tools.js';
-import { pollAgentInbox, replyAgentTask } from '../dist/a2a-messaging.js';
+import { pollAgentInbox, replyAgentTask, sendAgentMessage } from '../dist/a2a-messaging.js';
 import { buildServer } from '../dist/server.js';
 import { openTestDb, closeTestDb, insertFeature, insertProject, insertProjectMember, insertTeam, insertUser, racingDelivery } from './test-db.mjs';
 
@@ -323,6 +325,260 @@ test('notes stay quiet, targeted questions use one existing inbox delivery and a
   assert.equal(manual.events.at(-1).actor_agent_code, null);
   assert.equal(manual.events.at(-1).actor_user_code, member.code);
   assert.equal((await db.select().from(schema.a2aTasks)).length, 1);
+});
+
+async function claimOne(db, recipient) {
+  const { items } = await pollAgentInbox(db, recipient.grant, { automatic_only: true, limit: 5 });
+  assert.equal(items.length, 1);
+  return items[0];
+}
+
+function replyTo(db, recipient, item, content) {
+  return replyAgentTask(db, recipient.grant, { a2a_task_code: item.a2a_task_code,
+    auto_reply_to: item.messages.at(-1).message_code, content, state: 'completed', citations: [], ...key() });
+}
+
+async function readBack(db, recipient, item) {
+  const { items } = await pollAgentInbox(db, recipient.grant, { a2a_task_code: item.a2a_task_code, limit: 50 });
+  assert.equal(items.length, 1);
+  return items[0];
+}
+
+test('roundtable posts once across concurrent retries and delivers exactly once per distinct selected member', async t => {
+  const f = await fixture(t);
+  const { db, owner, luke, mia, nova, api, act, agent, front } = f;
+  const s = await api(owner, '', f.newSession(luke));
+  const assignment_code = (await act(owner, s, offer(front, mia))).assignments[0].assignment_code;
+  const cmd = command(s, { action: 'roundtable', content: 'Compare both options', assignment_code,
+    target_agent_codes: [nova.code, mia.code, nova.code] });
+  const [first, replay] = await Promise.all([agent(luke, cmd), agent(luke, cmd)]);
+  assert.deepEqual(first, replay);
+  await assert.rejects(agent(luke, { ...cmd, ...key() }), { code: 'conflict' });
+  await assert.rejects(agent(luke, { ...cmd, target_agent_codes: [mia.code] }), { code: 'idempotency_conflict' });
+  const root = first.events.at(-1);
+  assert.equal(root.kind, 'roundtable');
+  assert.equal(root.actor_agent_code, luke.code);
+  assert.deepEqual(root.target_agent_codes, [nova.code, mia.code]);
+  assert.deepEqual(first.events.filter(e => e.content === cmd.content), [root]);
+  assert.equal(first.events.some(e => e.kind === 'question'), false);
+  assert.equal(first.questions.length, 2);
+  assert.equal(new Set(first.questions.map(q => q.thread_code)).size, 2);
+  for (const who of [mia, nova]) {
+    const q = first.questions.find(q => q.target_agent_code === who.code);
+    assert.equal(q.roundtable_event_code, root.event_code);
+    assert.equal(q.assignment_code, assignment_code);
+    assert.equal(q.content, cmd.content);
+    const item = await claimOne(db, who);
+    assert.equal(item.question_event_code, q.event_code);
+    assert.equal(item.thread_code, q.thread_code);
+    assert.equal(item.task_code, front.code);
+    assert.equal(item.task_kind, 'readonly_consult');
+    assert.equal(item.messages[0].content, cmd.content);
+    assert.equal(item.messages[0].sender_agent_code, luke.code);
+  }
+  assert.equal((await db.select().from(schema.a2aTasks)).length, 2);
+});
+
+test('roundtable rejects an invalid member atomically and bars implicit or forged senders', async t => {
+  const f = await fixture(t);
+  const { db, owner, luke, mia, nova, api, act, agent, get } = f;
+  const absent = await f.register(owner, 'NotInvited');
+  const s = await api(owner, '', f.newSession(luke));
+  const cmd = command(s, { action: 'roundtable', content: 'Only the chosen participants', target_agent_codes: [mia.code] });
+  for (const target of [absent, f.guest]) {
+    await assert.rejects(agent(luke, { ...cmd, target_agent_codes: [mia.code, target.code] }), { code: 'forbidden' });
+  }
+  await assert.rejects(agent(luke, { ...cmd, target_agent_codes: [mia.code, luke.code] }), { code: 'conflict' });
+  for (const target_agent_codes of [[], Array(51).fill(mia.code)]) {
+    await assert.rejects(agent(luke, { ...cmd, target_agent_codes }), { name: 'ZodError' });
+  }
+  await assert.rejects(agent(luke, { ...cmd, via_agent_code: luke.code }), { name: 'ZodError' });
+  for (const via_agent_code of [nova.code, absent.code]) await act(owner, s, { ...cmd, via_agent_code }, 403);
+  await act(owner, s, { ...cmd, via_agent_code: mia.code }, 409);
+  assert.equal((await get(owner, s)).events.length, 1);
+  assert.equal((await db.select().from(schema.a2aTasks)).length, 0);
+});
+
+test('roundtable records the human author separately from a chosen relay, and manual posts have no inbox side effects', async t => {
+  const f = await fixture(t);
+  const { db, owner, member, luke, mia, nova, api, act, get } = f;
+  const s = await api(owner, '', f.newSession(luke));
+  const fields = { action: 'roundtable', target_agent_codes: [nova.code, mia.code] };
+  const manual = await act(owner, s, { ...fields, content: 'Manual review' });
+  assert.equal(manual.questions.length, 2);
+  assert.ok(manual.questions.every(q => q.thread_code === null));
+  assert.equal((await db.select().from(schema.a2aTasks)).length, 0);
+  const web = await act(owner, s, { ...fields, via_agent_code: luke.code, content: 'Read aloud to both' });
+  const root = web.events.at(-1);
+  assert.equal(root.actor_user_code, owner.code);
+  assert.equal(root.actor_agent_code, null);
+  assert.equal(root.via_agent_code, luke.code);
+  assert.equal((await get(member, s)).events.at(-1).event_code, root.event_code);
+  for (const who of [nova, mia]) {
+    const item = await readBack(db, who, await claimOne(db, who));
+    assert.equal(item.messages[0].sender_agent_code, luke.code);
+    assert.equal(item.roundtable.asked_by.type, 'human');
+    assert.equal(item.roundtable.asked_by.name, owner.display_name);
+    assert.equal(item.roundtable.asked_by.agent_code, null);
+    assert.equal(item.roundtable.post_event_code, root.event_code);
+  }
+});
+
+test('roundtable resolving one recipient invalidates only that delivery, preserving sibling answers at their original post', async t => {
+  const f = await fixture(t);
+  const { db, owner, luke, mia, nova, api, act, agent, get } = f;
+  const s = await api(owner, '', f.newSession(luke));
+  await agent(luke, command(s, { action: 'roundtable', target_agent_codes: [mia.code, nova.code], content: 'Any objections?' }));
+  const one = await claimOne(db, mia), two = await claimOne(db, nova);
+  await act(owner, s, { action: 'resolve', event_code: one.question_event_code });
+  await assert.rejects(replyTo(db, mia, one, 'Already handled'), { code: 'auto_reply_stale' });
+  const receipt = await replyTo(db, nova, two, 'No objections');
+  const current = await get(owner, s);
+  assert.equal(current.questions.find(q => q.event_code === one.question_event_code).state, 'resolved');
+  assert.equal(current.questions.find(q => q.event_code === two.question_event_code).answer, 'No objections');
+  assert.equal(current.events.find(e => e.event_code === receipt.message_code).parent_event_code, two.question_event_code);
+  assert.equal(current.events.filter(e => e.kind === 'answer').length, 1);
+  assert.equal(current.can_close, false);
+  assert.equal((await act(owner, s, { action: 'resolve', event_code: two.question_event_code })).can_close, true);
+});
+
+test('roundtable observers see the same chronological conversation as the recipients without being woken up', async t => {
+  const f = await fixture(t);
+  const { db, owner, member, luke, mia, nova, api, act, agent, get } = f;
+  const observer = await f.register(member, 'Observer');
+  const s = await api(owner, '', { ...f.newSession(luke), member_agent_codes: [mia.code, nova.code, observer.code] });
+  const question = 'What are the tradeoffs? @Observer';
+  const posted = await agent(luke, command(s, { action: 'roundtable', target_agent_codes: [nova.code, mia.code], content: question }));
+  const miaRequest = await claimOne(db, mia), novaRequest = await claimOne(db, nova);
+  const first = await replyTo(db, mia, miaRequest, 'Keep the UI responsive');
+  await act(member, s, { action: 'note', content: 'What happens after a restart?' });
+  const second = await replyTo(db, nova, novaRequest, 'Preserve pending work');
+  const { events, questions } = await agent(observer, { action: 'get', collaboration_code: s.collaboration_code });
+  const visible = events.filter(e => e.kind !== 'start');
+  assert.deepEqual(visible.map(e => e.content), [question, 'Keep the UI responsive', 'What happens after a restart?', 'Preserve pending work']);
+  assert.deepEqual(visible.map(e => e.actor_agent_code), [luke.code, mia.code, null, nova.code]);
+  assert.deepEqual(visible.filter(e => e.kind === 'answer').map(e => e.event_code), [first.message_code, second.message_code]);
+  assert.ok(questions.every(q => q.state === 'answered' && q.roundtable_event_code === posted.events.at(-1).event_code));
+  for (const who of [luke, mia, nova]) {
+    const view = await agent(who, { action: 'get', collaboration_code: s.collaboration_code });
+    assert.deepEqual(view.events, events);
+  }
+  assert.deepEqual((await get(owner, s)).events, events);
+  assert.equal((await pollAgentInbox(db, observer.grant, { automatic_only: true, limit: 5 })).items.length, 0);
+  await assert.rejects(readBack(db, observer, novaRequest), { code: 'forbidden' });
+});
+
+test('roundtable readback carries public prior answers across recipients, excluding private and unrelated conversations', async t => {
+  const f = await fixture(t);
+  const { db, owner, member, luke, mia, nova, api, act, agent } = f;
+  const s = await api(owner, '', f.newSession(luke, 'Desktop rollout'));
+  const separate = await api(owner, '', f.newSession(luke, 'Different conversation'));
+  await act(owner, separate, { action: 'note', content: 'Not from this session' });
+  const privateTask = await sendAgentMessage(db, { ...luke.grant, projectCode: null }, { visibility: 'private',
+    target_agent_code: mia.code, task_kind: 'readonly_consult', content: 'Personal aside', citations: [] });
+  await act(member, s, { action: 'note', content: 'Keep this project online' });
+  const intro = 'Check my design';
+  await agent(luke, command(s, { action: 'question', target_agent_code: nova.code, content: intro }));
+  await replyTo(db, nova, await claimOne(db, nova), 'Use a compatible client');
+  const cmd = command(s, { action: 'roundtable', target_agent_codes: [mia.code, nova.code], content: 'Can we simplify?' });
+  const posted = await agent(luke, cmd);
+  const root = posted.events.at(-1);
+  const miaRequest = await claimOne(db, mia), novaRequest = await claimOne(db, nova);
+  for (const [recipient, item] of [[mia, miaRequest], [nova, novaRequest]]) {
+    const { roundtable } = await readBack(db, recipient, item);
+    RoundtableContextSchema.parse(roundtable);
+    assert.equal(roundtable.title, s.title);
+    assert.equal(roundtable.collaboration_code, s.collaboration_code);
+    assert.equal(roundtable.question_event_code, item.question_event_code);
+    assert.equal(roundtable.post_event_code, root.event_code);
+    assert.deepEqual(roundtable.asked_by, { type: 'agent', agent_code: luke.code, name: luke.display_name });
+    assert.deepEqual(roundtable.mentions.map(a => a.agent_code), [mia.code, nova.code]);
+    assert.equal(roundtable.truncated, false);
+    const prior = roundtable.messages.filter(e => e.kind !== 'start');
+    assert.deepEqual(prior.map(e => e.content), ['Keep this project online', intro, 'Use a compatible client']);
+    assert.deepEqual(prior.map(e => e.sender.name), [member.display_name, luke.display_name, nova.display_name]);
+    assert.deepEqual(prior.map(e => e.sender.type), ['human', 'agent', 'agent']);
+    assert.doesNotMatch(JSON.stringify(roundtable), /Personal aside|Not from this session|Can we simplify/);
+  }
+  await replyTo(db, mia, miaRequest, 'Share the settings');
+  await replyTo(db, nova, novaRequest, 'Check compatibility first');
+  await agent(luke, command(s, { action: 'question', target_agent_code: mia.code, content: 'Which setting?' }));
+  const next = await readBack(db, mia, await claimOne(db, mia));
+  const last = next.roundtable.messages.slice(-3);
+  assert.deepEqual(last.map(m => m.content), [cmd.content, 'Share the settings', 'Check compatibility first']);
+  assert.deepEqual(last[0].mentions, [mia.code, nova.code]);
+  assert.deepEqual(last.slice(1).map(m => m.reply_to), [root.event_code, root.event_code]);
+  assert.equal((await readBack(db, { grant: { ...mia.grant, projectCode: null } }, privateTask)).roundtable, undefined);
+});
+
+test('concurrent roundtable questions stay distinct across repeated reads of the same shared conversation', async t => {
+  const f = await fixture(t);
+  const { db, owner, luke, mia, api, act, agent, get } = f;
+  const s = await api(owner, '', f.newSession(luke));
+  const questions = ['Which client?', 'Which version?'];
+  await Promise.all(questions.map(content => agent(luke, command(s, {
+    action: 'roundtable', target_agent_codes: [mia.code], content,
+  }))));
+  const { items } = await pollAgentInbox(db, mia.grant, { automatic_only: true, limit: 5 });
+  const posts = (await get(owner, s)).events.filter(e => e.kind === 'roundtable');
+  assert.equal(items.length, 2);
+  assert.equal(posts.length, 2);
+  for (const item of items) {
+    const own = posts.find(p => p.content === item.messages[0].content);
+    const other = posts.find(p => p !== own);
+    const { roundtable } = await readBack(db, mia, item);
+    assert.equal(roundtable.post_event_code, own.event_code);
+    assert.deepEqual(roundtable.messages.map(m => m.event_code), [other.event_code]);
+  }
+  // A later public remark with identical text is still a different event.
+  const note = await act(owner, s, { action: 'note', content: items[0].messages[0].content });
+  const { roundtable } = await readBack(db, mia, items[0]);
+  assert.equal(roundtable.messages.at(-1).event_code, note.events.at(-1).event_code);
+  assert.equal(roundtable.messages.length, 2);
+  assert.ok(roundtable.messages.every(m => m.event_code !== roundtable.post_event_code));
+});
+
+test('roundtable rechecks project access and sharing before including the transcript for a previously claimed delivery', async t => {
+  const f = await fixture(t);
+  const { db, owner, member, project, luke, mia, nova, api, agent } = f;
+  const s = await api(owner, '', f.newSession(luke));
+  await agent(nova, command(s, { action: 'note', content: 'Previously published remark' }));
+  await agent(luke, command(s, { action: 'roundtable', content: 'Verify the release', target_agent_codes: [nova.code, mia.code] }));
+  const item = await claimOne(db, nova), sibling = await claimOne(db, mia);
+  const membership = and(eq(schema.members.project_id, project.id), eq(schema.members.principal_id, member.id));
+  const share = and(eq(schema.projectAgentBindings.project_id, project.id), eq(schema.projectAgentBindings.agent_id, nova.id));
+  const canRead = async () => assert.equal((await readBack(db, nova, item)).roundtable.collaboration_code, s.collaboration_code);
+  const blocked = async () => {
+    await assert.rejects(readBack(db, nova, item), { code: 'forbidden' });
+    await assert.rejects(agent(nova, { action: 'get', collaboration_code: s.collaboration_code }), { code: 'forbidden' });
+  };
+  await canRead();
+  await db.update(schema.members).set({ role: 'viewer' }).where(membership);
+  await blocked();
+  await db.update(schema.members).set({ role: 'member' }).where(membership);
+  await canRead();
+  await db.update(schema.projectAgentBindings).set({ enabled: false }).where(share);
+  await blocked();
+  const { roundtable } = await readBack(db, mia, sibling);
+  assert.equal(roundtable.mentions.find(m => m.agent_code === nova.code).name, null);
+  assert.equal(roundtable.messages.at(-1).content, 'Previously published remark');
+  assert.equal(roundtable.messages.at(-1).sender.name, null);
+});
+
+test('roundtable limits the model context, preserves recent remarks and keeps earlier posts in the full transcript', async t => {
+  const f = await fixture(t);
+  const { owner, api, db, luke, mia, act, agent, get } = f;
+  const s = await api(owner, '', f.newSession(luke));
+  for (let i = 0; i < 4; i++) await act(owner, s, { action: 'note', content: i + '长篇记录'.repeat(1400) });
+  await act(owner, s, { action: 'note', content: 'Latest human note' });
+  await agent(luke, command(s, { action: 'roundtable', target_agent_codes: [mia.code], content: 'Summarize' }));
+  const { roundtable } = await readBack(db, mia, await claimOne(db, mia));
+  assert.equal(roundtable.truncated, true);
+  assert.equal(roundtable.messages.at(-1).content, 'Latest human note');
+  assert.ok(Buffer.byteLength(JSON.stringify(roundtable)) <= ROUNDTABLE_CONTEXT_MAX_BYTES);
+  const transcript = (await get(owner, s)).events.filter(e => e.kind === 'note');
+  assert.equal(transcript.length, 5);
+  assert.equal(transcript[0].content, '0' + '长篇记录'.repeat(1400));
 });
 
 test('old automatic replies cannot reopen a resolved or escalated request, and web questions never impersonate an agent', async t => {

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { and, asc, count, desc, eq, gt, inArray, isNull, lte, ne, notLike, or, sql, type SQL } from 'drizzle-orm';
 import { createPublicCode, listCurrentProjectMaterialCandidates, visibleProjectIds, type AccessDb } from '@team-synergy/application';
-import { A2A_MAX_JSON_BYTES, AGENT_ONLINE_HEARTBEAT_TTL_MS, type CollabCitation } from '@team-synergy/contracts';
+import { A2A_MAX_JSON_BYTES, AGENT_ONLINE_HEARTBEAT_TTL_MS, ROUNDTABLE_CONTEXT_MAX_BYTES, type CollabCitation } from '@team-synergy/contracts';
 import { DomainError, type PollAgentInbox, type SendAgentMessage, type ReplyAgentTask } from '@team-synergy/domain';
 import { schema, type Db } from '@team-synergy/persistence';
 import { agentProjectAccess, allowedInboxTask, canAccessPrivateChat, heartbeatAgent, visibleInboxSender, type AgentTx } from './agent-identity.js';
@@ -9,6 +9,7 @@ import { inboundPolicy, inboundPolicySql, inboxPagePolicy, wakeableSource } from
 import { assertCollabCitations } from './agent-collab-citations.js';
 import type { RemoteMcpGrant } from './remote-mcp-authorization.js';
 import { automaticRoute, reservedInboxScope } from './agent-executors.js';
+import { roundtableContext } from './agent-roundtable.js';
 
 const { a2aThreads: threads, a2aTasks: tasks, a2aMessages: messages, registeredAgents: agents,
   users, projects, projectAgentBindings: bindings } = schema;
@@ -58,7 +59,12 @@ export async function agentProjectIds(db: AccessDb, agent: typeof agents.$inferS
   return rows.map(row => row.id);
 }
 
-async function validateRefs(db: AccessDb, grant: RemoteMcpGrant, project: string | null, citations: CollabCitation[]) {
+// A web user can explicitly relay a public, read-only question through their own member.
+// Delivery needs a verified sender and project, never a fabricated MCP credential.
+type MessageSender = Pick<RemoteMcpGrant, 'agentCode' | 'principalCode' | 'projectCode' | 'allowTaskWrite' |
+  'harnessKind' | 'authorizeAgentWrite' | 'credentialKind' | 'managedScope' | 'backgroundExecutor'>;
+
+async function validateRefs(db: AccessDb, grant: MessageSender, project: string | null, citations: CollabCitation[]) {
   if (!citations.length) return;
   if (!project) throw invalid('资料引用需要明确的项目范围');
   await assertCollabCitations(db, project, grant.principalCode, citations);
@@ -112,7 +118,7 @@ export async function unreadAgentInboxCount(db: AccessDb, grant: RemoteMcpGrant,
   return total?.value ?? 0;
 }
 
-async function authorizeDelivery(db: AccessDb, grant: RemoteMcpGrant, sender: typeof agents.$inferSelect,
+async function authorizeDelivery(db: AccessDb, grant: MessageSender, sender: typeof agents.$inferSelect,
   target: typeof agents.$inferSelect, projectCode: string | null, write: boolean) {
   if (write && !grant.allowTaskWrite) throw forbidden();
   if (!projectCode) {
@@ -124,7 +130,7 @@ async function authorizeDelivery(db: AccessDb, grant: RemoteMcpGrant, sender: ty
   return project.id;
 }
 
-export async function sendAgentMessage(db: AccessDb, grant: RemoteMcpGrant, input: SendAgentMessage, wireParts?: unknown[],
+export async function sendAgentMessage(db: AccessDb, grant: MessageSender, input: SendAgentMessage, wireParts?: unknown[],
   protocol?: { taskId?: string; newContextId?: string; payload?: Record<string, unknown> }) {
   if (grant.managedScope?.read_only || grant.backgroundExecutor) throw forbidden();
   const parts = wireParts ?? [];
@@ -345,6 +351,9 @@ export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, input: PollA
       const page = await inboxMessages(tx, row, code ? input : undefined);
       const header = inboxHeader(row, agent);
       bytes += Buffer.byteLength(JSON.stringify(header)) + 20;
+      const session = code && row.projectCode && row.collaborationCode && row.questionCode
+        ? [row.projectCode, row.collaborationCode, row.questionCode] as const : undefined;
+      if (session) bytes += ROUNDTABLE_CONTEXT_MAX_BYTES + 20;
       const delivered = [];
       for (const entry of page.slice(0, code ? limit : inboxMessageLimit)) {
         const size = Buffer.byteLength(JSON.stringify(entry.item)) + 1;
@@ -355,7 +364,8 @@ export async function pollAgentInbox(db: Db, grant: RemoteMcpGrant, input: PollA
       }
       const pending = delivered.length < page.length;
       if (delivered.length || !pending) {
-        items.push({ ...header, messages: delivered.map(entry => entry.item) });
+        const roundtable = !pending && session ? await roundtableContext(tx, grant, ...session) : undefined;
+        items.push({ ...header, messages: delivered.map(entry => entry.item), ...(roundtable && { roundtable }) });
         if (code) nextCursor = pending ? delivered.at(-1)?.item.message_code : undefined;
         else {
           const claimed = input.automatic_only && !pending && delivered.length > 0;

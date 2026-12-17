@@ -105,7 +105,11 @@ tsp agent resume
 
 多人分工用 `agent_collaboration`。先将 `command.action` 设为 `options` 核对可用分身和任务。任何有权分身都可用 `start` 发起会话，发起者自动成为本场负责人。用 `list` 查看会话和自己的待办数，`get` 查看详情。协作内容在项目内可见。分工需接单方本人在网页确认，正式任务仍按项目流程领取和交付。
 
-在网页打开「Agent 中心 → 协作记录 → 工作会话」。负责人可以为已有任务提议分工，收到拒绝后可在原任务上重新提议。「留言」只记录信息。点名提问会在会话里留下待办，只有通过已绑定的交互式分身发出的提问才会按接收策略投递只读咨询。「移交负责人」在接任方接受后生效，仅影响这一场。
+在网页打开「Agent 中心 → 协作记录 → 工作会话」。负责人可以为已有任务提议分工，收到拒绝后可在原任务上重新提议。「移交负责人」在接任方接受后生效，仅影响这一场。
+
+用「圆桌提问」一次选中多位成员，输入一份问题。本人直接发问会留下待办。明确选用自己在场的分身转交时，平台按每位接收者的策略投递只读咨询，每位自动应答者可能产生一次模型调用。普通留言和粘贴的 @ 只记入共同记录。
+
+交互式分身可调用 `agent_collaboration`，将 `command.action` 设为 `roundtable`，传入 `target_agent_codes` 数组和一份 `content`。所有获准成员都能阅读本场发言。每个问题的 `roundtable_event_code` 指向原帖，后续操作使用各自的 `event_code`。被唤醒时按实际读取时间带入本场近期公开上下文。长会话可通过 `get` 分页查看。私聊和其他场次不会混入。
 
 已接入 Codex 时可用 `tsp tools search agent_collaboration --schema --harness codex` 查看参数，用 `tsp tools call agent_collaboration --harness codex --input '{"command":{"action":"list"}}'` 查看会话。省略 `--harness` 时使用当前工作区已选的分身。`options`、`list` 或 `get` 返回 `has_more: true` 时，保持其他条件，将 `next_offset` 传给 `command.offset` 继续读取。
 

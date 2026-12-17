@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   AgentCollaborationAssignment as Assignment, AgentCollaborationDetail as Session,
   AgentCollaborationEvent as SessionEvent, AgentCollaborationMember, AgentCollaborationQuestion as Question,
@@ -25,10 +25,10 @@ const questionStates: Record<Question['state'], string> = { pending: '待答复'
 const eventLabels: Record<SessionEvent['kind'], string> = {
   start: '发起工作会话', invite: '邀请成员', transfer: '提议移交负责人', accept_transfer: '接受移交', decline_transfer: '拒绝移交',
   cancel_transfer: '撤回移交', offer: '提议分工', accept: '接受分工', decline: '拒绝分工', cancel_assignment: '取消分工',
-  report: '汇报成果', note: '留言', question: '提问', answer: '答复', resolve: '标为已解决', reopen: '重新打开',
+  report: '汇报成果', note: '留言', question: '提问', roundtable: '圆桌提问', answer: '答复', resolve: '标为已解决', reopen: '重新打开',
   escalate: '交给本场负责人', decision: '发布结论', acknowledge: '已核对结论', close: '结束会话',
 };
-const panels = { tasks: '任务分工', messages: '留言与答疑', decisions: '协作结论', activity: '全部动态' };
+const panels = { tasks: '任务分工', messages: '圆桌与答疑', decisions: '协作结论', activity: '全部动态' };
 type Panel = keyof typeof panels;
 type ViewProps = { session: Session; open: (operation: SessionOperation) => void };
 const secondary = 'ui-button ui-button-secondary';
@@ -48,15 +48,17 @@ export function AgentSessionDetail({ route, project, user, code }: {
   const client = useQueryClient();
   const base = agentSessionKey(user.code, project.code);
   const detailKey = [...base, 'detail', code];
+  const panel = route.agentSessionPanel ?? 'tasks';
   const detail = useQuery({
     queryKey: detailKey, queryFn: ({ signal }) => getAgentSession(project.code, code, signal),
-    retry: false, gcTime: 0, refetchInterval: 30_000, refetchOnWindowFocus: 'always',
+    retry: false, gcTime: 0, refetchOnWindowFocus: 'always',
+    refetchInterval: query => panel === 'messages' && query.state.data?.status === 'active' ? 5_000 : 30_000,
   });
-  const panel = route.agentSessionPanel ?? 'tasks';
   const panelPath = (key: Panel) => agentSessionWorkspacePath(route, {
     taskCode: route.taskCode, sessionCode: code, panel: key === 'tasks' ? undefined : key,
   });
   const [dialog, setDialog] = useState<{ revision: number; operation: SessionOperation }>();
+  const sent = useRef<string | undefined>(undefined);
   // Navigate only after the form unmounts and releases its draft guard.
   const [destination, setDestination] = useState<string>();
   useEffect(() => {
@@ -64,6 +66,12 @@ export function AgentSessionDetail({ route, project, user, code }: {
     navigateWorkspace(destination, { replace: true });
     setDestination(undefined);
   }, [destination]);
+  // Only a local send moves the reader. New posts from other members must not displace older messages.
+  useEffect(() => {
+    if (dialog || panel !== 'messages' || !sent.current) return;
+    jumpTo(sent.current);
+    sent.current = undefined;
+  }, [dialog, panel]);
   const session = detail.data;
   if (detail.isPending && !detail.isPaused) return <p role="status">{t('正在读取工作会话…')}</p>;
   if (!session || !detail.isSuccess || detail.isPaused || session.project_code !== project.code || session.collaboration_code !== code) {
@@ -74,7 +82,7 @@ export function AgentSessionDetail({ route, project, user, code }: {
   }
   const open = (operation: SessionOperation) => setDialog({ revision: session.lead_revision, operation });
   const active = session.status === 'active';
-  const notes = session.events.filter(item => item.kind === 'note');
+  const messages = session.events.filter(item => item.kind !== 'start' && item.content);
   const decisions = session.events.filter(item => item.kind === 'decision');
   const pendingQuestions = session.questions.filter(item => item.state !== 'resolved').length;
   const pendingChecks = session.assignments.reduce((sum, item) => sum + (canApplyDecision(item) ? item.pending_decision_codes.length : 0), 0);
@@ -82,7 +90,7 @@ export function AgentSessionDetail({ route, project, user, code }: {
   const declines = session.can_manage ? session.assignments.filter(item => item.can_reoffer).length : 0;
   const awaiting = session.pending_lead_agent_code;
   const nominee = awaiting && availableMember(session, awaiting);
-  const counts = { tasks: session.assignments.length, messages: notes.length + session.questions.length, decisions: decisions.length, activity: session.events.length };
+  const counts = { tasks: session.assignments.length, messages: messages.length, decisions: decisions.length, activity: session.events.length };
   const outcome = session.events.find(item => item.kind === 'close');
   const update = async (result: Session, action: SessionOperation['action']) => {
     if (result.project_code !== project.code || result.collaboration_code !== code) return;
@@ -91,7 +99,11 @@ export function AgentSessionDetail({ route, project, user, code }: {
     // A response can change the shell badge and the linked consultation as well as this session.
     void client.invalidateQueries({ queryKey: agentCollabKey(user.code) });
     setDialog(undefined);
-    if (action === 'note') setDestination(panelPath('messages'));
+    if (action === 'note' || action === 'roundtable' || action === 'answer') {
+      sent.current = result.events.filter(item => !item.actor_agent_code && item.actor_user_code === user.code
+        && (item.kind === action || (action === 'note' && item.kind === 'question'))).at(-1)?.event_code;
+      setDestination(panelPath('messages'));
+    }
     if (action === 'close') setDestination(panelPath('activity'));
   };
   const primaryTask = route.taskCode && !session.assignments.some(item => item.task_code === route.taskCode && openAssignment(item))
@@ -106,6 +118,7 @@ export function AgentSessionDetail({ route, project, user, code }: {
       <div className="ws-row justify-between">
         <h1 className="min-w-0 text-xl font-bold tracking-tight sm:text-2xl">{session.title}</h1>
         {active && <div className="ws-row">
+          {session.can_write && panel !== 'messages' && <button type="button" className={primary} onClick={() => open({ action: 'roundtable' })}>{t('圆桌提问')}</button>}
           {(session.can_manage || session.can_transfer) && <button type="button" className={secondary} onClick={() => open({ action: 'invite' })}>＋ {t('邀请成员')}</button>}
           {session.can_transfer && !awaiting && <button type="button" className={secondary} onClick={() => open({ action: 'transfer' })}>{t('移交负责人')}</button>}
           {session.can_close && <button type="button" className={secondary} onClick={() => open({ action: 'close' })}>{t('结束会话')}</button>}
@@ -170,13 +183,18 @@ export function AgentSessionDetail({ route, project, user, code }: {
         decisions={panelPath('decisions')} selected={item.task_code === route.taskCode} />)}
     </>}
     {panel === 'messages' && <>
-      <div className="ws-row justify-between">
-        <p className="text-xs text-slate-600">{t('网页留言和提问由本人署名。点名只指定答疑人，项目成员仍可查看，不会自动唤醒客户端。')}</p>
-        {active && session.can_write && <button className={primary} type="button" onClick={() => open({ action: 'note' })}>＋ {t('留言或提问')}</button>}
+      <div className="ws-row ws-discussion-tools justify-between">
+        <p className="text-xs text-slate-600">{t('全场可见。圆桌提问可同时点名多位分身，普通留言或提问不会自动唤醒客户端。')}</p>
+        <div className="ws-row">
+          {messages.length > 1 && <button className="ui-next-action" type="button" onClick={() => jumpTo(messages.at(-1)?.event_code)}>{t('最新消息')} ↓</button>}
+          {active && session.can_write && <>
+            <button className={secondary} type="button" onClick={() => open({ action: 'note' })}>{t('留言或提问')}</button>
+            <button className={primary} type="button" onClick={() => open({ action: 'roundtable' })}>{t('圆桌提问')}</button>
+          </>}
+        </div>
       </div>
-      {!counts.messages && <p className="ws-placeholder">{t('还没有留言或提问。')}</p>}
-      {session.questions.map(question => <QuestionRow key={question.event_code} session={session} question={question} route={route} open={open} />)}
-      {notes.map(event => <article className="ui-surface p-4" key={event.event_code}><EventRow session={session} event={event} /></article>)}
+      {messages.length ? <Discussion session={session} open={open} route={route} userCode={user.code} messages={messages} />
+        : <p className="ws-placeholder">{t('还没有留言或提问。')}</p>}
     </>}
     {panel === 'decisions' && <>
       <div className="ws-row justify-between">
@@ -205,7 +223,7 @@ function AssignmentRow({ session, open, userCode, item, decisions, selected }: V
 }) {
   const tone = item.issue || item.state === 'offered' ? 'amber' : item.state === 'accepted' ? 'blue' : item.state === 'reported' ? 'green' : undefined;
   const history = item.issue ? session.events.filter(entry => entry.assignment_code === item.assignment_code
-    && ['note', 'question', 'answer', 'resolve', 'reopen', 'escalate'].includes(entry.kind)) : [];
+    && ['note', 'question', 'roundtable', 'answer', 'resolve', 'reopen', 'escalate'].includes(entry.kind)) : [];
   const repeated = session.assignments.some(other => other !== item && other.task_code === item.task_code);
   return <article className={'ui-surface space-y-3 p-4 sm:p-5' + (selected ? ' ring-2 ring-blue-200' : '')}>
     <div className="ws-row">
@@ -244,36 +262,78 @@ function AssignmentRow({ session, open, userCode, item, decisions, selected }: V
   </article>;
 }
 
-function QuestionRow({ session, open, question, route }: ViewProps & { question: Question; route: WorkspaceRoute }) {
-  const event = session.events.find(item => item.event_code === question.event_code);
-  const history = session.events.filter(item => item.parent_event_code === question.event_code);
-  const reply = history.filter(item => item.kind === 'answer').at(-1);
+function jumpTo(code?: string) {
+  if (code) document.getElementById('session-post-' + code)?.scrollIntoView({ block: 'center' });
+}
+
+function Discussion({ session, open, route, userCode, messages }: ViewProps & {
+  route: WorkspaceRoute; userCode: string; messages: SessionEvent[];
+}) {
+  // A roundtable post has one visible event. Its individual deliveries are addressed by question code.
+  const posts = new Map<string, Question[]>();
+  const originals = new Map<string, string>();
+  for (const question of session.questions) {
+    const post = question.roundtable_event_code ?? question.event_code;
+    originals.set(question.event_code, post);
+    const group = posts.get(post) ?? [];
+    group.push(question);
+    posts.set(post, group);
+  }
+  const replies = new Map<string, SessionEvent>();
+  const positions = new Map<string, number>();
+  for (const [index, message] of messages.entries()) {
+    positions.set(message.event_code, index + 1);
+    if (message.kind === 'answer' && message.parent_event_code) replies.set(message.parent_event_code, message);
+  }
+  return <ol className="ui-surface divide-y divide-slate-100 px-3 sm:px-5" aria-label={t('本场公开发言')} aria-live="polite" aria-relevant="additions">
+    {messages.map((event, index) => {
+      const sender = event.actor_agent_code && session.members.find(member => member.agent_code === event.actor_agent_code);
+      const group = posts.get(event.event_code) ?? [];
+      const origin = event.parent_event_code && originals.get(event.parent_event_code);
+      const source = origin && positions.get(origin);
+      return <li key={event.event_code} id={'session-post-' + event.event_code} className="flex gap-2 py-4 sm:gap-3">
+        {sender ? <SessionPortrait agent={sender} userCode={userCode} /> :
+          <span className="ws-portrait" aria-hidden="true">{Array.from(event.actor_display_name)[0]}</span>}
+        <div className="min-w-0 flex-1 space-y-2">
+          {origin && source && <button type="button" className="ui-next-action text-xs" onClick={() => jumpTo(origin)}>
+            ↖ {t('回复第 {number} 条', { number: source })}
+          </button>}
+          {(event.kind !== 'question' || !group.length) && <EventRow event={event} session={session} number={index + 1} />}
+          {group.length > 0 && <div className={event.kind === 'roundtable' ? 'divide-y divide-slate-200 rounded-xl bg-slate-50 px-3' : ''}>
+            {group.map(question => <QuestionRow key={question.event_code} session={session} open={open} route={route} question={question}
+              event={event.kind === 'question' ? event : undefined} number={index + 1} reply={replies.get(question.event_code)} />)}
+          </div>}
+        </div>
+      </li>;
+    })}
+  </ol>;
+}
+
+function QuestionRow({ session, open, question, route, event, number, reply }: ViewProps & {
+  question: Question; route: WorkspaceRoute; event?: SessionEvent; number: number; reply?: SessionEvent;
+}) {
   const target = availableMember(session, question.target_agent_code);
   const actions = [
     [question.can_answer, 'answer', '答复'], [question.can_resolve, 'resolve', '标为已解决'],
     [question.can_reopen, 'reopen', '重新打开'], [question.can_escalate, 'escalate', '交给本场负责人'],
   ] as const;
-  return <article className="ui-surface space-y-3 p-4">
+  return <div className={event ? 'space-y-2' : 'ws-row justify-between py-2'}>
     <div className="ws-row">
       <span className="ws-tag" data-tone={question.state === 'resolved' ? 'green' : question.state === 'answered' ? 'blue' : 'amber'}>{t(questionStates[question.state])}</span>
       <strong className="text-sm">{!target && question.state === 'pending' ? t('答疑分身已不可用') :
         t(question.state === 'pending' ? '请 {name} 回答' : '答疑分身 · {name}', { name: agentName(session, question.target_agent_code) })}</strong>
       {question.escalated && <span className="ws-tag">{t('已交给本场负责人')}</span>}
-      {question.thread_code && <a className="ui-next-action ml-auto" href={agentCollabWorkspacePath(route, { scope: 'public', threadCode: question.thread_code })}>{t('查看咨询记录')} ↗</a>}
+      {reply && question.answer && <button className="ui-next-action" type="button" onClick={() => jumpTo(reply.event_code)}>{t('查看答复')} ↓</button>}
+      {question.thread_code && <a className="ui-next-action" href={agentCollabWorkspacePath(route, { scope: 'public', threadCode: question.thread_code })}>{t('查看咨询记录')} ↗</a>}
     </div>
-    {event ? <EventRow session={session} event={event} /> : <p className="whitespace-pre-wrap text-sm">{question.content}</p>}
-    {question.answer && <div className="rounded-lg bg-blue-50 p-3 text-sm text-blue-950">
-      {reply && reply.content === question.answer ? <EventRow session={session} event={reply} /> : <p className="whitespace-pre-wrap">{question.answer}</p>}
-    </div>}
-    {session.status === 'active' && <div className="ws-row empty:hidden">
-      {actions.map(([allowed, action, label]) => allowed && <button key={action} type="button" className={action === 'answer' ? primary : secondary}
+    {event && <EventRow session={session} event={event} number={number} />}
+    {question.answer && !reply && <p className="whitespace-pre-wrap rounded-lg bg-blue-50 p-3 text-sm text-blue-950">{question.answer}</p>}
+    {session.status === 'active' && session.can_write && <div className="ws-row empty:hidden">
+      {actions.map(([allowed, action, label]) => allowed && <button key={action} type="button" className={action === 'answer' ? primary : 'ui-next-action'}
+        aria-label={t(label) + ' · ' + agentName(session, question.target_agent_code)}
         onClick={() => open({ action, question })}>{t(label)}</button>)}
     </div>}
-    {history.length > 0 && <details className="space-y-2">
-      <summary className="cursor-pointer text-xs font-semibold text-slate-600">{t('查看原帖历史')} · {history.length}</summary>
-      {history.map(item => <EventRow key={item.event_code} event={item} session={session} />)}
-    </details>}
-  </article>;
+  </div>;
 }
 
 function DecisionRow({ session, open, event }: ViewProps & { event: SessionEvent }) {
@@ -303,7 +363,7 @@ function DecisionRow({ session, open, event }: ViewProps & { event: SessionEvent
   </article>;
 }
 
-function EventRow({ event, session }: { event: SessionEvent; session: Session }) {
+function EventRow({ event, session, number }: { event: SessionEvent; session: Session; number?: number }) {
   const assignment = session.assignments.find(item => item.assignment_code === event.assignment_code);
   const selfReply = event.kind === 'answer' && event.actor_agent_code === event.target_agent_code;
   return <div className="space-y-1.5">
@@ -311,10 +371,17 @@ function EventRow({ event, session }: { event: SessionEvent; session: Session })
       <strong className="text-slate-800">{event.actor_agent_code ? agentName(session, event.actor_agent_code) : event.actor_display_name}</strong>
       <span className="ws-tag">{event.actor_agent_code ? 'Agent' : t('人工操作')}</span>
       <span>{t(eventLabels[event.kind])}</span>
-      {event.target_agent_code && !selfReply && <span>→ {agentName(session, event.target_agent_code)}</span>}
+      {event.kind !== 'roundtable' && event.target_agent_code && !selfReply && <span>→ {agentName(session, event.target_agent_code)}</span>}
+      {event.via_agent_code && <span>{t('由 {name} 转交', { name: agentName(session, event.via_agent_code) })}</span>}
       {assignment && <a className="text-blue-800 hover:underline" href={taskWorkspacePath(session.project_code, assignment.task_code)}>{assignment.task_title} ↗</a>}
-      <time className="ml-auto" dateTime={event.created_at}>{formatDateTime(event.created_at)}</time>
+      <span className="ml-auto inline-flex flex-wrap gap-x-2 tabular-nums">
+        <time dateTime={event.created_at}>{formatDateTime(event.created_at)}</time>
+        {number && <span>#{number}</span>}
+      </span>
     </div>
+    {event.kind === 'roundtable' && <div className="ws-row">
+      {event.target_agent_codes?.map(code => <span key={code} className="ws-tag" data-tone="blue">@{agentName(session, code)}</span>)}
+    </div>}
     {event.content && <p className="whitespace-pre-wrap text-sm leading-6 text-slate-700">{event.content}</p>}
   </div>;
 }

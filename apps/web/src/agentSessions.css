@@ -77,6 +77,16 @@ a.ws-tag:hover { text-decoration: underline }
 .ws-members { min-width: 0; margin-left: auto }
 .ws-members[open] { width: 100% }
 .ws-members summary { width: fit-content; color: #315ac3; cursor: pointer; font-weight: 600; font-size: .8125rem }
+.ws-discussion-tools {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-block: .5rem;
+  background: #f8fafd;
+}
+@media (height < 32rem) {
+  .ws-discussion-tools { position: static }
+}
 .ws-empty, .ws-placeholder {
   display: grid;
   gap: .85rem;

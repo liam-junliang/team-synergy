@@ -234,7 +234,7 @@ export function reportedHarnessKind(value: unknown) {
   return AGENT_HARNESS_KINDS.find(kind => kind !== 'custom' && value === kind) ?? null;
 }
 
-export function canAccessPrivateChat(grant: RemoteMcpGrant) {
+export function canAccessPrivateChat(grant: Pick<RemoteMcpGrant, 'projectCode' | 'credentialKind' | 'managedScope'>) {
   return grant.projectCode === null || (grant.credentialKind === 'derived' && grant.managedScope?.private_chat === true);
 }
 

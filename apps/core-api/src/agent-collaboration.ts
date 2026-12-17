@@ -131,34 +131,47 @@ async function cancelDeliveries(ctx: SessionContext, deliveries: Awaited<ReturnT
   }
 }
 
-async function ask(ctx: SessionContext, view: View, input: Extract<Action, { action: 'question' }>): Promise<EventData> {
+type Ask = Extract<Action, { action: 'question' | 'roundtable' }>;
+type Questions = { root: EventData; recipients: EventData[] };
+
+async function ask(ctx: SessionContext, view: View, input: Ask): Promise<Questions> {
   const job = input.assignment_code ? assignment(view, input.assignment_code) : undefined;
   if (ctx.acting && job && !view.detail.can_manage && job.agent_code !== ctx.acting.agent_code) unavailable();
-  if (ctx.acting?.agent_code === input.target_agent_code) conflict('请选择其他成员答疑');
-  const target = person(ctx, input.target_agent_code, view);
+  const targets = new Set(input.action === 'question' ? [input.target_agent_code] : input.target_agent_codes);
+  const via = input.action === 'roundtable' ? input.via_agent_code : undefined;
+  const relay = via ? person(ctx, via, view) : undefined;
+  if (via && (ctx.grant || !relay?.mine)) unavailable('只能选择本人在场的分身转交提问');
+  const sender = ctx.grant ?? (via ? { agentCode: via, principalCode: ctx.actor.code,
+    projectCode: ctx.project.code, allowTaskWrite: false } : undefined);
+  if (sender?.agentCode && targets.has(sender.agentCode)) conflict('请选择其他成员答疑');
+  const recipients = [...targets].map(code => ({ code, target: person(ctx, code, view) }));
   if (view.detail.questions.some(q => q.state !== 'resolved' && q.assignment_code === (input.assignment_code ?? null)
-    && q.target_agent_code === input.target_agent_code && q.content === input.content)) {
+    && targets.has(q.target_agent_code) && q.content === input.content)) {
     conflict('同一问题仍在处理中，请查看原帖');
   }
-  const data: EventData = { content: input.content, target_agent_id: target.id, assignment_id: job?.id };
-  // A human post is never signed as an agent. Only an authenticated interactive sender may start an A2A consultation.
-  if (ctx.grant) {
-    const receipt = await sendAgentMessage(ctx.tx, ctx.grant, { projectCode: ctx.project.code, visibility: 'public',
-      target_agent_code: input.target_agent_code, task_kind: 'readonly_consult', task_code: job?.task_code,
-      content: input.content, citations: [], title: Array.from(view.detail.title).slice(0, 160).join('') });
-    const [task] = await ctx.tx.select({ id: schema.a2aTasks.id }).from(schema.a2aTasks)
-      .where(eq(schema.a2aTasks.code, receipt.a2a_task_code));
-    if (!task) throw new Error('Question delivery missing');
-    data.a2a_task_id = task.id;
+  // One transaction covers the public post and all independent deliveries. Unmentioned members
+  // read the same timeline; neither plain text mentions nor replies start additional consultations.
+  const questions: EventData[] = [];
+  for (const { code, target } of recipients) {
+    const data: EventData = { content: input.action === 'question' ? input.content : '',
+      target_agent_id: target.id, assignment_id: job?.id };
+    if (sender) {
+      const receipt = await sendAgentMessage(ctx.tx, sender, { projectCode: ctx.project.code, visibility: 'public',
+        target_agent_code: code, task_kind: 'readonly_consult', task_code: job?.task_code,
+        content: input.content, citations: [], title: Array.from(view.detail.title).slice(0, 160).join('') });
+      const [task] = await ctx.tx.select({ id: schema.a2aTasks.id }).from(schema.a2aTasks)
+        .where(eq(schema.a2aTasks.code, receipt.a2a_task_code));
+      if (!task) throw new Error('Question delivery missing');
+      data.a2a_task_id = task.id;
+    }
+    questions.push(data);
   }
-  return data;
+  if (input.action === 'question' && questions[0]) return { root: questions[0], recipients: [] };
+  return { root: { content: input.content, assignment_id: job?.id, target_agent_id: relay?.id }, recipients: questions };
 }
 
-async function apply(ctx: SessionContext, view: View, input: Action): Promise<EventData> {
+async function apply(ctx: SessionContext, view: View, input: Exclude<Action, Ask>): Promise<EventData> {
   const { detail } = view;
-  if (detail.status !== 'active') conflict('工作会话已经结束');
-  if (input.lead_revision !== detail.lead_revision) conflict('负责人或移交状态已更新，请刷新后重试');
-  if (!detail.can_write) unavailable('当前分身未加入本场协作');
   switch (input.action) {
     case 'invite': {
       if (!detail.can_manage && !detail.can_transfer) unavailable();
@@ -174,7 +187,6 @@ async function apply(ctx: SessionContext, view: View, input: Action): Promise<Ev
     case 'accept': case 'decline': case 'report': case 'cancel_assignment': return respond(ctx, view, input);
     case 'note':
       return { content: input.content, assignment_id: input.assignment_code ? assignment(view, input.assignment_code).id : null };
-    case 'question': return ask(ctx, view, input);
     case 'answer': case 'resolve': case 'reopen': case 'escalate': {
       const question = detail.questions.find(q => q.event_code === input.event_code);
       const origin = view.history.find(e => e.event_code === input.event_code);
@@ -218,10 +230,14 @@ async function apply(ctx: SessionContext, view: View, input: Action): Promise<Ev
 async function update(ctx: SessionContext, input: Action) {
   const deliveries = await lockDeliveries(ctx, input);
   const view = await sessionByCode(ctx, input.collaboration_code, true);
-  const data = await apply(ctx, view, input);
+  if (view.detail.status !== 'active') conflict('工作会话已经结束');
+  if (input.lead_revision !== view.detail.lead_revision) conflict('负责人或移交状态已更新，请刷新后重试');
+  if (!view.detail.can_write) unavailable('当前分身未加入本场协作');
+  const result = input.action === 'question' || input.action === 'roundtable'
+    ? await ask(ctx, view, input) : { root: await apply(ctx, view, input), recipients: [] };
   await cancelDeliveries(ctx, deliveries);
   await ctx.tx.update(sessions).set({ updated_at: new Date() }).where(eq(sessions.id, view.id));
-  return { id: view.id, code: input.collaboration_code, data };
+  return { id: view.id, code: input.collaboration_code, data: result.root, recipients: result.recipients };
 }
 
 export async function writeSession(ctx: SessionContext, input: Start | Action) {
@@ -240,11 +256,20 @@ export async function writeSession(ctx: SessionContext, input: Start | Action) {
       ? await sessionContext(ctx.tx, ctx.actor, ctx.project.code, undefined, ctx.grant) : ctx;
     return (await sessionByCode(current, prior.code)).detail;
   }
-  const { id, code, data } = input.action === 'start' ? await start(ctx, input) : await update(ctx, input);
+  const { id, code, data, recipients } = input.action === 'start'
+    ? { ...await start(ctx, input), recipients: [] } : await update(ctx, input);
   const eventCode = createPublicCode();
-  await ctx.tx.insert(events).values({ ...data, code: eventCode, collaboration_id: id,
-    actor_principal_id: ctx.actor.id, actor_agent_id: ctx.acting ? BigInt(ctx.acting.id) : null,
-    kind: input.action, idempotency_key: key, request_hash: hash });
+  const author = { collaboration_id: id, actor_principal_id: ctx.actor.id,
+    actor_agent_id: ctx.acting ? BigInt(ctx.acting.id) : null, request_hash: hash };
+  const [post] = await ctx.tx.insert(events).values({ ...data, ...author, code: eventCode,
+    kind: input.action, idempotency_key: key }).returning({ id: events.id });
+  if (!post) throw new Error('Session event missing');
+  if (recipients.length) {
+    await ctx.tx.insert(events).values(recipients.map(recipient => ({
+      ...recipient, ...author, code: createPublicCode(), kind: 'question', parent_event_id: post.id,
+      idempotency_key: 'roundtable:' + eventCode + ':' + recipient.target_agent_id,
+    })));
+  }
   await ctx.tx.insert(schema.auditEvents).values({ principal_id: ctx.actor.id, entity_type: 'agent_collaboration',
     entity_id: id, base_snapshot: 0, action: 'agent_collaboration.' + input.action,
     payload: JSON.stringify({ event_code: eventCode, agent_code: ctx.acting?.agent_code ?? null }) });
